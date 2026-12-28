@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 GOLDEN = Path(__file__).with_name("qr_matrices.json")
 CASES = [
     ["HELLO WORLD"], [""], ["https://mac-studio.example.tailnet.ts.net/"],
-    ["http://100.64.10.10:8840/"], ["https://nodehq.apps.grok.bot/demo/workstation"],
+    ["http://100.64.10.10:8840/"], ["https://nodehq.apps.grok.bot/#device=workstation"],
     ["https://example.test/" + "ab" * 50], ["Café 東京 🌍"],
     *[["Mask verification", "M", 2, mask] for mask in range(8)],
     *[[f"Version {v} {ecc}", ecc, v, v % 8] for ecc in ("L", "M") for v in range(1, 11)],
@@ -142,5 +142,5 @@ def test_share_urls(share_urls):
         "https://example.test/#device=device",
     ]
     for url in share_urls[5:]:
-        assert re.fullmatch(r"https://nodehq\.apps\.grok\.bot/demo/[a-z0-9-]+", url)
-        assert url.endswith("/workstation-a")
+        assert re.fullmatch(r"https://nodehq\.apps\.grok\.bot/#device=[a-z0-9-]+", url)
+        assert url.endswith("#device=workstation-a")

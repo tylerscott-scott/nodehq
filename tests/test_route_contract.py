@@ -24,6 +24,10 @@ MUTATING_ROUTES = {
     ("POST", UPLOAD + "chunk"): {"content": CONTENT},
     ("POST", UPLOAD + "complete"): {},
     ("POST", "/api/clipboard"): {"json": {"text": "demo note"}},
+    ("POST", "/api/transfers"): {"json": {"name": "contract.txt", "size": len(CONTENT)}},
+    ("PUT", "/api/transfers/{transfer_id}/chunks/{index}"): {"content": CONTENT},
+    ("POST", "/api/transfers/{transfer_id}/complete"): {"json": {"sha256": hashlib.sha256(CONTENT).hexdigest()}},
+    ("DELETE", "/api/transfers/{transfer_id}"): {},
     ("DELETE", "/api/clipboard/{clip_id}"): {},
     ("POST", "/api/clipboard/{clip_id}/pin"): {},
     ("POST", "/api/clipboard/{clip_id}/unpin"): {},
@@ -99,7 +103,7 @@ def test_mutation_boundaries(settings, mode, monkeypatch):
     uid = "a" * 32
     with TestClient(app, base_url="http://localhost", headers=headers, client=("127.0.0.1", 1234)) as client:
         for (method, template), request in MUTATING_ROUTES.items():
-            path = template.format(service_id="local-ai", clip_id="missing-clip")
+            path = template.format(service_id="local-ai", clip_id="missing-clip", transfer_id="a" * 32, index=0)
             if method == "WS":
                 check_socket(client, mode, path, request)
                 continue
@@ -120,6 +124,10 @@ def test_mutation_boundaries(settings, mode, monkeypatch):
                 "/api/clipboard/{clip_id}",
                 "/api/clipboard/{clip_id}/pin",
                 "/api/clipboard/{clip_id}/unpin",
+                "/api/transfers",
+                "/api/transfers/{transfer_id}/chunks/{index}",
+                "/api/transfers/{transfer_id}/complete",
+                "/api/transfers/{transfer_id}",
             }:
                 assert response.status_code == 403 and body["detail"] == "Read-only demo", path
             else:

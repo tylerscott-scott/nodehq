@@ -12,6 +12,7 @@ else
 fi
 node --check nodehq/static/app.js
 node --check nodehq/static/clipboard.js
+node --check nodehq/static/transfers.js
 node --check nodehq/static/sha256.js
 node --check nodehq/static/qr.js
 

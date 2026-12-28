@@ -268,7 +268,7 @@ export function shareUrlForDevice(device, { demo, serverDemo, readOnly, origin }
   const id = /@|[?&][^#]*=|(?:^|#)token=|:\/\//.test(rawId) ? "device" : rawId;
   if (demo || serverDemo || readOnly) {
     const slug = id.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
-    return "https://nodehq.apps.grok.bot/demo/" + (slug || "device");
+    return "https://nodehq.apps.grok.bot/#device=" + (slug || "device");
   }
   // Only accept a bare DNS name. Never treat a URL, userinfo or query as a hostname.
   const host = String(device.hostname ?? "").trim().replace(/\.$/, "");

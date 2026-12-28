@@ -96,7 +96,7 @@ async function verifyQR(page, theme) {
   const {width, height} = page.viewportSize();
   const trigger = page.getByRole("button", {name: "Show QR code for Mac Studio"});
   const dialog = page.getByRole("dialog", {name: "Share Mac Studio"});
-  const expected = "https://nodehq.apps.grok.bot/demo/workstation";
+  const expected = "https://nodehq.apps.grok.bot/#device=workstation";
   assert.equal(await page.locator("#fleet-grid [data-device-id] .hw-qr").count(), 6);
   assert.equal(await page.locator(".other-grid .hw-qr").count(), 2);
   await trigger.click();

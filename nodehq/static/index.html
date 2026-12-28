@@ -469,6 +469,22 @@
                 <p class="side-k mono" id="upload-feedback">Choose a file up to 256 MiB.</p>
               </article>
 
+              <article class="glass-card" id="transfers-card" aria-labelledby="transfers-title">
+                <div class="card-head-row">
+                  <h2 class="card-h2" id="transfers-title">Transfers</h2>
+                </div>
+                <div class="tx-dropzone" id="transfer-dropzone" aria-describedby="transfer-dropzone-hint">
+                  <svg class="tx-drop-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4m0 0-4 4m4-4 4 4M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+                  <p class="tx-drop-title" id="transfer-dropzone-hint">Drop files here</p>
+                  <button type="button" class="pill-btn pill-btn-mint" id="transfer-pick-btn">Choose files</button>
+                  <input type="file" id="transfer-file-input" class="tx-file-input" multiple aria-label="Choose files to transfer" tabindex="-1" />
+                </div>
+                <p class="tx-notice" id="transfer-notice" role="status" hidden>Read-only demo. Transfers are off.</p>
+                <ul class="tx-list" id="transfer-list" aria-label="Transfers"></ul>
+                <p class="sr-only" id="transfer-live" role="status" aria-live="polite"></p>
+                <p class="side-k tx-empty" id="transfer-empty">No transfers.</p>
+              </article>
+
               <div class="glass-card breadcrumbs-bar" id="files-breadcrumbs"></div>
 
               <div class="files-layout">
