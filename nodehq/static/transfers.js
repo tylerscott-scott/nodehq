@@ -22,10 +22,6 @@ function fmtBytes(b) {
   return (b / (1024 * 1024 * 1024)).toFixed(2) + " GB";
 }
 
-function hex(buffer) {
-  return Array.from(new Uint8Array(buffer), (b) => b.toString(16).padStart(2, "0")).join("");
-}
-
 function loadSaved() {
   try {
     const raw = JSON.parse(localStorage.getItem(STORE_KEY) || "[]");
@@ -94,6 +90,40 @@ export function initTransfers({ state, apiUrl, onDelivered }) {
   const list = byId("transfer-list");
   const notice = byId("transfer-notice");
   const empty = byId("transfer-empty");
+  const live = byId("transfer-live");
+  const announced = new Map();
+
+  function announce(text) {
+    if (!live) return;
+    live.textContent = "";
+    // Re-setting on the next frame makes repeated identical messages announce again.
+    requestAnimationFrame(() => { live.textContent = text; });
+  }
+
+  function announceStates() {
+    const phrases = {
+      resuming: "resumed", paused: "paused", done: "completed",
+      failed: "failed", expired: "expired",
+    };
+    const active = ["hashing", "uploading", "resuming"];
+    const seen = new Set();
+    for (const it of items) {
+      seen.add(it.key);
+      const prev = announced.get(it.key)?.state;
+      if (prev !== it.state) {
+        announced.set(it.key, { state: it.state, name: it.name });
+        const wasActive = prev !== undefined && active.includes(prev);
+        if (active.includes(it.state) && !wasActive && it.state !== "resuming") announce(it.name + " started");
+        else if (phrases[it.state] && prev !== undefined) announce(it.name + " " + phrases[it.state]);
+      }
+    }
+    for (const [key, prev] of announced) {
+      if (!seen.has(key)) {
+        announced.delete(key);
+        if (prev.state !== "done") announce(prev.name + " cancelled");
+      }
+    }
+  }
   const items = [];
   let seq = 0;
 
@@ -113,6 +143,7 @@ export function initTransfers({ state, apiUrl, onDelivered }) {
 
   function render() {
     empty.hidden = items.length > 0;
+    announceStates();
     for (const it of items) {
       if (!it.row) {
         const row = el("li", "tx-row");
@@ -232,7 +263,10 @@ export function initTransfers({ state, apiUrl, onDelivered }) {
           const index = pending[cursor++];
           const blob = it.file.slice(index * it.chunkBytes, (index + 1) * it.chunkBytes);
           const bytes = new Uint8Array(await blob.arrayBuffer());
-          const digest = hex(await crypto.subtle.digest("SHA-256", bytes));
+          // Sha256 works on plain HTTP too, where crypto.subtle is unavailable.
+          const chunkHasher = new Sha256();
+          chunkHasher.update(bytes);
+          const digest = chunkHasher.finishHex();
           await withRetry(it, () => call("/api/transfers/" + encodeURIComponent(it.id) + "/chunks/" + index + "?sha256=" + digest, {
             method: "PUT", body: bytes, signal,
             headers: { "Content-Type": "application/octet-stream" },
@@ -307,11 +341,23 @@ export function initTransfers({ state, apiUrl, onDelivered }) {
   }
 
   async function cancel(it) {
+    const previous = it.state;
     it.state = "cancelled";
     it.controller?.abort();
     if (it.id && !readOnly()) {
       try { await call("/api/transfers/" + encodeURIComponent(it.id), { method: "DELETE" }); }
-      catch (error) { if (!(error instanceof HttpError && error.status === 404)) it.message = "Could not remove the upload"; }
+      catch (error) {
+        if (!(error instanceof HttpError && error.status === 404)) {
+          // Keep the row so the error stays visible and Cancel can be retried.
+          it.state = previous === "cancelled" ? "failed" : previous;
+          if (["queued", "hashing", "uploading", "resuming"].includes(it.state)) it.state = "paused";
+          it.message = "Could not remove the upload. Try Cancel again.";
+          persist();
+          render();
+          announce(it.name + ": could not remove the upload");
+          return;
+        }
+      }
     }
     if (it.id) dropBlob(it.id);
     persist();
@@ -393,9 +439,6 @@ export function initTransfers({ state, apiUrl, onDelivered }) {
 
   pick.addEventListener("click", () => { if (!readOnly()) input.click(); });
   zone.addEventListener("click", (event) => { if (event.target === pick || pick.contains(event.target)) return; if (!readOnly()) input.click(); });
-  zone.addEventListener("keydown", (event) => {
-    if ((event.key === "Enter" || event.key === " ") && event.target === zone) { event.preventDefault(); if (!readOnly()) input.click(); }
-  });
   input.addEventListener("change", () => { handleFiles(input.files); input.value = ""; });
   for (const type of ["dragenter", "dragover"]) {
     zone.addEventListener(type, (event) => {
@@ -417,7 +460,7 @@ export function initTransfers({ state, apiUrl, onDelivered }) {
     notice.hidden = !ro;
     pick.disabled = ro;
     input.disabled = ro;
-    zone.setAttribute("aria-disabled", String(ro));
+
     if (ro) {
       for (const it of items) if (["uploading", "resuming", "hashing", "queued"].includes(it.state)) pause(it);
     } else if (!card.dataset.restored) {
