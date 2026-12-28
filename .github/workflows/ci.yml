@@ -38,8 +38,9 @@ jobs:
           python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/wheels" .
           python -m venv "$RUNNER_TEMP/wheel-venv"
           smoke_python="$RUNNER_TEMP/wheel-venv/bin/python"
-          "$smoke_python" -m pip install -r requirements.txt
-          "$smoke_python" -m pip install --no-deps "$RUNNER_TEMP"/wheels/nodehq-*.whl
+          # In-tree egg-info can make pip mistake the checkout for an installed wheel.
           cd "$RUNNER_TEMP"
+          "$smoke_python" -I -m pip install -r "$GITHUB_WORKSPACE/requirements.txt"
+          "$smoke_python" -I -m pip install --no-deps "$RUNNER_TEMP"/wheels/nodehq-*.whl
           "$smoke_python" -I -c "import nodehq"
           "$smoke_python" -I "$GITHUB_WORKSPACE/scripts/smoke-wheel.py"
