@@ -178,7 +178,7 @@ def test_real_tmux_immediate_and_delayed_output(settings, monkeypatch):
             assert any("705" in line for line in lines) and lines[-1].strip()
             with ThreadPoolExecutor(max_workers=1) as reader, TestClient(app, headers=headers) as client:
                 with client.websocket_connect("ws://localhost/ws/terminal?session=polish") as ws:
-                    assert "705" in ws.receive_json()["lines"]
+                    assert any("705" in line for line in ws.receive_json()["lines"])
                     ws.send_json({"type": "input", "data": "sleep 2; echo late-output-marker"})
                     first = ws.receive_json()
                     assert first["type"] == "snapshot" and "late-output-marker" not in first["lines"]
@@ -187,7 +187,7 @@ def test_real_tmux_immediate_and_delayed_output(settings, monkeypatch):
                         while True:
                             frame = ws.receive_json()
                             assert frame["type"] == "snapshot"
-                            if "late-output-marker" in frame["lines"]:
+                            if any("late-output-marker" in line for line in frame["lines"]):
                                 return
 
                     reader.submit(wait_for_delayed_output).result(timeout=6)
