@@ -49,4 +49,4 @@ include = ["nodehq", "nodehq.*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-nodehq = ["static/*.html", "static/*.js", "static/*.css", "static/*.png", "static/*.jpg", "static/*.webmanifest", "static/devices/*", "static/wallpapers/*"]
+nodehq = ["static/*.html", "static/*.js", "static/*.css", "static/*.png", "static/*.jpg", "static/*.webmanifest", "static/*.svg", "static/*.ico", "static/devices/*", "static/wallpapers/*"]

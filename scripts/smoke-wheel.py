@@ -14,8 +14,19 @@ from urllib.request import Request, urlopen
 import nodehq
 
 
+def static_files(package: Path) -> set[Path]:
+    root = package / "static"
+    assert root.is_dir(), root
+    return {file.relative_to(root) for file in root.rglob("*") if file.is_file()}
+
+
 def main() -> None:
     assert Path(nodehq.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
+    checkout = Path(os.environ.get("GITHUB_WORKSPACE") or Path(__file__).resolve().parent.parent)
+    expected = static_files(checkout / "nodehq")
+    actual = static_files(Path(nodehq.__file__).resolve().parent)
+    assert actual == expected, f"Missing {sorted(expected - actual)}, extra {sorted(actual - expected)}"
+    print(f"Wheel matches all {len(actual)} checkout static files.")
     installed = metadata("nodehq")
     assert installed["Name"] == "nodehq" and installed["Version"] == nodehq.__version__
     console_script = Path(sys.executable).with_name("nodehq")
@@ -45,7 +56,7 @@ def main() -> None:
             raise RuntimeError("NodeHQ did not start")
         with urlopen(url + "/", timeout=5) as response:
             assert b"NodeHQ" in response.read()
-        for asset in ("app.js", "sha256.js", "styles.css", "devices/ipad.png", "wallpapers/glacier-blue.jpg"):
+        for asset in ("app.js", "qr.js", "sha256.js", "styles.css", "devices/ipad.png", "wallpapers/glacier-blue.jpg"):
             with urlopen(url + "/static/" + asset, timeout=5) as response:
                 assert response.status == 200 and response.read(1)
         for headers in ({"Tailscale-User-Login": "test@example.invalid"}, {"Host": "node.example.ts.net"}):

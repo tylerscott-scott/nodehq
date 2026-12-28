@@ -9,6 +9,8 @@ def test_pwa_manifest_icons_and_head_tags(client):
     assert '<meta name="apple-mobile-web-app-capable" content="yes"' in home.text
     assert '<meta name="theme-color" content="#0A84FF"' in home.text
 
+    assert '<meta property="og:image" content="https://nodehq.apps.grok.bot/og.jpg"' in home.text
+
     manifest = client.get("/static/manifest.webmanifest")
     assert manifest.status_code == 200
     data = manifest.json()
