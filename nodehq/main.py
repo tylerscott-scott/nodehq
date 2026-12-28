@@ -414,6 +414,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         live_tmux = not effective and terminal.mode == "tmux"
 
         async def attach(name):
+            if cfg.hosted_demo:
+                known = {item["name"] for item in terminal.list_sessions(True)}
+                clean = "".join(ch for ch in str(name).strip() if ch.isalnum() or ch in {"-", "_"})[:32]
+                if clean not in known:
+                    name = default_session
             with tmux_action(websocket, "tmux.attach", effective):
                 attached = await asyncio.to_thread(terminal.attach, name, demo=effective)
             await websocket.send_json({"type": "attached", "session": attached["session"], "mode": attached["mode"],

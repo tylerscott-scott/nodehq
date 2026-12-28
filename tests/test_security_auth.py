@@ -302,10 +302,13 @@ def test_no_auth_requires_explicit_demo_and_supported_launcher(monkeypatch):
     from nodehq.main import app as raw_uvicorn_factory
 
     monkeypatch.setenv("NODEHQ_ALLOW_NO_AUTH", "1")
-    monkeypatch.setenv("DEMO", "1")
+    monkeypatch.delenv("DEMO", raising=False)
     monkeypatch.delenv("NODEHQ_DEMO", raising=False)
     with pytest.raises(ValueError, match="NODEHQ_DEMO=1"):
         load_settings()
+    # DEMO is the documented short alias for NODEHQ_DEMO.
+    monkeypatch.setenv("DEMO", "1")
+    assert load_settings().demo_mode and load_settings().allow_no_auth
     monkeypatch.setenv("NODEHQ_DEMO", "1")
     with pytest.raises(ValueError, match="python -m nodehq"):
         raw_uvicorn_factory()

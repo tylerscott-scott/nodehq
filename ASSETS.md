@@ -9,4 +9,4 @@ The bundled raster artwork was created for NodeHQ as original, AI-generated proj
 | `nodehq/static/devices/` | `ipad.png`, `iphone.png` | Tablet and phone illustrations |
 | `nodehq/static/devices/` | `ai-node.svg`, `shared-device.svg` | Vector icons for AI and shared nodes |
 
-The inline interface glyphs and favicon are also project SVG artwork under the same license.
+The inline interface glyphs are also project SVG artwork under the same license. The favicon and app icons (`icon-192.png`, `icon-512.png`, and the apple-touch icon) are PNG files rendered from the NodeHQ logo.

@@ -31,8 +31,9 @@ def _listen_port(hosted_demo: bool) -> int:
 
 
 def numeric_env(name: str, default: int | float, minimum: int, maximum: int | None = None):
+    raw = os.getenv(name, "").strip()
     try:
-        value = type(default)(os.getenv(name, str(default)))
+        value = type(default)(raw) if raw else default
         if not math.isfinite(value) or value < minimum or (maximum is not None and value > maximum):
             raise ValueError
     except (ValueError, OverflowError):
@@ -57,27 +58,55 @@ def llm_endpoint(url: str) -> str:
         raise ValueError("Invalid LOCAL_LLM_URL. Expected an HTTP or HTTPS endpoint.") from None
 
 
-def load_dotenv_file(dotenv_path: Path | None = None) -> None:
+def load_dotenv_file(dotenv_path: Path | None = None) -> set[str] | None:
+    """Load .env. Returns the variable names set before the file was read, or None if skipped."""
     """Load key=value pairs from .env without overwriting existing environment vars."""
     if dotenv_path is None and os.getenv("NODEHQ_TESTING") == "1":
-        return
+        return None
     path = dotenv_path or (Path.cwd() / ".env")
     if not path.is_file():
-        return
+        return None
+    preexisting = set(os.environ)
     try:
-        for raw_line in path.read_text(encoding="utf-8").splitlines():
+        for raw_line in path.read_text(encoding="utf-8-sig").splitlines():
             line = raw_line.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue
+            if line.startswith("export") and line[6:7].isspace():
+                line = line[6:].lstrip()
             key, val = line.split("=", 1)
             key = key.strip()
             val = val.strip()
             if len(val) >= 2 and val[0] in {"'", '"'} and val[-1] == val[0]:
                 val = val[1:-1]
+            else:
+                # Drop an unquoted inline comment (" #" or a leading "#").
+                if val.startswith("#"):
+                    val = ""
+                else:
+                    for i in range(1, len(val)):
+                        if val[i] == "#" and val[i - 1].isspace():
+                            val = val[:i]
+                            break
+                val = val.strip()
             if key and key not in os.environ:
                 os.environ[key] = val
     except OSError:
-        return
+        return preexisting
+    return preexisting
+
+
+def demo_enabled(preexisting: set[str] | None) -> bool:
+    """NODEHQ_DEMO, or its short alias DEMO.
+
+    A DEMO value passed on the command line wins over NODEHQ_DEMO that only came
+    from .env (where the generated default is NODEHQ_DEMO=0). An explicit
+    NODEHQ_DEMO in the process environment still wins.
+    """
+    if (preexisting is not None and "DEMO" in preexisting and "NODEHQ_DEMO" not in preexisting
+            and "NODEHQ_DEMO" in os.environ):
+        return enabled("DEMO")
+    return enabled("NODEHQ_DEMO", "DEMO")
 
 
 @dataclass(frozen=True)
@@ -121,9 +150,9 @@ class Settings:
 
 
 def load_settings(dotenv_path: Path | None = None) -> Settings:
-    load_dotenv_file(dotenv_path)
+    preexisting = load_dotenv_file(dotenv_path)
 
-    demo_mode = enabled("NODEHQ_DEMO", "DEMO")
+    demo_mode = demo_enabled(preexisting)
     hosted_demo = demo_mode and (enabled("NODEHQ_HOSTED_DEMO") or bool(os.environ.get("PORT", "").strip()))
     if hosted_demo:
         host = os.environ.get("NODEHQ_HOST", "").strip() or "0.0.0.0"
@@ -135,7 +164,7 @@ def load_settings(dotenv_path: Path | None = None) -> Settings:
         allow_no_auth = enabled("NODEHQ_ALLOW_NO_AUTH")
     validate_bind(host, allow_no_auth, allow_non_loopback, hosted_demo=hosted_demo)
 
-    if allow_no_auth and not enabled("NODEHQ_DEMO"):
+    if allow_no_auth and not demo_mode:
         raise ValueError("NODEHQ_ALLOW_NO_AUTH requires NODEHQ_DEMO=1")
     default_root = (Path.cwd() / "data" / "shared").resolve()
     root_path = Path(os.getenv("FILE_BROWSER_ROOT", "").strip() or default_root).resolve()

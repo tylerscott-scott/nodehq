@@ -20,6 +20,10 @@ def online(monkeypatch):
     run = Mock(return_value=subprocess.CompletedProcess([], 0, json.dumps(status)))
     monkeypatch.setattr(subprocess, "run", run)
     monkeypatch.setattr(tailscale.shutil, "which", lambda _: "/bin/tailscale")
+    _real_isfile = tailscale.os.path.isfile
+    monkeypatch.setattr(tailscale.os.path, "isfile", lambda path: path == "/bin/tailscale" or _real_isfile(path))
+    _real_access = tailscale.os.access
+    monkeypatch.setattr(tailscale.os, "access", lambda path, mode: path == "/bin/tailscale" or _real_access(path, mode))
     monkeypatch.setattr(init_wizard, "detect_llm", lambda: "http://127.0.0.1:11435")
     return run
 
@@ -32,8 +36,14 @@ def parsed(directory):
 def test_noninteractive_discovery(tmp_path, online, capsys, monkeypatch):
     monkeypatch.chdir(tmp_path)
     main(["init", "--non-interactive"])
-    online.assert_called_once_with(["/bin/tailscale", "status", "--json"], capture_output=True,
-                                   text=True, timeout=3, check=True)
+    online.assert_called_once()
+    args, kwargs = online.call_args
+    assert args == (["/bin/tailscale", "status", "--json"],)
+    assert kwargs["capture_output"] is True
+    assert kwargs["text"] is True
+    assert kwargs["timeout"] == 3
+    assert kwargs["check"] is True
+    assert isinstance(kwargs["env"], dict)
     settings = parsed(tmp_path)
     assert not settings.demo_mode and not settings.allow_no_auth
     assert settings.tailscale_allowed_users == ("operator@example.test",)
@@ -110,6 +120,7 @@ def test_invalid_input_leaves_directory_clean(tmp_path, online, monkeypatch):
 def test_macos_cli_fallback(monkeypatch):
     monkeypatch.setattr(tailscale.shutil, "which", lambda _: None)
     monkeypatch.setattr(tailscale.os, "access", lambda path, mode: path == tailscale.MAC_APP_CLI)
+    monkeypatch.setattr(tailscale.os.path, "isfile", lambda path: path == tailscale.MAC_APP_CLI)
     assert tailscale.tailscale_cli() == tailscale.MAC_APP_CLI
 
 

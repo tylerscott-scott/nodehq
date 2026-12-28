@@ -242,3 +242,25 @@ def test_demo_snapshot_and_benchmark_follow_selected_model(client):
     assert snapshot["model"]["name"] == benchmark["model"] == "demo-model-b-Q4_K_M.gguf"
     assert snapshot["performance"]["draft_accept_pct"] is None
     assert abs(snapshot["performance"]["gen_tps"] - benchmark["avg_tps"]) < 5
+
+
+def test_llamacpp_speedtest_counts_final_empty_stop_event(settings, monkeypatch):
+    from nodehq.services.v2_hub import NodeHQV2Manager
+    import json
+
+    def handler(request):
+        messages = [
+            {"content": "one", "tokens_predicted": 1, "stop": False},
+            {"content": " two", "tokens_predicted": 2, "stop": False},
+            {"content": "", "tokens_predicted": 3, "stop": True,
+             "timings": {"predicted_n": 3, "predicted_per_second": 12.0}},
+        ]
+        return httpx.Response(200, text="\n".join("data: " + json.dumps(m) for m in messages))
+
+    client_factory = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: client_factory(transport=httpx.MockTransport(handler)))
+    hub = NodeHQV2Manager(settings)
+    benchmark = hub._live_speedtest_llamacpp()
+    assert benchmark["tokens_generated"] == 3
+    assert benchmark["samples"]
+    assert benchmark["peak_tps"] is not None

@@ -17,10 +17,11 @@ from pathlib import Path
 from typing import Any
 
 from nodehq import __version__
-from nodehq.services.tailscale import read_status, tailscale_cli
+from nodehq.services.tailscale import read_status, tailscale_cli, tailscale_env
 from nodehq.config import Settings, llm_endpoint as _llama_host_port
 from nodehq.security import PathTraversalError
 from nodehq.services.demo_models import DEMO_MODELS
+from nodehq.services.local_ai import friendly_model_name
 from nodehq.services.v2_services import (
     STAGING_DIR_NAME,
     TRASH_DIR_NAME,
@@ -388,6 +389,7 @@ class NodeHQV2Manager:
             proc = subprocess.run(
                 [tailscale_cli(), "ping", "-c", "1", "--timeout=2s", ip],
                 shell=False, capture_output=True, text=True, timeout=4, check=False,
+                env=tailscale_env(),
             )
         except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
             return None, None
@@ -723,10 +725,11 @@ class NodeHQV2Manager:
                         except _json.JSONDecodeError:
                             continue
                         now = time.perf_counter()
-                        content = obj.get("content") or ""
-                        if content:
-                            if isinstance(obj.get("tokens_predicted"), int):
-                                chunk_events.append((now, obj["tokens_predicted"]))
+                        # The final stop event can carry the last tokens_predicted
+                        # with empty content. Count it, or samples never reach
+                        # predicted_n and peak_tps stays unknown.
+                        if isinstance(obj.get("tokens_predicted"), int):
+                            chunk_events.append((now, obj["tokens_predicted"]))
                         if obj.get("stop"):
                             final = obj
         except SpeedtestUnavailableError:
@@ -766,12 +769,16 @@ class NodeHQV2Manager:
         draft_acc = int(timings.get("draft_n_accepted") or 0)
         draft_pct = round(draft_acc / draft_n * 100.0, 1) if draft_n > 0 else None
         model_name = str(final.get("model") or "")
+        props: dict[str, Any] = {}
         if not model_name:
             try:
-                props = httpx.get(base + "/props", timeout=3.0).json()
-                model_name = Path(str(props.get("model_path") or props.get("model_alias") or "")).name
+                fetched = httpx.get(base + "/props", timeout=3.0).json()
+                props = fetched if isinstance(fetched, dict) else {}
+                model_name = str(props.get("model_path") or props.get("model_alias") or "")
             except Exception:
                 model_name = ""
+        # Ollama-backed GGUF files are named sha256-<digest>; show the friendly name.
+        model_name = friendly_model_name(model_name, props) if model_name else ""
         tps_vals = [x["tps"] for x in samples]
         return {
             "ok": True,

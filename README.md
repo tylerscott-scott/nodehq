@@ -73,12 +73,14 @@ cp devices.local.example.json devices.local.json
 docker compose up -d
 ```
 
-For an instant read-only preview, set `NODEHQ_DEMO=1` and `NODEHQ_ALLOW_NO_AUTH=1` in `.env` (or uncomment those lines in `docker-compose.yml`), start the container, and open `http://127.0.0.1:8840/`. For live use, leave Demo off, set `TAILSCALE_ALLOWED_USERS` in `.env`, and run `tailscale serve --bg http://127.0.0.1:8840` on the Docker host. Edit `devices.local.json` and run `docker compose restart` to apply device changes. Check status with `docker compose ps`.
+For an instant local demo preview, set `NODEHQ_DEMO=1` and `NODEHQ_ALLOW_NO_AUTH=1` in `.env` (or uncomment those lines in `docker-compose.yml`). That preview is simulated, and demo uploads, clipboard, and terminal state can still be changed. For a strictly read-only demo, also set `NODEHQ_HOSTED_DEMO=1`, start the container, and open `http://127.0.0.1:8840/`. For live use, leave Demo off, set `TAILSCALE_ALLOWED_USERS` in `.env`, and run `tailscale serve --bg http://127.0.0.1:8840` on the Docker host. Edit `devices.local.json` and run `docker compose restart` to apply device changes. Check status with `docker compose ps`.
+
+Keep the Compose port mapping on `127.0.0.1:8840` and never publish `8840` publicly: Docker's port forwarder makes outside traffic look like it came from loopback. Live Docker mode needs access to the host's Tailscale, and `tailscale serve` runs on the Docker host.
 
 ## Prerequisites
 
 - Python 3.11 or newer. macOS has full host support, including local screen capture and pointer control. Linux has partial host support, including device monitoring, file sharing and tmux. Windows devices can be monitored as Tailscale peers.
-- Tailscale running on the host and your client devices, with the `tailscale` CLI on PATH or the standard macOS Tailscale app installed. Enable MagicDNS and HTTPS certificates for the tailnet. [Tailscale Serve guide](https://tailscale.com/kb/1312/serve)
+- Tailscale running on the host and your client devices, with the `tailscale` CLI on PATH or the standard macOS Tailscale app installed. On macOS, NodeHQ also finds the App Store or standalone app CLI at `/Applications/Tailscale.app/Contents/MacOS/Tailscale`, plus Homebrew installs in `/opt/homebrew/bin` and `/usr/local/bin`, when they are missing from PATH. Enable MagicDNS and HTTPS certificates for the tailnet. [Tailscale Serve guide](https://tailscale.com/kb/1312/serve)
 - A dedicated folder for `FILE_BROWSER_ROOT`. The default is `data/shared`. Keep personal files and secrets outside the share. Never use your home directory as the root.
 - For live macOS screen capture, grant Screen Recording permission to the process running NodeHQ. Pointer input also requires Accessibility permission. Both features require an explicit opt-in.
 - For a host shell, install `tmux` and configure an allowed Tailscale login. The default terminal runs a sandbox command set.

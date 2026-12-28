@@ -1,0 +1,151 @@
+"""Edge cases from the pre-launch audit: .env parsing, blank numbers, DEMO alias,
+Tailscale and tmux discovery, and friendly speedtest model names."""
+
+import json
+import os
+import subprocess
+
+import httpx
+import pytest
+
+from nodehq.config import load_settings, numeric_env
+from nodehq.services import tailscale, terminal
+
+
+def _clear_nodehq_env(monkeypatch):
+    for key in list(os.environ):
+        if key.startswith("NODEHQ_") or key in {"DEMO", "PORT", "TERMINAL_MODE"}:
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("NODEHQ_TESTING", "1")
+
+
+def test_blank_numeric_env_falls_back_to_default(monkeypatch):
+    monkeypatch.setenv("NODEHQ_PORT", "   ")
+    assert numeric_env("NODEHQ_PORT", 8840, 1, 65535) == 8840
+    monkeypatch.setenv("NODEHQ_PORT", "")
+    assert numeric_env("NODEHQ_PORT", 8840, 1, 65535) == 8840
+    monkeypatch.setenv("NODEHQ_PORT", "9000")
+    assert numeric_env("NODEHQ_PORT", 8840, 1, 65535) == 9000
+    monkeypatch.setenv("NODEHQ_PORT", "nope")
+    with pytest.raises(ValueError, match="NODEHQ_PORT"):
+        numeric_env("NODEHQ_PORT", 8840, 1, 65535)
+
+
+def test_blank_port_in_settings_uses_default(monkeypatch, tmp_path):
+    _clear_nodehq_env(monkeypatch)
+    monkeypatch.setenv("NODEHQ_PORT", "")
+    assert load_settings(tmp_path / "missing.env").port == 8840
+
+
+def test_demo_alias_allows_no_auth_preview(monkeypatch, tmp_path):
+    _clear_nodehq_env(monkeypatch)
+    monkeypatch.setenv("DEMO", "1")
+    monkeypatch.setenv("NODEHQ_ALLOW_NO_AUTH", "1")
+    cfg = load_settings(tmp_path / "missing.env")
+    assert cfg.demo_mode and cfg.allow_no_auth
+
+
+def test_dotenv_export_inline_comment_and_bom(monkeypatch, tmp_path):
+    _clear_nodehq_env(monkeypatch)
+    env_file = tmp_path / ".env"
+    env_file.write_bytes(
+        b"\xef\xbb\xbfexport NODEHQ_PORT=9123 # chosen port\n"
+        b"NODEHQ_DEMO=1 # demo\n"
+        b"LOCAL_LLM_LABEL=\"Keep # hash\"\n"
+        b"WINDOWS_AGENT_HOSTNAME=Desk#1\n"
+    )
+    cfg = load_settings(env_file)
+    assert cfg.port == 9123
+    assert cfg.demo_mode
+    assert cfg.local_llm_label == "Keep # hash"
+    assert cfg.windows_agent_hostname == "Desk#1"
+    assert "export NODEHQ_PORT" not in os.environ
+
+
+def _mark_executable(monkeypatch, paths):
+    monkeypatch.setattr(tailscale.os.path, "isfile", lambda path: path in paths)
+    monkeypatch.setattr(tailscale.os, "access", lambda path, mode: path in paths)
+
+
+def test_tailscale_cli_finds_homebrew_outside_path(monkeypatch):
+    monkeypatch.setattr(tailscale.shutil, "which", lambda _: None)
+    _mark_executable(monkeypatch, {"/opt/homebrew/bin/tailscale"})
+    assert tailscale.tailscale_cli() == "/opt/homebrew/bin/tailscale"
+
+
+def test_tailscale_cli_prefers_path_then_mac_app(monkeypatch):
+    monkeypatch.setattr(tailscale.shutil, "which", lambda _: "/custom/bin/tailscale")
+    _mark_executable(monkeypatch, {"/custom/bin/tailscale", tailscale.MAC_APP_CLI, "/usr/local/bin/tailscale"})
+    assert tailscale.tailscale_cli() == "/custom/bin/tailscale"
+    monkeypatch.setattr(tailscale.shutil, "which", lambda _: None)
+    assert tailscale.tailscale_cli() == tailscale.MAC_APP_CLI
+    _mark_executable(monkeypatch, {"/usr/bin/tailscale"})
+    assert tailscale.tailscale_cli() == "/usr/bin/tailscale"
+    _mark_executable(monkeypatch, set())
+    assert tailscale.tailscale_cli() == "tailscale"
+
+
+def test_read_status_falls_back_to_mac_app_when_path_cli_daemon_is_down(monkeypatch):
+    monkeypatch.setattr(tailscale.shutil, "which", lambda _: "/opt/homebrew/bin/tailscale")
+    _mark_executable(monkeypatch, {"/opt/homebrew/bin/tailscale", tailscale.MAC_APP_CLI})
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd[0])
+        assert kwargs["env"]["TAILSCALE_BE_CLI"] == "1"
+        if cmd[0] == tailscale.MAC_APP_CLI:
+            payload = {"BackendState": "Running", "Self": {"HostName": "mac"}}
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"BackendState": "Stopped"}), stderr="")
+
+    monkeypatch.setattr(tailscale.subprocess, "run", fake_run)
+    status = tailscale.read_status()
+    assert status and status["BackendState"] == "Running"
+    assert calls == ["/opt/homebrew/bin/tailscale", tailscale.MAC_APP_CLI]
+
+
+def test_tmux_bin_falls_back_when_not_on_path(monkeypatch):
+    monkeypatch.setattr(terminal.shutil, "which", lambda _: None)
+    monkeypatch.setattr(terminal.os.path, "isfile", lambda path: path == "/opt/homebrew/bin/tmux")
+    monkeypatch.setattr(terminal.os, "access", lambda path, mode: path == "/opt/homebrew/bin/tmux")
+    assert terminal.tmux_bin() == "/opt/homebrew/bin/tmux"
+    monkeypatch.setattr(terminal.shutil, "which", lambda _: "/somewhere/tmux")
+    assert terminal.tmux_bin() == "/somewhere/tmux"
+    monkeypatch.setattr(terminal.shutil, "which", lambda _: None)
+    monkeypatch.setattr(terminal.os.path, "isfile", lambda path: False)
+    assert terminal.tmux_bin() == "tmux"
+
+
+def test_llamacpp_speedtest_uses_friendly_model_name(settings, monkeypatch):
+    from nodehq.services.v2_hub import NodeHQV2Manager
+
+    digest = "sha256-" + "a" * 64
+
+    def handler(request):
+        messages = [
+            {"content": "one", "tokens_predicted": 1, "stop": False},
+            {"content": "", "tokens_predicted": 2, "stop": True, "model": digest,
+             "timings": {"predicted_n": 2, "predicted_per_second": 10.0}},
+        ]
+        return httpx.Response(200, text="\n".join("data: " + json.dumps(m) for m in messages))
+
+    client_factory = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kwargs: client_factory(transport=httpx.MockTransport(handler)))
+    monkeypatch.setenv("LLAMA_MODEL_ALIAS", "Friendly Model")
+    benchmark = NodeHQV2Manager(settings)._live_speedtest_llamacpp()
+    assert benchmark["model"] == "Friendly Model"
+    assert "sha256-" not in benchmark["model"]
+
+
+def test_shell_demo_alias_wins_over_dotenv_default_off(monkeypatch, tmp_path):
+    _clear_nodehq_env(monkeypatch)
+    env_file = tmp_path / ".env"
+    env_file.write_text("NODEHQ_DEMO=0\n")
+    monkeypatch.setenv("DEMO", "1")
+    monkeypatch.setenv("NODEHQ_ALLOW_NO_AUTH", "1")
+    cfg = load_settings(env_file)
+    assert cfg.demo_mode and cfg.allow_no_auth
+    # An explicit NODEHQ_DEMO=0 in the process environment still wins.
+    monkeypatch.setenv("NODEHQ_DEMO", "0")
+    with pytest.raises(ValueError, match="NODEHQ_DEMO=1"):
+        load_settings(env_file)

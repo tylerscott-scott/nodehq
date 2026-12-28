@@ -138,3 +138,15 @@ def test_hosted_demo_websocket_rejects_commands(settings) -> None:
         err = ws.receive_json()
         assert err["type"] == "error"
         assert "Read-only" in err["detail"]
+
+
+def test_hosted_demo_attach_does_not_create_shared_sessions(settings) -> None:
+    client = _hosted_client(settings)
+    headers = {"Host": "nodehq.example", "Origin": "https://public-nodehq.example", "X-Forwarded-Proto": "https"}
+    before = client.get("/api/terminal/sessions", headers=headers).json()["sessions"]
+    names_before = sorted(item["name"] for item in before)
+    with client.websocket_connect("ws://nodehq.example/ws/terminal?session=visitor-made-this", headers=headers) as ws:
+        attached = ws.receive_json()
+        assert attached["session"] != "visitor-made-this"
+    after = client.get("/api/terminal/sessions", headers=headers).json()["sessions"]
+    assert sorted(item["name"] for item in after) == names_before

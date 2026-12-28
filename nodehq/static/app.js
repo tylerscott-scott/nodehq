@@ -60,6 +60,9 @@ async function apiFetch(url, options) {
         res.status === 403 && res.headers.get("X-Screen-Status") === "disabled") {
       setScreenEnabled(false);
       setRequestError(path, "");
+    } else if (path === "/api/local-ai/speedtest" && res.status === 503) {
+      // The throughput test reports an unavailable model server inline.
+      setRequestError(path, "");
     } else if (!res.ok && (core || res.status === 401 || res.status === 403 || res.status >= 500)) {
       const body = await res.clone().json().catch(() => ({}));
       const auth = res.status === 401 || res.status === 403;
@@ -637,6 +640,15 @@ async function fetchLocalAI() {
   finally { state.fetchingLocalAI = false; }
 }
 
+function revertModelSelects() {
+  const active = state.lastLocalAI?.models?.active_model_id;
+  if (!active) return;
+  for (const id of ["side-model-select", "local-ai-model-select"]) {
+    const el = qs(id);
+    if (el) el.value = active;
+  }
+}
+
 async function handleModelSwitch(modelId) {
   if (state.readOnly) return;
   if (!state.demo && state.lastLocalAI?.models?.switch_supported !== true) return;
@@ -647,11 +659,19 @@ async function handleModelSwitch(modelId) {
       body: JSON.stringify({ model_id: modelId }),
     });
     if (res.ok) {
-      const data = await res.json();
-      if (qs("side-model-label")) qs("side-model-label").textContent = data.active_model.label;
+      const data = await res.json().catch(() => ({}));
+      if (qs("side-model-label") && data.active_model?.label) qs("side-model-label").textContent = data.active_model.label;
       fetchLocalAI();
+      return;
     }
-  } catch (e) { console.error(e); }
+    const err = await res.json().catch(() => ({}));
+    showDeckToast("Model switch failed: " + (err.detail || ("HTTP " + res.status)));
+    revertModelSelects();
+  } catch (e) {
+    console.error(e);
+    showDeckToast("Model switch failed. Check the connection and try again.");
+    revertModelSelects();
+  }
 }
 
 async function runSpeedTest() {
@@ -663,6 +683,7 @@ async function runSpeedTest() {
     b.textContent = "Running…";
   });
   if (qs("speedtest-badge")) qs("speedtest-badge").textContent = "Running";
+  if (qs("speedtest-bars")) qs("speedtest-bars").replaceChildren();
   if (qs("speedtest-headline")) qs("speedtest-headline").textContent = "Running throughput test…";
   if (qs("speedtest-meta")) qs("speedtest-meta").textContent = "Measuring generation speed, prefill & speculative draft acceptance…";
   if (qs("side-speed-result")) {
@@ -675,7 +696,9 @@ async function runSpeedTest() {
     if (!res.ok || !d.ok) {
       const msg = "Speed test failed: " + (d.detail || ("HTTP " + res.status));
       if (qs("speedtest-badge")) qs("speedtest-badge").textContent = "Failed";
+      if (qs("speedtest-headline")) qs("speedtest-headline").textContent = "Throughput test failed";
       if (qs("speedtest-meta")) qs("speedtest-meta").textContent = msg;
+      if (qs("speedtest-bars")) qs("speedtest-bars").replaceChildren();
       if (qs("side-speed-result")) { qs("side-speed-result").textContent = msg; qs("side-speed-result").classList.remove("hidden"); }
       return;
     }
@@ -701,6 +724,7 @@ async function runSpeedTest() {
     if (qs("speedtest-badge")) qs("speedtest-badge").textContent = "Failed";
     if (qs("speedtest-headline")) qs("speedtest-headline").textContent = "Throughput test failed";
     if (qs("speedtest-meta")) qs("speedtest-meta").textContent = msg;
+    if (qs("speedtest-bars")) qs("speedtest-bars").replaceChildren();
     if (qs("side-speed-result")) { qs("side-speed-result").textContent = msg; qs("side-speed-result").classList.remove("hidden"); }
   } finally {
     btns.forEach((b) => {
@@ -960,8 +984,8 @@ async function triggerWoL(deviceId = "windows-pc") {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ device_id: deviceId }),
     });
-    const d = await res.json();
-    const msg = res.ok ? d.message : (d.detail || "WoL failed");
+    const d = await res.json().catch(() => ({}));
+    const msg = res.ok ? (d.message || "Wake packet sent") : (d.detail || "WoL failed");
     const toast = qs("wol-toast");
     if (toast) {
       toast.textContent = msg;
@@ -970,7 +994,10 @@ async function triggerWoL(deviceId = "windows-pc") {
       wolToastTimer = setTimeout(() => toast.classList.add("hidden"), 5000);
     }
     if (state.activeTab !== "constellation") showDeckToast(msg);
-  } catch (e) { console.error(e); }
+  } catch (e) {
+    console.error(e);
+    showDeckToast("Wake-on-LAN failed. Check the connection and try again.");
+  }
 }
 
 /* ---------- SERVICES & BLENDER RENDER MONITOR ---------- */
@@ -1009,16 +1036,29 @@ function renderServices(data) {
       .join("");
     qs("services-grid").querySelectorAll(".svc-act-btn").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        const r = await apiFetch(apiUrl("/api/services/" + encodeURIComponent(btn.dataset.svc) + "/action"), {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: btn.dataset.act }),
-        });
-        const resJson = await r.json();
-        const t = qs("service-toast");
-        t.textContent = r.ok ? resJson.message : (resJson.detail || "Action failed");
-        t.classList.remove("hidden");
-        fetchServices();
+        if (btn.disabled) return;
+        btn.disabled = true;
+        try {
+          const r = await apiFetch(apiUrl("/api/services/" + encodeURIComponent(btn.dataset.svc) + "/action"), {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action: btn.dataset.act }),
+          });
+          const resJson = await r.json().catch(() => ({}));
+          const msg = r.ok ? (resJson.message || "Action complete") : (resJson.detail || ("Action failed (HTTP " + r.status + ")"));
+          const t = qs("service-toast");
+          if (t) {
+            t.textContent = msg;
+            t.classList.remove("hidden");
+          }
+          if (!r.ok) showDeckToast(msg);
+          fetchServices();
+        } catch (e) {
+          console.error(e);
+          showDeckToast("Service action failed. Check the connection and try again.");
+        } finally {
+          btn.disabled = false;
+        }
       });
     });
   }
@@ -1186,7 +1226,7 @@ async function handleNodeHQUpload() {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ filename: file.name, total_size: file.size, chunk_size: 262144 }),
   });
-  const initJson = await initRes.json();
+  const initJson = await initRes.json().catch(() => ({}));
   if (!initRes.ok) { status.textContent = "Failed"; qs("upload-feedback").textContent = initJson.detail || "Upload init failed"; return; }
 
   const chunkSize = initJson.chunk_size || 262144;
@@ -1208,7 +1248,7 @@ async function handleNodeHQUpload() {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ upload_id: initJson.upload_id, sha256: hash.finishHex() }),
   });
-  const doneJson = await doneRes.json();
+  const doneJson = await doneRes.json().catch(() => ({}));
   if (doneRes.ok) {
     qs("upload-progress-bar").style.width = "100%";
     qs("upload-status-badge").textContent = "Verified SHA-256";
@@ -1236,20 +1276,32 @@ async function pushClipboard() {
   }
   const text = qs("clipboard-input").value;
   if (!text.trim()) { showDeckToast("Enter text to send."); return; }
-  const res = await apiFetch(apiUrl("/api/clipboard"), {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ text, source_device: "NodeHQ UI" }),
-  });
-  if (res.ok) {
-    qs("clipboard-input").value = "";
-    fetchClipboard();
+  try {
+    const res = await apiFetch(apiUrl("/api/clipboard"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text, source_device: "NodeHQ UI" }),
+    });
+    if (res.ok) {
+      qs("clipboard-input").value = "";
+      fetchClipboard();
+      return;
+    }
+    const err = await res.json().catch(() => ({}));
+    showDeckToast(err.detail || ("Clipboard send failed (HTTP " + res.status + ")"));
+  } catch (e) {
+    console.error(e);
+    showDeckToast("Clipboard send failed. Check the connection and try again.");
   }
 }
 
 async function fetchFiles(relPath = "") {
   const res = await apiFetch(apiUrl("/api/files/list?path=" + encodeURIComponent(relPath)));
-  if (!res.ok) return;
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    qs("files-list") && (qs("files-list").innerHTML = '<span class="side-k">' + escapeHtml(err.detail || ("Could not list this folder (HTTP " + res.status + ")")) + '</span>');
+    return;
+  }
   const data = await res.json();
   state.currentPath = data.path;
   qs("files-breadcrumbs").innerHTML = (data.breadcrumbs || [])
@@ -1270,7 +1322,16 @@ async function fetchFiles(relPath = "") {
 async function fetchPreview(relPath) {
   state.selectedFile = relPath;
   const res = await apiFetch(apiUrl("/api/files/preview?path=" + encodeURIComponent(relPath)));
-  if (!res.ok) return;
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    qs("preview-title").textContent = "Preview unavailable";
+    qs("preview-meta").textContent = err.detail || ("HTTP " + res.status);
+    qs("preview-content").textContent = "This file could not be previewed.";
+    const dl = qs("preview-download");
+    dl.classList.add("hidden");
+    dl.removeAttribute("href");
+    return;
+  }
   const d = await res.json();
   qs("preview-title").textContent = d.name;
   qs("preview-meta").textContent = d.path + " · " + fmtBytes(d.size);
@@ -1670,9 +1731,12 @@ async function init() {
     state.demo = state.serverDemo || new URLSearchParams(location.search).get("demo") === "1";
     document.body.classList.toggle("read-only-demo", state.readOnly);
     if (state.readOnly) {
-      ["quick-upload-btn", "nodehq-upload-btn", "clipboard-push-btn", "run-speedtest-btn", "side-speedtest-btn", "wol-device-btn"].forEach((id) => {
+      ["quick-upload-btn", "nodehq-upload-btn", "clipboard-push-btn", "clipboard-pull-btn", "run-speedtest-btn", "side-speedtest-btn", "wol-device-btn"].forEach((id) => {
         const el = qs(id);
-        if (el) el.disabled = true;
+        if (el) {
+          el.disabled = true;
+          el.title = "Unavailable in the read-only demo";
+        }
       });
       ["nodehq-file-input", "clipboard-input", "term-input", "new-session-name", "side-model-select", "local-ai-model-select"].forEach((id) => {
         const el = qs(id);
@@ -1840,10 +1904,26 @@ async function init() {
   });
   qs("clipboard-push-btn").addEventListener("click", pushClipboard);
   qs("clipboard-pull-btn").addEventListener("click", async () => {
-    const res = await apiFetch(apiUrl("/api/clipboard"));
-    if (res.ok) {
-      const d = await res.json();
-      if (d.latest) qs("clipboard-input").value = d.latest.text;
+    if (state.readOnly) {
+      showDeckToast("Unavailable in read-only demo");
+      return;
+    }
+    try {
+      const res = await apiFetch(apiUrl("/api/clipboard"));
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showDeckToast(d.detail || ("Could not pull the latest clipboard item (HTTP " + res.status + ")"));
+        return;
+      }
+      if (d.latest && d.latest.text) {
+        qs("clipboard-input").value = d.latest.text;
+        showDeckToast("Pulled the latest clipboard item");
+      } else {
+        showDeckToast("No clipboard items yet");
+      }
+    } catch (e) {
+      console.error(e);
+      showDeckToast("Could not pull the latest clipboard item. Check the connection and try again.");
     }
   });
 

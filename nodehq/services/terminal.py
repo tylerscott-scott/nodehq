@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import threading
 from functools import wraps
 import shlex
@@ -12,6 +13,18 @@ from typing import Any
 
 MAX_SANDBOX_SESSIONS = 12
 TMUX_KEYS = frozenset({"C-c", "C-l", "Escape", "Tab", "Up", "Down"})
+TMUX_FALLBACKS = ("/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "/usr/bin/tmux")
+
+
+def tmux_bin() -> str:
+    """Resolve tmux even when a service PATH omits Homebrew or /usr/local/bin."""
+    found = shutil.which("tmux")
+    if found:
+        return found
+    for path in TMUX_FALLBACKS:
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return "tmux"
 
 
 @dataclass
@@ -79,7 +92,7 @@ class TerminalManager:
         if not demo and self.mode == "tmux":
             try:
                 proc = subprocess.run(
-                    ["tmux", "list-sessions", "-F", "#{session_name}|#{session_windows}|#{session_attached}"],
+                    [tmux_bin(), "list-sessions", "-F", "#{session_name}|#{session_windows}|#{session_attached}"],
                     shell=False,
                     capture_output=True,
                     text=True,
@@ -125,7 +138,7 @@ class TerminalManager:
         if not demo and self.mode == "tmux":
             try:
                 proc = subprocess.run(
-                    ["tmux", "new-session", "-d", "-s", clean],
+                    [tmux_bin(), "new-session", "-d", "-s", clean],
                     shell=False,
                     capture_output=True,
                     text=True,
@@ -228,14 +241,14 @@ class TerminalManager:
         if not re.fullmatch(r"[\w-]{1,32}", session):
             raise ValueError("Invalid session name")
         try:
-            subprocess.run(["tmux", "send-keys", "-t", f"={session}:", key],
+            subprocess.run([tmux_bin(), "send-keys", "-t", f"={session}:", key],
                            capture_output=True, timeout=2, check=True)
         except (OSError, subprocess.SubprocessError) as exc:
             raise ValueError("tmux could not send the key") from exc
 
     def capture_pane(self, session: str) -> list[str]:
         try:
-            pane = subprocess.run(["tmux", "capture-pane", "-t", f"={session}:", "-p", "-S", "-20"],
+            pane = subprocess.run([tmux_bin(), "capture-pane", "-t", f"={session}:", "-p", "-S", "-20"],
                                   capture_output=True, text=True, errors="replace", timeout=2, check=True)
         except (OSError, subprocess.SubprocessError) as exc:
             raise ValueError("tmux could not read the pane") from exc
@@ -257,7 +270,7 @@ class TerminalManager:
             target = f"={clean}:"
             try:
                 for keys in (["-l", "--", cmd], ["C-m"]):
-                    subprocess.run(["tmux", "send-keys", "-t", target, *keys],
+                    subprocess.run([tmux_bin(), "send-keys", "-t", target, *keys],
                                    capture_output=True, timeout=2, check=True)
             except (OSError, subprocess.SubprocessError) as exc:
                 raise ValueError("tmux command failed") from exc
