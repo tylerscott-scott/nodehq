@@ -1,7 +1,7 @@
 services:
   nodehq:
     build: .
-    image: nodehq:1.0.0
+    image: nodehq:1.1.0
     container_name: nodehq
     restart: unless-stopped
     ports:

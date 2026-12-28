@@ -82,7 +82,7 @@ cp devices.local.example.json devices.local.json
 docker compose up -d
 ```
 
-For an instant local demo preview, set `NODEHQ_DEMO=1` and `NODEHQ_ALLOW_NO_AUTH=1` in `.env` (or uncomment those lines in `docker-compose.yml`). That preview is simulated, and demo uploads, clipboard, and terminal state can still be changed. For a strictly read-only demo, also set `NODEHQ_HOSTED_DEMO=1`, start the container, and open `http://127.0.0.1:8840/`. For live use, leave Demo off, set `TAILSCALE_ALLOWED_USERS` in `.env`, and run `tailscale serve --bg http://127.0.0.1:8840` on the Docker host. Edit `devices.local.json` and run `docker compose restart` to apply device changes. Check status with `docker compose ps`.
+For an instant local demo preview, set `NODEHQ_DEMO=1` and `NODEHQ_ALLOW_NO_AUTH=1` in `.env` (or uncomment those lines in `docker-compose.yml`). That preview is simulated, and demo uploads, clipboard, and terminal state can still be changed. For a strictly read-only demo, also set `NODEHQ_HOSTED_DEMO=1`, start the container, and open `http://127.0.0.1:8840/`. For live use, leave Demo off, set `TAILSCALE_ALLOWED_USERS` in `.env`, and run `tailscale serve --bg --https=8840 http://127.0.0.1:8840` on the Docker host. Edit `devices.local.json` and run `docker compose restart` to apply device changes. Check status with `docker compose ps`.
 
 Keep the Compose port mapping on `127.0.0.1:8840` and never publish `8840` publicly: Docker's port forwarder makes outside traffic look like it came from loopback. Live Docker mode needs access to the host's Tailscale, and `tailscale serve` runs on the Docker host.
 
@@ -103,7 +103,7 @@ nodehq
 ```
 
 ```sh
-tailscale serve --bg http://127.0.0.1:8840
+tailscale serve --bg --https=8840 http://127.0.0.1:8840
 ```
 
 Open the HTTPS address printed by Serve from a device on your tailnet. Serve forwards the browser’s Tailscale identity to NodeHQ. For programmatic access, set `NODEHQ_API_TOKEN` and send it to the HTTPS endpoint in an `Authorization: Bearer <token>` or `X-API-Token` header. Use a randomly generated ASCII token of at least 16 characters. Query-string tokens are rejected. Token clients can use the Serve endpoint without a Tailscale identity header. Browser mutations require an allowed Origin or same-origin Fetch Metadata.
@@ -138,6 +138,8 @@ The launcher reads environment variables and fills missing values from `.env`. V
 
 ### Shared files
 
+Drag and drop files onto the Transfers drop zone, or choose files there. Uploads are chunked and can be paused and resumed. NodeHQ verifies the completed file with SHA-256 before publishing it.
+
 Uploads accept up to **256 MiB per file** and up to 4 MiB per chunk. Each share has a 1 GiB staging quota, including space reserved for assembly and chunk overhead. A concurrent upload may leave insufficient space for a new one. NodeHQ checks the full-file SHA-256 before publishing and keeps existing files when names collide.
 
 ### Devices and Wake-on-LAN
@@ -150,7 +152,24 @@ Live host telemetry, including the Windows telemetry endpoint, samples the machi
 
 The Local AI throughput probe requests a fixed token budget (300 for llama.cpp, 200 for Ollama) and measures generation in tokens per second. A model can finish early, and elapsed time depends on the model and hardware. Model switching and simulated service restarts are available in Demo.
 
-## Roadmap (Coming in v1.1)
+### QR quick-share
+
+Each device card has a QR button. In live mode, the code opens this NodeHQ dashboard and keeps the Serve port, then uses `#device=<slug>` to scroll to and highlight that device. Demo and hosted-demo codes open the public demo at `https://nodehq.apps.grok.bot/#device=<slug>`.
+
+### macOS notch HUD
+
+An optional native Swift companion lives in `companion/macos-notch/`. It shows a top-center pill with online NodeHQ devices, local LLM generation speed in tok/s, and unified RAM and swap. It is read-only.
+
+From `companion/macos-notch/`:
+
+```sh
+swift build -c release
+.build/release/nodehq-notch
+```
+
+`swift run nodehq-notch` also launches it. See [companion/macos-notch/README.md](companion/macos-notch/README.md) for settings and smoke flags.
+
+## Roadmap (Coming in v1.2)
 
 1. An optional lightweight telemetry helper for live CPU, RAM, GPU, and disk readings from other Macs, Windows PCs, and Linux machines on your tailnet.
 2. Real service controls and a live log viewer for Docker, systemd, and launchd.
