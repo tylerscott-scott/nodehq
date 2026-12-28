@@ -131,6 +131,9 @@ def initialize(directory: Path, non_interactive: bool, force: bool) -> None:
         print(f"Open http://127.0.0.1:{port}/")
         print("After configuring live mode, share it on your tailnet with:")
     else:
+        print(f"On this computer, http://127.0.0.1:{port}/ shows setup instructions until Serve is running.")
         print("In another terminal, run:")
     cli = MAC_APP_CLI if tailscale_cli() == MAC_APP_CLI else "tailscale"
     print(f"{cli} serve --bg http://127.0.0.1:{port}")
+    if not demo:
+        print(f"Then open the HTTPS Serve address, including port {port}, for example https://<machine>.<tailnet>.ts.net:{port}/")

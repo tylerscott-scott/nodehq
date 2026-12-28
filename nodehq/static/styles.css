@@ -1944,3 +1944,5 @@ body.theme-glacier #transfers-card {
 @media (max-width: 480px) {
   .tx-actions .tx-btn { flex: 1 1 auto; min-height: 44px; }
 }
+
+.device-deeplink { outline: 3px solid #0a84ff; outline-offset: 4px; }

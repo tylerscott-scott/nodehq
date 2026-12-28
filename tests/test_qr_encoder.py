@@ -137,10 +137,14 @@ def share_urls():
 
 def test_share_urls(share_urls):
     assert share_urls[:5] == [
-        "https://mac-studio.example.tailnet.ts.net/", "http://100.64.10.10:8840/",
-        "http://[2001:db8::1]:8840/", "https://example.test/#device=node%20%231",
-        "https://example.test/#device=device",
+        "https://example.test/#device=mac-studio", "https://example.test/#device=short",
+        "https://example.test/#device=device", "https://example.test/#device=user-example",
+        "https://example.test/#device=user-example",
     ]
+    for url in share_urls[:5]:
+        assert ":8840" not in url or url.startswith("https://example.test:8840/")
+        assert "mac-studio.example.tailnet.ts.net" not in url
+        assert "100.64.10.10" not in url
     for url in share_urls[5:]:
         assert re.fullmatch(r"https://nodehq\.apps\.grok\.bot/#device=[a-z0-9-]+", url)
         assert url.endswith("#device=workstation-a")
