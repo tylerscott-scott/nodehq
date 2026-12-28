@@ -198,13 +198,37 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     # --- Local AI + Models + Throughput Test + 24h Tokens ---
+    _PLACEHOLDER_MODELS = {"Not connected", "Not configured", "No model loaded", "Unknown model", "llama-server model", ""}
+
+    async def _models_with_active(effective_demo: bool, snap: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Show the single loaded model in the dropdown when no model switcher is configured."""
+        block = app.state.v2.get_models(effective_demo)
+        if effective_demo or block.get("models"):
+            return block
+        name = ""
+        if snap is not None:
+            if not snap.get("reachable"):
+                return block
+            name = str((snap.get("model") or {}).get("name") or "").strip()
+        if name in _PLACEHOLDER_MODELS:
+            name = str(await app.state.local_ai.active_model_name() or "").strip()
+        if name in _PLACEHOLDER_MODELS:
+            return block
+        return {
+            **block,
+            "switch_supported": False,
+            "active_model_id": "active",
+            "models": [{"id": "active", "label": name}],
+            "note": "Single active model on llama.cpp server",
+        }
+
     @app.get("/api/local-ai")
     async def api_local_ai(demo: bool | None = Query(default=None)) -> dict[str, Any]:
         effective = _is_demo(demo)
         snap = await app.state.local_ai.get_snapshot(
             demo=effective, demo_model=app.state.v2.demo_model() if effective else None
         )
-        snap["models"] = app.state.v2.get_models(effective)
+        snap["models"] = await _models_with_active(effective, snap)
         snap["configured"] = bool(app.state.settings.local_llm_configured)
         snap["label"] = "Local AI" if effective else cfg.local_llm_label
         return snap
@@ -222,7 +246,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/local-ai/models")
     async def api_local_ai_models(demo: bool = False) -> dict[str, Any]:
-        return app.state.v2.get_models(_is_demo(demo))
+        return await _models_with_active(_is_demo(demo))
 
     @app.post("/api/local-ai/switch")
     async def api_local_ai_switch(payload: dict[str, Any], demo: bool | None = Query(default=None)) -> dict[str, Any]:

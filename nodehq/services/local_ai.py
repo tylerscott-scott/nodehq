@@ -16,6 +16,8 @@ from nodehq.services.demo_models import DEMO_MODELS
 from nodehq.services.telemetry import collect_host_telemetry
 from nodehq.services.token_store import TokenUsageStore
 
+_PLACEHOLDER_MODEL_NAMES = {"Not connected", "Not configured", "No model loaded", "Unknown model", "llama-server model", ""}
+
 # Handles quoted label values containing spaces/braces, optional trailing timestamp,
 # and rejects NaN/Inf/+Inf via _safe_float.
 PROM_LINE_RE = re.compile(
@@ -199,6 +201,10 @@ class LocalAITelemetryService:
         self._live_history: deque[dict[str, Any]] = deque(maxlen=history_size)
         self._demo_history: deque[dict[str, Any]] = deque(maxlen=history_size)
         self._demo_model_id = None
+        # Latest completed measurement (throughput test or live generation), kept so the
+        # sidebar still shows real numbers after llama-server returns to idle.
+        self._last_measured: dict[str, Any] | None = None
+        self._last_model_name: str | None = None
 
     def _ensure_demo_history(self, now: float, model: dict[str, Any]) -> None:
         if self._demo_model_id == model["id"]:
@@ -449,7 +455,10 @@ class LocalAITelemetryService:
         self._live_history.append(point)
 
         status_str = str((health or {}).get("status", "ok"))
-        return {
+        generating = (active_slots is not None and active_slots > 0) or any(
+            s.get("state") == "generating" for s in normalized_slots
+        )
+        return self._apply_idle_fallback({
             "mode": "live",
             "telemetry_label": "Live",
             "reachable": True,
@@ -483,7 +492,7 @@ class LocalAITelemetryService:
             },
             "hardware": hw,
             "history": list(self._live_history),
-        }
+        }, generating)
 
     async def _ollama_snapshot(self, http: httpx.AsyncClient) -> dict[str, Any] | None:
         """Fallback for Ollama endpoints, which have no llama.cpp /health or /metrics."""
@@ -531,7 +540,7 @@ class LocalAITelemetryService:
             }
             for i, m in enumerate(running or [])
         ]
-        return {
+        snapshot = {
             "mode": "live",
             "telemetry_label": "Live",
             "reachable": True,
@@ -563,6 +572,7 @@ class LocalAITelemetryService:
             "hardware": hw,
             "history": list(self._live_history),
         }
+        return self._apply_idle_fallback(snapshot, False)
 
     def not_configured_snapshot(self) -> dict[str, Any]:
         t = time.time()
@@ -669,6 +679,92 @@ class LocalAITelemetryService:
             if close_client:
                 await http.aclose()
 
+    def _remember_model(self, snap: dict[str, Any]) -> None:
+        name = str((snap.get("model") or {}).get("name") or "").strip()
+        if snap.get("reachable") and name and name not in _PLACEHOLDER_MODEL_NAMES:
+            self._last_model_name = name
+        else:
+            # Unloaded or unreachable: never keep advertising a stale model.
+            self._last_model_name = None
+
+    def _apply_idle_fallback(self, snap: dict[str, Any], generating: bool) -> dict[str, Any]:
+        """Fill blank idle telemetry from the latest real measurement.
+
+        Live telemetry always wins: values are only filled when the live reading is
+        null and no slot is generating. History and 24h token totals are untouched.
+        """
+        self._remember_model(snap)
+        perf = snap.get("performance") or {}
+        if generating or not snap.get("reachable"):
+            if generating and perf.get("gen_tps") is not None:
+                prev = self._last_measured or {}
+                same_model = prev.get("model") in (None, self._last_model_name)
+                merged = dict(prev) if same_model else {}
+                merged.update({
+                    "gen_tps": perf.get("gen_tps"),
+                    "ts": snap.get("updated_at"),
+                    "source": "live",
+                    "model": self._last_model_name,
+                })
+                # Keep earlier measured prefill, draft acceptance and peak when this poll did not measure them.
+                for key in ("prompt_tps", "draft_accept_pct"):
+                    if perf.get(key) is not None or key not in merged:
+                        merged[key] = perf.get(key)
+                peaks = [v for v in (merged.get("peak_tps"), perf.get("gen_tps")) if v is not None]
+                merged["peak_tps"] = max(peaks) if peaks else None
+                self._last_measured = merged
+            return snap
+        last = self._last_measured
+        if last is not None and last.get("model") not in (None, self._last_model_name):
+            last = None
+            self._last_measured = None
+        if not last:
+            return snap
+        filled = []
+        for key in ("gen_tps", "draft_accept_pct", "prompt_tps"):
+            if perf.get(key) is None and last.get(key) is not None:
+                perf[key] = last[key]
+                filled.append(key)
+        if filled:
+            perf["metrics_filled"] = filled
+        if last.get("peak_tps") is not None:
+            perf["peak_tps"] = last["peak_tps"]
+        if filled:
+            perf["metrics_source"] = "speedtest" if last.get("source") == "speedtest" else "last_run"
+            perf["measured_at"] = last.get("ts")
+        return snap
+
+    async def active_model_name(self) -> str | None:
+        """Name of the model currently loaded, from the last snapshot or a quick probe."""
+        if not self.base_url:
+            return None
+        try:
+            async with httpx.AsyncClient(timeout=1.5) as http:
+                try:
+                    r = await http.get(f"{self.base_url}/props")
+                    if r.status_code == 200 and isinstance(r.json(), dict):
+                        props = r.json()
+                        path = str(props.get("model_path") or props.get("model_alias") or "")
+                        if path:
+                            self._last_model_name = friendly_model_name(path, props)
+                            return self._last_model_name
+                except Exception:
+                    pass
+                try:
+                    r = await http.get(f"{self.base_url}/api/ps")
+                    if r.status_code == 200:
+                        running = [m for m in (r.json().get("models") or []) if isinstance(m, dict)]
+                        if running:
+                            name = str(running[0].get("name") or running[0].get("model") or "")
+                            if name:
+                                self._last_model_name = name
+                                return name
+                except Exception:
+                    pass
+        except Exception:
+            return None
+        return None
+
     def record_speedtest(self, result: dict[str, Any], now: float | None = None) -> None:
         """Push real measured live speed-test samples into live history and the 24h token store."""
         t = now if now is not None else time.time()
@@ -688,6 +784,16 @@ class LocalAITelemetryService:
                 "draft_accept_pct": result.get("draft_accept_pct"),
                 "source": "speedtest",
             })
+        if result.get("avg_tps") is not None or result.get("draft_accept_pct") is not None:
+            self._last_measured = {
+                "gen_tps": result.get("avg_tps"),
+                "peak_tps": result.get("peak_tps"),
+                "prompt_tps": prompt_tps,
+                "draft_accept_pct": result.get("draft_accept_pct"),
+                "ts": round(t, 2),
+                "source": "speedtest",
+                "model": (str(result.get("model") or "").strip() if str(result.get("model") or "").strip() not in _PLACEHOLDER_MODEL_NAMES else "") or self._last_model_name,
+            }
         # llama.cpp exposes cumulative /metrics counters, which already include
         # benchmark tokens. Never book llama.cpp benchmark tokens separately,
         # even when the benchmark runs before the first metrics scrape.

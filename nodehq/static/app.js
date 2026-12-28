@@ -511,16 +511,29 @@ function renderHistoryChart(history, baselineTps) {
     '<circle cx="' + lastX + '" cy="' + lastY + '" r="4.5" fill="' + chartPalette().line + '" stroke="' + chartPalette().dotStroke + '" stroke-width="2"/>';
 }
 
-function populateModelSelects(modelsBlock) {
-  const opts = (modelsBlock?.models || [])
-    .map((m) => '<option value="' + escapeHtml(m.id) + '"' + (m.id === modelsBlock.active_model_id ? " selected" : "") + ">" + escapeHtml(m.label) + "</option>")
+function populateModelSelects(modelsBlock, activeModelName) {
+  let models = modelsBlock?.models || [];
+  let activeId = modelsBlock?.active_model_id;
+  const singleActive = !models.length && typeof activeModelName === "string" && activeModelName.trim()
+    && !["Not connected", "Not configured", "No model loaded", "Unknown model"].includes(activeModelName.trim());
+  if (singleActive) {
+    models = [{ id: "active", label: activeModelName.trim() }];
+    activeId = "active";
+  }
+  const opts = models
+    .map((m) => '<option value="' + escapeHtml(m.id) + '"' + (m.id === activeId ? " selected" : "") + ">" + escapeHtml(m.label) + "</option>")
     .join("");
   for (const id of ["side-model-select", "local-ai-model-select"]) {
     const el = qs(id);
     if (el && el.innerHTML !== opts) el.innerHTML = opts;
     if (el) {
-      el.value = modelsBlock?.active_model_id || "";
-      el.disabled = state.readOnly || !opts || !(state.demo || modelsBlock.switch_supported === true);
+      el.value = activeId || "";
+      el.disabled = state.readOnly || !opts || !(state.demo || modelsBlock?.switch_supported === true);
+      if (opts && modelsBlock?.switch_supported !== true && !state.demo) {
+        el.title = modelsBlock?.note || "Single active model on llama.cpp server";
+      } else {
+        el.removeAttribute("title");
+      }
     }
   }
 }
@@ -552,7 +565,21 @@ function renderLocalAI(data) {
     qs("side-gen-tps").textContent = formatMetric(perf.gen_tps, 1, " tok/s");
     if (qs("job-local-ai-text")) qs("job-local-ai-text").textContent = formatMetric(perf.gen_tps, 1, " tok/s");
     qs("side-draft-pct").textContent = perf.draft_accept_pct != null ? Number(perf.draft_accept_pct).toFixed(1) + "%" : "N/A";
-    qs("side-prompt-tps").textContent = formatMetric(perf.prompt_tps, 0, " t/s prefill");
+    const fromLast = perf.metrics_source === "speedtest" ? " · last test" : perf.metrics_source === "last_run" ? " · last run" : "";
+    if (Number.isFinite(perf.prompt_tps)) {
+      qs("side-prompt-tps").textContent = formatMetric(perf.prompt_tps, 0, " t/s prefill");
+    } else if (Number.isFinite(perf.peak_tps)) {
+      qs("side-prompt-tps").textContent = "Peak " + perf.peak_tps.toFixed(1) + " tok/s";
+    } else if (data.reachable && model.name && !["Not connected", "Not configured"].includes(model.name)) {
+      qs("side-prompt-tps").textContent = model.name;
+    } else {
+      qs("side-prompt-tps").textContent = "—";
+    }
+    const genTitle = fromLast ? "From the " + (perf.metrics_source === "speedtest" ? "latest throughput test" : "last generation") : "";
+    const filled = new Set(perf.metrics_filled || []);
+    qs("side-prompt-tps").title = genTitle;
+    qs("side-gen-tps").title = filled.has("gen_tps") ? genTitle : "";
+    qs("side-draft-pct").title = filled.has("draft_accept_pct") ? genTitle : "";
     qs("side-local-ai-mode").textContent = isDemo ? "Demo" : "Live";
     qs("side-saved-usd").textContent = tok.cloud_saved_usd_24h == null ? "—" : "$" + formatMetric(tok.cloud_saved_usd_24h, 2);
     qs("side-tokens-24h").textContent = tok.total_tokens_24h?.toLocaleString() ?? "—";
@@ -560,7 +587,7 @@ function renderLocalAI(data) {
     renderMintSpark(qs("side-spark-gen"), data.history || []);
   }
 
-  populateModelSelects(data.models);
+  populateModelSelects(data.models, data.reachable === false ? "" : model.name);
 
   // Full Local AI View
   qs("local-ai-source-badge").textContent = isDemo ? "DEMO" : "LIVE";
