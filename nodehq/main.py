@@ -417,34 +417,56 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return app.state.v2.get_clipboard(_is_demo(demo), reveal)
 
     @app.post("/api/clipboard")
-    def api_clipboard_post(payload: ClipboardPush, demo: bool = False) -> dict[str, Any]:
+    def api_clipboard_post(payload: ClipboardPush, request: Request, demo: bool = False) -> dict[str, Any]:
         text = payload.body if payload.body is not None else payload.text
         if text is None:
             raise HTTPException(400, "Clipboard text is required")
         return app.state.v2.push_clipboard(
             text, payload.source_device, demo=_is_demo(demo), kind=payload.kind,
             ttl_seconds=payload.ttl_seconds, sensitive=payload.sensitive,
+            actor=getattr(request.state, "actor", None),
         )
 
     @app.exception_handler(ClipNotFound)
     async def clip_not_found(request, exc):
         return JSONResponse({"detail": "Clip not found"}, status_code=404)
 
+    def _demo_readonly(demo: bool) -> JSONResponse | None:
+        if not _is_demo(demo):
+            return None
+        return JSONResponse({"detail": "Read-only demo", "error": "demo_readonly"}, status_code=403)
+
     @app.delete("/api/clipboard/{clip_id}")
-    def api_clipboard_delete(clip_id: str, demo: bool = False):
-        return app.state.v2.clipboard.change(clip_id, "delete")
+    def api_clipboard_delete(clip_id: str, request: Request, demo: bool = False):
+        blocked = _demo_readonly(demo)
+        if blocked is not None:
+            return blocked
+        return app.state.v2.change_clipboard(clip_id, "delete", demo=False,
+                                             actor=getattr(request.state, "actor", None))
 
     @app.post("/api/clipboard/{clip_id}/pin")
-    def api_clipboard_pin(clip_id: str, demo: bool = False):
-        return app.state.v2.clipboard.change(clip_id, "pin")
+    def api_clipboard_pin(clip_id: str, request: Request, demo: bool = False):
+        blocked = _demo_readonly(demo)
+        if blocked is not None:
+            return blocked
+        return app.state.v2.change_clipboard(clip_id, "pin", demo=False,
+                                             actor=getattr(request.state, "actor", None))
 
     @app.post("/api/clipboard/{clip_id}/unpin")
-    def api_clipboard_unpin(clip_id: str, demo: bool = False):
-        return app.state.v2.clipboard.change(clip_id, "unpin")
+    def api_clipboard_unpin(clip_id: str, request: Request, demo: bool = False):
+        blocked = _demo_readonly(demo)
+        if blocked is not None:
+            return blocked
+        return app.state.v2.change_clipboard(clip_id, "unpin", demo=False,
+                                             actor=getattr(request.state, "actor", None))
 
     @app.put("/api/clipboard/{clip_id}")
-    def api_clipboard_edit(clip_id: str, payload: ClipboardEdit, demo: bool = False):
-        return app.state.v2.clipboard.change(clip_id, "edit", payload.body, payload.kind)
+    def api_clipboard_edit(clip_id: str, payload: ClipboardEdit, request: Request, demo: bool = False):
+        blocked = _demo_readonly(demo)
+        if blocked is not None:
+            return blocked
+        return app.state.v2.change_clipboard(clip_id, "edit", demo=False, body=payload.body,
+                                             kind=payload.kind, actor=getattr(request.state, "actor", None))
 
     # --- Terminal / tmux ---
     terminal = app.state.terminal

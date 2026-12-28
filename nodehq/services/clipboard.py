@@ -20,6 +20,8 @@ from nodehq.services.v2_services import NodeHQError
 
 MAX_CLIPBOARD_BYTES = 100 * 1024
 HISTORY_LIMIT = 5
+PINNED_LIMIT = 50
+SENSITIVE_DEFAULT_TTL = 300
 Kind = Literal["text", "url", "snippet"]
 Timestamp = Annotated[float, Field(allow_inf_nan=False, strict=True)]
 
@@ -78,16 +80,41 @@ class Clipboard:
             rows = json.loads(self._path.read_text(encoding="utf-8"))
             items = [Clip(**row) for row in rows]
             if len({c.id for c in items}) != len(items):
+                self._quarantine()
                 return []
             for item in items:
                 if str(UUID(item.id, version=4)) != item.id:
+                    self._quarantine()
                     return []
                 if item.ttl_expires_at is not None and (item.pinned or item.ttl_expires_at <= item.created_at):
+                    self._quarantine()
                     return []
                 check_size(item.body)
             return items
-        except (FileNotFoundError, ValueError, TypeError, NodeHQError):
+        except FileNotFoundError:
             return []
+        except (ValueError, TypeError, NodeHQError):
+            self._quarantine()
+            return []
+
+    def _quarantine(self) -> None:
+        if self._path is None or not self._path.exists():
+            return
+        target = self._path.with_name(self._path.name + ".corrupt")
+        if target.exists():
+            index = 1
+            while True:
+                candidate = self._path.with_name(f"{self._path.name}.corrupt.{index}")
+                if not candidate.exists():
+                    target = candidate
+                    break
+                index += 1
+        try:
+            os.replace(self._path, target)
+        except OSError:
+            logging.getLogger(__name__).warning("Clipboard state was unreadable and could not be moved aside")
+            return
+        logging.getLogger(__name__).warning("Clipboard state was unreadable; moved to %s", target.name)
 
     def _save(self, items: list[Clip]) -> None:
         # Publish in memory only after the atomic replacement succeeds.
@@ -105,9 +132,9 @@ class Clipboard:
                     tmp.unlink(missing_ok=True)
         self._items = items
 
-    def _record(self, event: str, item: Clip) -> None:
+    def _record(self, event: str, item: Clip, actor: str | None = None) -> None:
         if self._audit:
-            record(self._audit, f"clipboard.{event}", item.id)
+            record(self._audit, f"clipboard.{event}", item.id, actor=actor)
 
     def _expire(self, now: float) -> None:
         expired = [c for c in self._items if not c.pinned and c.ttl_expires_at is not None
@@ -134,21 +161,24 @@ class Clipboard:
         self._save([c for c in items if c.pinned or c.id in recent])
 
     def push(self, body: str, source_device: str, kind: Kind | None,
-             ttl_seconds: float | None, sensitive: bool) -> dict[str, Any]:
+             ttl_seconds: float | None, sensitive: bool, actor: str | None = None) -> dict[str, Any]:
         with self._lock:
             now = time.time()
             self._expire(now)
             check_size(body)
+            if sensitive and ttl_seconds is None:
+                ttl_seconds = SENSITIVE_DEFAULT_TTL
             item = Clip(id=str(uuid4()), body=body, kind=kind or infer_kind(body),
                         source_device=source_device.strip()[:48] or "Browser",
                         pinned=False, sensitive=sensitive, created_at=now, updated_at=now,
                         ttl_expires_at=now + ttl_seconds if ttl_seconds is not None else None)
             self._prepend(item, self._items)
-            self._record("push", item)
+            self._record("push", item, actor)
             return item.entry(item.id)
 
     def change(self, clip_id: str, action: Literal["pin", "unpin", "edit", "delete"],
-               body: str | None = None, kind: Kind | None = None) -> dict[str, Any]:
+               body: str | None = None, kind: Kind | None = None,
+               actor: str | None = None) -> dict[str, Any]:
         with self._lock:
             now = time.time()
             self._expire(now)
@@ -158,7 +188,7 @@ class Clipboard:
             others = [c for c in self._items if c.id != clip_id]
             if action == "delete":
                 self._save(others)
-                self._record(action, item)
+                self._record(action, item, actor)
                 return {"id": clip_id, "deleted": True}
             if action == "edit":
                 if not item.pinned or body is None:
@@ -169,11 +199,13 @@ class Clipboard:
                 pinned = action == "pin"
                 if item.pinned == pinned:
                     return item.entry()
+                if pinned and sum(1 for c in self._items if c.pinned) >= PINNED_LIMIT:
+                    raise NodeHQError(f"Pinned clipboard limit is {PINNED_LIMIT}")
                 updated = Clip(**dict(item, pinned=pinned, ttl_expires_at=None, updated_at=now))
             # An older pin must survive returning to a full five-item history.
             if action == "unpin":
                 self._prepend(updated, others)
             else:
                 self._save([updated if c.id == clip_id else c for c in self._items])
-            self._record(action, updated)
+            self._record(action, updated, actor)
             return updated.entry()

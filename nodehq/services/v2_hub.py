@@ -296,11 +296,17 @@ class NodeHQV2Manager:
 
     def push_clipboard(self, text: str, source_device: str = "Browser", *, demo: bool,
                        kind: Kind | None = None, ttl_seconds: float | None = None,
-                       sensitive: bool = False) -> dict[str, Any]:
+                       sensitive: bool = False, actor: str | None = None) -> dict[str, Any]:
         store = self._demo_clipboard if demo else self.clipboard
         if demo and source_device not in {"Mac Studio", "Windows PC", "iPhone", "Alienware PC"}:
             source_device = "Browser"
-        return store.push(text, source_device, kind, ttl_seconds, sensitive)
+        return store.push(text, source_device, kind, ttl_seconds, sensitive, actor=actor)
+
+    def change_clipboard(self, clip_id: str, action: str, *, demo: bool,
+                         body: str | None = None, kind: Kind | None = None,
+                         actor: str | None = None) -> dict[str, Any]:
+        store = self._demo_clipboard if demo else self.clipboard
+        return store.change(clip_id, action, body, kind, actor=actor)
 
     def sweep_clipboards(self) -> None:
         self._demo_clipboard.sweep()

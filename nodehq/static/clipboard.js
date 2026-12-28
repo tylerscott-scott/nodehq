@@ -79,7 +79,7 @@ export function initClipboard({ state, apiFetch, apiUrl, showDeckToast: toast })
     if (latest && clip.pinned) meta.append(element("span", "", "Latest"));
     if (clip.ttl_expires_at) meta.append(element("span", "clip-timer"));
     const masked = clip.sensitive && clip.body == null;
-    const preview = element("div", "clip-preview", masked ? "Sensitive ••••••••" : clip.preview);
+    const preview = element("div", "clip-preview", masked ? "Sensitive ••••••••" : clip.body);
     const actions = element("div", "clip-actions");
     function action(key, label, handler, disabled = false) {
       const button = element("button", "clip-" + key, label);
@@ -103,7 +103,16 @@ export function initClipboard({ state, apiFetch, apiUrl, showDeckToast: toast })
     });
     action("copy", "Copy", async () => {
       try {
-        await navigator.clipboard.writeText(clip.body);
+        if (navigator.clipboard && window.isSecureContext) await navigator.clipboard.writeText(clip.body);
+        else {
+          const ta = document.createElement("textarea");
+          ta.value = clip.body; ta.setAttribute("readonly", "");
+          ta.style.position = "fixed"; ta.style.opacity = "0";
+          document.body.appendChild(ta); ta.select();
+          const copied = document.execCommand("copy");
+          ta.remove();
+          if (!copied) throw new Error();
+        }
         toast("Copied");
       } catch { toast("Couldn’t copy. Check clipboard access."); }
     }, masked);
@@ -120,6 +129,15 @@ export function initClipboard({ state, apiFetch, apiUrl, showDeckToast: toast })
     action("delete", "Delete", button => mutate(button, "DELETE", "/" + clip.id), state.demo);
     row.append(meta, preview, actions);
     return row;
+  }
+
+  function setUnavailable(failed) {
+    const existing = history.querySelector(".clip-status");
+    if (!failed) { existing?.remove(); return; }
+    if (existing) return;
+    const status = element("p", "clip-status", "Clipboard unavailable");
+    status.setAttribute("role", "status");
+    history.prepend(status);
   }
 
   function tick() {
@@ -159,6 +177,7 @@ export function initClipboard({ state, apiFetch, apiUrl, showDeckToast: toast })
       clockOffset = data.server_time - Date.now() / 1000;
       revealed = data.history.some(c => c.id === reveal) ? reveal : null;
       render(data.history);
+      setUnavailable(false);
       tick();
       if (pull) {
         if (!data.latest) return toast("No clipboard items yet");
@@ -169,6 +188,7 @@ export function initClipboard({ state, apiFetch, apiUrl, showDeckToast: toast })
     } catch {
       if (id === requestId) {
         hideRevealed();
+        setUnavailable(true);
         if (pull || reveal) toast("Couldn’t load the clipboard.");
       }
     } finally {

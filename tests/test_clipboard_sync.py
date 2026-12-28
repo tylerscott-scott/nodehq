@@ -126,8 +126,11 @@ def test_expiry_and_reload(client: TestClient, settings: Settings, tmp_path: Pat
     audit = (tmp_path / "audit.jsonl").read_text()
     assert all(body not in audit for body in [transient["body"], pin["body"], "updated sample"])
     events = [json.loads(line) for line in audit.splitlines()]
-    assert all(set(e) == {"event", "clip_id"} for e in events)
-    assert {"event": "clipboard.expire", "clip_id": transient["id"]} in events
+    assert all(set(e) == {"time", "actor", "event", "clip_id"} for e in events)
+    assert all(e["time"] for e in events)
+    expired = next(e for e in events if e["event"] == "clipboard.expire")
+    assert expired["clip_id"] == transient["id"] and expired["actor"] is None
+    assert all(e["actor"] for e in events if e["event"] != "clipboard.expire")
     assert {e["event"] for e in events} == {
         "clipboard." + key for key in ["push", "expire", "pin", "edit", "unpin", "delete"]
     }
@@ -209,3 +212,62 @@ def test_failed_replace_keeps_previous_state(settings: Settings, tmp_path: Path,
     assert manager.get_clipboard(False)["history"] == [original]
     assert NodeHQV2Manager(settings).get_clipboard(False)["history"] == [original]
     assert list((tmp_path / "state").iterdir()) == [tmp_path / "state/clipboard.json"]
+
+
+def test_corrupt_state_is_moved_aside(settings: Settings, tmp_path: Path) -> None:
+    file = tmp_path / "state/clipboard.json"
+    file.parent.mkdir()
+    file.write_text("{")
+    manager = NodeHQV2Manager(settings)
+    assert manager.get_clipboard(False)["latest"] is None
+    corrupt = tmp_path / "state/clipboard.json.corrupt"
+    assert corrupt.read_text() == "{"
+    manager.push_clipboard("recovered", demo=False)
+    assert corrupt.read_text() == "{"
+    assert json.loads(file.read_text())[0]["body"] == "recovered"
+
+
+def test_pinned_limit(client: TestClient) -> None:
+    ids = []
+    for n in range(51):
+        clip_id = push(client, body=f"pin {n}")["id"]
+        ids.append(clip_id)
+        if n < 50:
+            assert client.post(f"{API}/{clip_id}/pin").status_code == 200
+    blocked = client.post(f"{API}/{ids[50]}/pin")
+    assert blocked.status_code == 400
+    assert "50" in blocked.json()["detail"]
+    assert client.post(f"{API}/{ids[0]}/pin").json()["pinned"]
+    history = client.get(API).json()["history"]
+    assert sum(1 for clip in history if clip["pinned"]) == 50
+
+
+def test_sensitive_default_ttl(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 5000.0
+    monkeypatch.setattr(clipboard, "time", SimpleNamespace(time=lambda: now))
+    sensitive = push(client, body="secret sample", sensitive=True)
+    assert sensitive["ttl_expires_at"] == now + 300
+    plain = push(client, body="plain sample")
+    assert plain["ttl_expires_at"] is None
+    explicit = push(client, body="timed sample", sensitive=True, ttl_seconds=60)
+    assert explicit["ttl_expires_at"] == now + 60
+
+
+def test_unauthenticated_clipboard_writes_are_rejected(settings: Settings) -> None:
+    with TestClient(create_app(settings), base_url="http://localhost") as anon:
+        clip_id = "00000000-0000-4000-8000-000000000001"
+        for method, suffix in [("DELETE", ""), ("POST", "/pin"), ("POST", "/unpin"), ("PUT", "")]:
+            response = anon.request(method, f"{API}/{clip_id}{suffix}", json={"body": "nope"})
+            assert response.status_code == 401
+
+
+def test_demo_handler_does_not_touch_live_store(settings: Settings, tmp_path: Path) -> None:
+    live = NodeHQV2Manager(settings)
+    saved = live.push_clipboard("live sample", demo=False)
+    before = (tmp_path / "state/clipboard.json").read_bytes()
+    demo_clip = live.push_clipboard("demo sample", demo=True)
+    live.change_clipboard(demo_clip["id"], "pin", demo=True)
+    assert live.get_clipboard(True)["latest"]["pinned"]
+    assert (tmp_path / "state/clipboard.json").read_bytes() == before
+    assert live.get_clipboard(False)["latest"]["id"] == saved["id"]
+    assert not live.get_clipboard(False)["latest"]["pinned"]
