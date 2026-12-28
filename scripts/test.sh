@@ -13,6 +13,7 @@ fi
 node --check nodehq/static/app.js
 node --check nodehq/static/clipboard.js
 node --check nodehq/static/sha256.js
+node --check nodehq/static/qr.js
 
 if node tests/e2e/verify.mjs --check; then
   exec node tests/e2e/verify.mjs

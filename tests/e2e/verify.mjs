@@ -89,6 +89,48 @@ async function assertNoHorizontalOverflow(page, label) {
   );
 }
 
+async function verifyQR(page, theme) {
+  const errors = [];
+  const collect = message => { if (message.type() === "error") errors.push(message.text()); };
+  page.on("console", collect);
+  const {width, height} = page.viewportSize();
+  const trigger = page.getByRole("button", {name: "Show QR code for Mac Studio"});
+  const dialog = page.getByRole("dialog", {name: "Share Mac Studio"});
+  const expected = "https://nodehq.apps.grok.bot/demo/workstation";
+  assert.equal(await page.locator("#fleet-grid [data-device-id] .hw-qr").count(), 6);
+  assert.equal(await page.locator(".other-grid .hw-qr").count(), 2);
+  await trigger.click();
+  await dialog.waitFor();
+  assert.ok(await dialog.evaluate(el => el.matches(":modal") && el.scrollWidth <= el.clientWidth));
+  assert.ok(await page.locator("#cmd-modal").isHidden());
+  assert.equal(await dialog.locator(".qr-url").textContent(), expected);
+  assert.ok(await dialog.getByText("Demo preview").isVisible());
+  assert.ok(await dialog.locator("svg").evaluate(svg => {
+    const {width, height} = svg.viewBox.baseVal;
+    return width === height && width >= 29 && svg.querySelector("path").getAttribute("d").split("M").length > 200;
+  }));
+  await dialog.evaluate(el => Promise.all(el.getAnimations().map(a => a.finished)));
+  const filename = `qr-${theme}-${width}x${height}.png`;
+  await screenshot(page, filename);
+  console.log(path.join(PROOF_DIR, filename));
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
+  if (theme === "glacier") {
+    assert.ok(await trigger.evaluate(el => document.activeElement === el));
+    await trigger.press("Enter");
+    await dialog.getByRole("button", { name: "Copy link" }).click();
+    await dialog.getByRole("button", { name: "Copied" }).waitFor();
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), expected);
+    await dialog.getByRole("button", { name: "Close" }).click();
+    await dialog.waitFor({ state: "hidden" });
+    await trigger.click();
+    await page.mouse.click(8, 8);
+    await dialog.waitFor({ state: "hidden" });
+  }
+  page.off("console", collect);
+  assert.deepEqual(errors, []);
+}
+
 const server = spawn(
   existsSync(path.join(ROOT, ".venv/bin/python")) ? path.join(ROOT, ".venv/bin/python") : "python3",
   ["-m", "nodehq"],
@@ -142,6 +184,7 @@ try {
   await assertNoHorizontalOverflow(page, "connections-1440x900");
   await screenshot(page, "v2-connections-home-1440x900.png");
   await screenshot(page, "v21-library-1440x900.png");
+  await verifyQR(page, "glacier");
   assert.equal(await page.getAttribute("#fleet-grid", "data-view"), "library");
   assert.ok(await page.locator("#jobs-strip").isVisible());
   assert.ok(await page.locator("#refresh-btn").isVisible());
@@ -159,6 +202,7 @@ try {
   await screenshot(page, "v21-live-1440x900.png");
   for (const theme of ["glacier", "slate", "dusk"]) {
     await page.waitForSelector("body.theme-" + theme);
+    if (theme !== "glacier") await verifyQR(page, theme);
     await screenshot(page, "desktop-metrics-" + theme + ".png");
     await page.click("#theme-cycle-btn");
   }
@@ -166,6 +210,16 @@ try {
   await page.waitForSelector(".hw-row");
   await assertNoHorizontalOverflow(page, "compact-1440x900");
   await screenshot(page, "v21-compact-1440x900.png");
+  await page.click("#other-nodes-toggle");
+  for (const width of [768, 1150, 1440]) {
+    await page.setViewportSize({ width, height: 900 });
+    assert.ok(await page.locator(".hw-row").evaluateAll(rows =>
+      rows.every(row => row.scrollWidth <= row.clientWidth + 1)), `Compact actions overflow at ${width}px`);
+  }
+  await page.locator(".other-grid .hw-qr").first().click();
+  await page.locator("dialog:modal svg").waitFor();
+  await page.keyboard.press("Escape");
+  await page.click("#other-nodes-toggle");
   await page.click('.view-switch-btn[data-view="library"]');
   await page.waitForSelector(".hw-card .hw-img");
   await page.click('.hw-star[data-star="windows-pc"]');
@@ -417,6 +471,7 @@ try {
     deviceScaleFactor: 2,
     hasTouch: true,
     isMobile: true,
+    permissions: ["clipboard-read", "clipboard-write"],
   });
   const mPage = await mobileCtx.newPage();
   const mErrors = [];
@@ -437,6 +492,7 @@ try {
   assert.ok(await mPage.locator("#refresh-btn").isVisible());
   for (const theme of ["glacier", "slate", "dusk"]) {
     await mPage.waitForSelector("body.theme-" + theme);
+    await verifyQR(mPage, theme);
     await screenshot(mPage, "mobile-header-" + theme + ".png");
     await mPage.click("#mob-bottom-search-btn");
     assert.ok(await mPage.getByText("Switch Theme", { exact: true }).isVisible());

@@ -1,4 +1,8 @@
+<<<<<<< HEAD
 import { initClipboard } from "./clipboard.js";
+=======
+import { showDeviceQR } from "./qr.js";
+>>>>>>> ec7b4a4 (feat: share device links with client-side QR codes in every fleet view)
 import { Sha256 } from "./sha256.js";
 
 const state = {
@@ -250,6 +254,14 @@ function metricBits(d) {
   return { cpu, ram, disk, ping, down, up, cpuN: Number(d.cpu_pct) || 0, ramN: d.ram_used_gb && d.ram_total_gb ? (d.ram_used_gb / d.ram_total_gb) * 100 : 0 };
 }
 
+function qrButton(d) {
+  return `<button type="button" class="hw-qr" aria-haspopup="dialog" aria-label="Show QR code for ${escapeHtml(d.name)}">
+    <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round">
+      <path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h3v3h-3zM21 13v4m-7 4h3m3-2v2h2"/>
+      <path d="M6 6.5h1m10 0h1m-12 11h1" stroke-linecap="round"/>
+    </svg></button>`;
+}
+
 function starButton(d, starred) {
   return '<button type="button" class="hw-star' + (starred ? " on" : "") + '" data-star="' + escapeHtml(d.id) + '" aria-pressed="' + (starred ? "true" : "false") + '" aria-label="' + (starred ? "Unstar " : "Star ") + escapeHtml(d.name) + '">' + (starred ? "★" : "☆") + "</button>";
 }
@@ -276,7 +288,7 @@ function libraryCard(d, starred) {
     '<article class="glass-card hw-card" data-device-id="' + escapeHtml(d.id) + '">' +
     '<div class="hw-card-top">' +
     '<span class="hw-status-pill"><span class="status-dot ' + dotCls + '"></span><span>' + escapeHtml(statusTxt) + "</span></span>" +
-    '<span class="hw-top-actions">' + starButton(d, starred) +
+    '<span class="hw-top-actions">' + qrButton(d) + starButton(d, starred) +
     '<button type="button" class="hw-dots-btn" data-menu-device="' + escapeHtml(d.id) + '" aria-label="Device options">•••</button></span>' +
     "</div>" +
     '<div class="hw-visual-wrap">' +
@@ -298,7 +310,7 @@ function liveCard(d, starred) {
     '<article class="glass-card hw-card hw-live" data-device-id="' + escapeHtml(d.id) + '">' +
     '<div class="hw-card-top">' +
     '<span class="hw-status-pill"><span class="status-dot ' + dotCls + '"></span><span>' + escapeHtml(d.status_label || d.status) + "</span></span>" +
-    '<span class="hw-top-actions">' + starButton(d, starred) + "</span>" +
+    '<span class="hw-top-actions">' + qrButton(d) + starButton(d, starred) + "</span>" +
     "</div>" +
     '<div class="hw-live-head">' +
     '<img class="hw-img hw-img-sm" src="' + escapeHtml(safeUrl(d.image, "/static/devices/mini-pc.png")) + '" alt="" />' +
@@ -327,7 +339,7 @@ function compactRow(d, starred) {
     '<strong class="hw-name">' + escapeHtml(d.name) + "</strong>" +
     '<span class="hw-spec">' + escapeHtml(d.role || d.os) + "</span>" +
     '<span class="hw-row-metric mono">' + escapeHtml(m.ping) + "</span>" +
-    starButton(d, starred) +
+    '<span class="hw-top-actions">' + qrButton(d) + starButton(d, starred) + "</span>" +
     actionButtons(d) +
     "</article>"
   );
@@ -1758,6 +1770,13 @@ async function init() {
   setInterval(updateClocks, 15000);
 
   document.querySelectorAll("[data-tab]").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
+  qs("fleet-grid").addEventListener("click", (e) => {
+    const trigger = e.target.closest(".hw-qr");
+    if (!trigger) return;
+    e.stopPropagation();
+    const device = findFleetDevice(trigger.closest("[data-device-id]").dataset.deviceId);
+    if (device) showDeviceQR(device, state);
+  });
   qs("demo-toggle").addEventListener("click", () => setDemoMode(!state.demo));
   qs("switch-to-demo-btn").addEventListener("click", () => setDemoMode(true));
 
@@ -1810,7 +1829,11 @@ async function init() {
   qs("cmd-modal").addEventListener("click", (e) => { if (e.target === qs("cmd-modal")) closeCmdPalette(); });
   qs("cmd-filter-input").addEventListener("input", () => { cmdState.selectedIdx = 0; renderCmdList(); });
   document.addEventListener("keydown", (e) => {
+<<<<<<< HEAD
     if (qs("clipboard-editor").open) return;
+=======
+    if (document.querySelector(".qr-sheet[open]")) return;
+>>>>>>> ec7b4a4 (feat: share device links with client-side QR codes in every fleet view)
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
       cmdState.open && !cmdState.deviceId ? closeCmdPalette() : openCmdPalette();
