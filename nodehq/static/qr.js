@@ -261,6 +261,19 @@ export function toSvg({ size, getModule }, { scale = 8, margin = 4 } = {}) {
     `<rect width="${side}" height="${side}" fill="#fff"/><path fill="#000" d="${path}"/></svg>`;
 }
 
+function slugify(value) {
+  return String(value ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+}
+
+export function liveDeviceSlug(device) {
+  // Prefer the MagicDNS label so a scanned link names the device people recognize.
+  const host = String(device.hostname ?? "").trim().replace(/\.$/, "");
+  const label = host.split(".")[0] || "";
+  const rawId = String(device.id ?? "");
+  const id = /@|[?&][^#]*=|(?:^|#)token=|:\/\//.test(rawId) ? "" : rawId;
+  return slugify(label) || slugify(id) || slugify(device.name) || "device";
+}
+
 export function shareUrlForDevice(device, { demo, serverDemo, readOnly, origin } = {}) {
   // A configured ID can be arbitrary text. Do not carry embedded credentials
   // or query strings into the demo slug or dashboard fragment.
@@ -270,23 +283,14 @@ export function shareUrlForDevice(device, { demo, serverDemo, readOnly, origin }
     const slug = id.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
     return "https://nodehq.apps.grok.bot/#device=" + (slug || "device");
   }
-  // Only accept a bare DNS name. Never treat a URL, userinfo or query as a hostname.
-  const host = String(device.hostname ?? "").trim().replace(/\.$/, "");
-  const labels = host.split(".");
-  if (labels.length > 1 && /[a-z]/i.test(labels.at(-1)) &&
-      labels.every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label))) {
-    return "https://" + host + "/";
-  }
-  const ip = String(device.ip ?? "").trim().replace(/^\[(.+)\]$/, "$1");
-  const octets = ip.split(".");
-  if (octets.length === 4 && octets.every(n => /^(0|[1-9]\d{0,2})$/.test(n) && Number(n) <= 255)) {
-    return "http://" + ip + ":8840/";
-  }
-  if (ip.includes(":") && /^[a-f0-9:.]+$/i.test(ip)) {
-    try { return new URL("http://[" + ip + "]:8840/").href; }
-    catch { /* Invalid IPv6 address. Share the dashboard instead. */ }
-  }
-  return new URL(origin).origin + "/#device=" + encodeURIComponent(id);
+  // Live and Tailscale Serve links stay on the dashboard origin that is open now.
+  // That origin keeps a non-default port such as :8840. A peer hostname or LAN
+  // address is not the NodeHQ server, and https://<magicdns>/ is port 443.
+  let base = "";
+  try { base = new URL(origin).origin; } catch { base = ""; }
+  const fragment = "/#device=" + encodeURIComponent(liveDeviceSlug(device));
+  if (!base || base === "null") return fragment;
+  return base + fragment;
 }
 
 if (typeof window !== "undefined") {

@@ -54,7 +54,7 @@ def test_noninteractive_discovery(tmp_path, online, capsys, monkeypatch):
     assert devices["aliases"] == {"desk": "desk", "build": "build"}
     output = capsys.readouterr().out
     assert "\nnodehq\n" in output
-    assert "tailscale serve --bg http://127.0.0.1:8840" in output
+    assert "tailscale serve --bg --https=8840 http://127.0.0.1:8840" in output
 
 
 @pytest.mark.parametrize("failure", [FileNotFoundError(), subprocess.TimeoutExpired("tailscale", 3),
@@ -105,7 +105,7 @@ def test_interactive_values_round_trip(tmp_path, online, monkeypatch, capsys):
     assert settings.file_browser_root.is_dir()
     assert settings.tailscale_allowed_users == ("a@example.test", "b@example.test")
     assert settings.llama_server_url == ""
-    assert "tailscale serve --bg http://127.0.0.1:9012" in capsys.readouterr().out
+    assert "tailscale serve --bg --https=9012 http://127.0.0.1:9012" in capsys.readouterr().out
 
 
 def test_invalid_input_leaves_directory_clean(tmp_path, online, monkeypatch):

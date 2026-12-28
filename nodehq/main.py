@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import os
 import json
 import logging
@@ -127,6 +128,63 @@ DOCS_CSP = ("default-src 'self'; script-src 'self' https://cdn.jsdelivr.net 'uns
             "style-src 'self' https://cdn.jsdelivr.net 'unsafe-inline'; worker-src 'self' blob:; "
             "img-src 'self' data: https://fastapi.tiangolo.com; connect-src 'self'; "
             "frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+
+
+
+def _direct_loopback_live_browser(request: Request, cfg: Settings) -> bool:
+    """True for a local browser opening the live dashboard on loopback.
+
+    Tailscale Serve reaches the same loopback socket, but it adds forwarded
+    headers and uses the MagicDNS Host. Those requests stay on the normal
+    identity check. A direct loopback page is only a setup guide.
+    """
+    if cfg.demo_mode or cfg.hosted_demo or cfg.allow_no_auth:
+        return False
+    peer = request.client.host if request.client else None
+    if peer not in {"127.0.0.1", "::1"}:
+        return False
+    host = (request.headers.get("host") or "").split("%")[0]
+    hostname = host.rsplit(":", 1)[0].strip("[]").lower() if not host.startswith("[") else host[1:].split("]")[0].lower()
+    if hostname not in {"127.0.0.1", "localhost", "::1"}:
+        return False
+    forwarded = any(
+        key == "forwarded" or key.startswith(("tailscale-user-", "x-forwarded-", "tailscale-funnel-"))
+        for key in map(str.lower, request.headers.keys())
+    )
+    if forwarded:
+        return False
+    try:
+        verify_request_access(request, cfg)
+    except HTTPException:
+        return True
+    return False
+
+
+def _serve_setup_page(cfg: Settings) -> str:
+    from nodehq.services.tailscale import read_status
+    dns = ""
+    try:
+        status = read_status() or {}
+        dns = str((status.get("Self") or {}).get("DNSName") or "").rstrip(".")
+    except Exception:
+        dns = ""
+    port = cfg.port
+    if dns and all(part and part.replace("-", "").isalnum() for part in dns.split(".")):
+        serve_url = f"https://{dns}:{port}/"
+        safe = html.escape(serve_url, quote=True)
+        target = f'<p>Open <a href="{safe}">{safe}</a> from a device signed in to your tailnet.</p>'
+    else:
+        target = "<p>Open the HTTPS address printed by Serve. Keep the NodeHQ port in that address.</p>"
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NodeHQ · Open the Serve URL</title></head>
+<body>
+<h1>NodeHQ is running</h1>
+<p>This live dashboard is opened through Tailscale Serve, which adds your Tailscale identity. A direct loopback visit does not include that identity, so the dashboard itself is not shown here.</p>
+<p>In another terminal, run <code>tailscale serve --bg --https={int(port)} http://127.0.0.1:{int(port)}</code>.</p>
+{target}
+<p>For a local preview without Tailscale, stop this server and start <code>NODEHQ_DEMO=1 NODEHQ_ALLOW_NO_AUTH=1 nodehq</code>.</p>
+</body></html>"""
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -827,7 +885,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return Response(status_code=404)
 
     @app.get("/", response_class=HTMLResponse)
-    async def index() -> HTMLResponse:
+    async def index(request: Request) -> HTMLResponse:
+        if _direct_loopback_live_browser(request, cfg):
+            return HTMLResponse(await asyncio.to_thread(_serve_setup_page, cfg))
         index_path = STATIC_DIR / "index.html"
         if not index_path.exists():
             return HTMLResponse("<h1>NodeHQ</h1><p>Frontend not built.</p>")

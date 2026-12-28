@@ -35,6 +35,9 @@ nodehq init
 nodehq
 ```
 
+After `nodehq init` finds Tailscale, `nodehq` starts the live dashboard on loopback. Opening `http://127.0.0.1:8840/` on that computer shows setup instructions instead of the dashboard, because a direct loopback request has no Tailscale identity. Run the printed `tailscale serve` command, then open the HTTPS Serve address, including the NodeHQ port, for example `https://<machine>.<tailnet>.ts.net:8840/`. If Tailscale is offline, `nodehq init` configures the local demo preview and prints the loopback preview command.
+
+
 ![NodeHQ Walkthrough](docs/media/nodehq-walkthrough.gif)
 
 Browse devices and their Direct or DERP relay links, copy a peer’s SSH command, monitor a local llama.cpp or Ollama server, open a host terminal, or use the shared folder, clipboard, Wake-on-LAN, and optional macOS screen controls. On iOS or Android, open your Tailscale Serve URL and tap **Add to Home Screen** for a standalone phone app.

@@ -1,5 +1,5 @@
 import { initClipboard } from "./clipboard.js";
-import { showDeviceQR } from "./qr.js";
+import { liveDeviceSlug, showDeviceQR } from "./qr.js";
 import { initTransfers } from "./transfers.js";
 import { Sha256 } from "./sha256.js";
 
@@ -345,6 +345,43 @@ function compactRow(d, starred) {
   );
 }
 
+
+function deviceHashSlugs(device) {
+  const host = String(device.hostname || "").trim().replace(/\.$/, "").split(".")[0];
+  return new Set([liveDeviceSlug(device), host, device.id, device.name].map((value) =>
+    String(value || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")
+  ).filter(Boolean));
+}
+
+let lastFocusedDeviceHash = null;
+
+function focusDeviceFromHash() {
+  const match = /^#device=([^&]*)$/.exec(location.hash);
+  if (!match || !lastFleet) return;
+  let slug = "";
+  try { slug = decodeURIComponent(match[1]).toLowerCase(); } catch { return; }
+  if (!slug) return;
+  if (location.hash === lastFocusedDeviceHash) return;
+  const device = (lastFleet.devices || []).find((item) => deviceHashSlugs(item).has(slug));
+  if (!device) return;
+  if (state.activeTab !== "connections") switchTab("connections");
+  const card = [...document.querySelectorAll("[data-device-id]")].find((el) => el.dataset.deviceId === String(device.id));
+  if (!card) return;
+  const hiddenGroup = card.closest(".other-grid");
+  if (hiddenGroup?.hidden) {
+    hiddenGroup.hidden = false;
+    const toggle = document.getElementById("other-nodes-toggle");
+    toggle?.setAttribute("aria-expanded", "true");
+    hiddenGroup.closest(".other-nodes")?.classList.add("open");
+  }
+  document.querySelectorAll(".device-deeplink").forEach((el) => el.classList.remove("device-deeplink"));
+  card.classList.add("device-deeplink");
+  if (!card.hasAttribute("tabindex")) card.setAttribute("tabindex", "-1");
+  card.scrollIntoView({ block: "center", behavior: "smooth" });
+  card.focus({ preventScroll: true });
+  lastFocusedDeviceHash = location.hash;
+}
+
 function renderFleet(data) {
   lastFleet = data;
   syncDemoUI();
@@ -398,6 +435,7 @@ function renderFleet(data) {
   grid.querySelectorAll("[data-copy-ssh]").forEach((btn) => {
     btn.addEventListener("click", () => copySSH(findFleetDevice(btn.dataset.copySsh)));
   });
+  focusDeviceFromHash();
 
   grid.querySelectorAll("[data-device-id]").forEach((card) => {
     card.addEventListener("click", (e) => {
@@ -1959,4 +1997,5 @@ async function init() {
   }, 2500);
 }
 
+window.addEventListener("hashchange", () => { lastFocusedDeviceHash = null; focusDeviceFromHash(); });
 init();
