@@ -145,6 +145,13 @@ The Local AI throughput probe requests a fixed token budget (300 for llama.cpp, 
 2. Real service controls and a live log viewer for Docker, systemd, and launchd.
 3. Offline, render, and disk push alerts (Add-to-Home-Screen phone PWA is already shipped in v1.0).
 
+## Privacy & Disclaimer
+
+- **No telemetry or tracking:** NodeHQ runs locally on your own hardware and sends no analytics, usage telemetry, or personal data to the author or third parties.
+- **Public demo:** The hosted read-only demo at [nodehq.apps.grok.bot](https://nodehq.apps.grok.bot) serves simulated sample data only, requires no login, and stores no user input (standard hosting access logs may still apply on the hosting provider).
+- **Use at your own risk:** NodeHQ is open-source software provided "as is" under the [MIT License](LICENSE), without warranty of any kind. You are solely responsible for securing your own machines, Tailscale network, and access controls.
+- **Not affiliated with Tailscale:** NodeHQ is an independent open-source project and is not affiliated with, sponsored by, or endorsed by Tailscale Inc.
+
 ## Project information
 
 [Security and private reporting](SECURITY.md) · [Development and tests](CONTRIBUTING.md) · [Artwork provenance](ASSETS.md) · [MIT license](LICENSE)
