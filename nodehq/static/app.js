@@ -1,4 +1,5 @@
 import { initClipboard } from "./clipboard.js";
+import { initTransfers } from "./transfers.js";
 import { Sha256 } from "./sha256.js";
 
 const state = {
@@ -189,6 +190,7 @@ function cycleTheme() {
 }
 
 let syncClipboardVisibility;
+let syncTransfersMode;
 
 function switchTab(tabName) {
   if (tabName === "local-ai" && state.localAIHidden) tabName = "connections";
@@ -207,6 +209,7 @@ function switchTab(tabName) {
   if (tabName === "terminal") ensureTerminalWS();
   if (tabName === "files") fetchFiles(state.currentPath);
   syncClipboardVisibility?.();
+  syncTransfersMode?.();
   if (tabName === "screen") fetchScreen();
   if (tabName === "services") fetchServices();
 }
@@ -1900,6 +1903,8 @@ async function init() {
     } finally { button.disabled = false; }
   });
   syncClipboardVisibility = initClipboard({ state, apiFetch, apiUrl, showDeckToast });
+  syncTransfersMode = initTransfers({ state, apiUrl, onDelivered: () => fetchFiles(state.currentPath) });
+  syncTransfersMode();
 
   // Screen & Touch Trackpad
   qs("screen-refresh-btn").addEventListener("click", refreshScreenFrame);

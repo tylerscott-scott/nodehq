@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import json
 import logging
 import socket
@@ -31,6 +32,7 @@ from nodehq.services.fleet import get_fleet_status
 from nodehq.services.local_ai import LocalAITelemetryService
 from nodehq.services.screen import capture_live_screen, get_screen_info, render_demo_snapshot_png
 from nodehq.services.terminal import TerminalManager
+from nodehq.services.transfers import TransferError, TransferStore
 from nodehq.services.token_store import TokenUsageStore
 from nodehq.services.v2_hub import ScreenRateLimitError, SpeedtestBusyError, SpeedtestUnavailableError, NodeHQV2Manager
 from nodehq.services.v2_services import NodeHQError, UnknownDeviceError
@@ -38,6 +40,7 @@ from nodehq.services.windows_telemetry import get_windows_telemetry
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 CLIPBOARD_SWEEP_SECONDS = 60
+TRANSFER_SWEEP_SECONDS = 3600
 TERMINAL_MAX_BYTES = 16 * 1024
 TERMINAL_MESSAGES_PER_SECOND = 30
 DOCS_PAGES = {"/docs", "/docs/oauth2-redirect", "/redoc"}
@@ -68,9 +71,42 @@ class UploadComplete(BaseModel):
     sha256: StrictStr
 
 
+class TransferInit(BaseModel):
+    name: StrictStr
+    size: StrictInt
+    sha256: StrictStr | None = None
+
+
+class TransferComplete(BaseModel):
+    sha256: StrictStr
+
+
 class TerminalKey(BaseModel):
     session: StrictStr
     key: StrictStr
+
+
+def _parse_range(header: str, size: int) -> tuple[int, int] | None:
+    """Parse one RFC 9110 byte range. None means unsatisfiable or unsupported."""
+    unit, _, spec = header.strip().partition("=")
+    if unit.strip().lower() != "bytes" or "," in spec or "-" not in spec or size <= 0:
+        return None
+    first, _, last = spec.strip().partition("-")
+    first, last = first.strip(), last.strip()
+    if not first and not last:
+        return None
+    if not first:
+        if not last.isdigit() or int(last) == 0:
+            return None
+        length = min(int(last), size)
+        return size - length, size - 1
+    if not first.isdigit() or (last and not last.isdigit()):
+        return None
+    start = int(first)
+    end = min(int(last), size - 1) if last else size - 1
+    if start >= size or end < start:
+        return None
+    return start, end
 
 
 SECURITY_HEADERS = {
@@ -102,6 +138,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     docs = enabled("NODEHQ_ENABLE_DOCS")
     audit = configure_audit(cfg)
 
+    async def sweep_transfers() -> None:
+        while True:
+            await asyncio.sleep(TRANSFER_SWEEP_SECONDS)
+            store = app.state.transfers
+            if store is None:
+                continue
+            try:
+                await asyncio.to_thread(store.janitor)
+            except OSError:
+                logging.getLogger(__name__).warning("Transfer spool cleanup failed")
+
     async def sweep_clipboards() -> None:
         while True:
             await asyncio.sleep(CLIPBOARD_SWEEP_SECONDS)
@@ -113,12 +160,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app):
         sweep = asyncio.create_task(sweep_clipboards())
+        transfer_sweep = asyncio.create_task(sweep_transfers())
         try:
             yield
         finally:
-            sweep.cancel()
-            with suppress(asyncio.CancelledError):
-                await sweep
+            for task in (sweep, transfer_sweep):
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
             for handler in audit.handlers:
                 handler.close()
 
@@ -140,6 +189,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         local_ai_configured=cfg.local_llm_configured,
     )
     app.state.v2 = NodeHQV2Manager(cfg, audit)
+    # Demo servers never get a spool, so no transfer route can touch disk there.
+    app.state.transfers = None if (cfg.demo_mode or cfg.hosted_demo) else TransferStore(cfg.file_browser_root)
+    if app.state.transfers is not None:
+        try:
+            app.state.transfers.janitor()
+        except OSError:
+            logging.getLogger(__name__).warning("Transfer spool cleanup failed")
 
     @app.middleware("http")
     async def http_boundary(request: Request, call_next):
@@ -184,6 +240,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return JSONResponse({"detail": "Invalid clipboard parameters"}, status_code=400)
         if request.scope["path"].startswith("/api/files/upload/"):
             return JSONResponse({"detail": "Invalid upload parameters"}, status_code=400)
+        if request.scope["path"].startswith("/api/transfers"):
+            return JSONResponse({"detail": "Invalid transfer parameters"}, status_code=400)
         return await request_validation_exception_handler(request, exc)
 
     @app.exception_handler(PathTraversalError)
@@ -360,7 +418,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.get("/api/files/download")
-    def api_files_download(path: str, demo: bool = False) -> Response:
+    def api_files_download(path: str, request: Request, demo: bool = False) -> Response:
         try:
             if cfg.hosted_demo:
                 payload = app.state.v2.hosted_demo_bytes(path)
@@ -371,8 +429,34 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        return StreamingResponse(iter(lambda: handle.read(65536), b""), media_type="application/octet-stream",
-                                 headers={"Content-Disposition": "attachment; filename*=UTF-8''" + quote(Path(path).name)},
+        disposition = "attachment; filename*=UTF-8''" + quote(Path(path).name)
+        range_header = request.headers.get("range")
+        info = os.fstat(handle.fileno())
+        size = info.st_size
+        base = {"Content-Disposition": disposition, "Accept-Ranges": "bytes",
+                "ETag": '"%x-%x"' % (size, info.st_mtime_ns)}
+        if range_header is None:
+            return StreamingResponse(iter(lambda: handle.read(65536), b""), media_type="application/octet-stream",
+                                     headers=base, background=BackgroundTask(handle.close))
+        span = _parse_range(range_header, size)
+        if span is None:
+            handle.close()
+            return Response(status_code=416, headers={**base, "Content-Range": f"bytes */{size}"})
+        start, end = span
+
+        def chunks():
+            handle.seek(start)
+            remaining = end - start + 1
+            while remaining > 0:
+                block = handle.read(min(65536, remaining))
+                if not block:
+                    break
+                remaining -= len(block)
+                yield block
+
+        return StreamingResponse(chunks(), status_code=206, media_type="application/octet-stream",
+                                 headers={**base, "Content-Range": f"bytes {start}-{end}/{size}",
+                                          "Content-Length": str(end - start + 1)},
                                  background=BackgroundTask(handle.close))
 
     @app.post("/api/files/upload/init")
@@ -426,6 +510,61 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ttl_seconds=payload.ttl_seconds, sensitive=payload.sensitive,
             actor=getattr(request.state, "actor", None),
         )
+
+    @app.exception_handler(TransferError)
+    async def transfer_error(request, exc: TransferError):
+        return JSONResponse(exc.body(), status_code=exc.status)
+
+    def _transfer_store(demo: bool) -> TransferStore | JSONResponse:
+        if _is_demo(demo) or app.state.transfers is None:
+            return JSONResponse({"detail": "Read-only demo", "error": "demo_readonly"}, status_code=403)
+        return app.state.transfers
+
+    @app.post("/api/transfers", status_code=201)
+    def api_transfer_init(payload: TransferInit, demo: bool = False):
+        store = _transfer_store(demo)
+        if isinstance(store, JSONResponse):
+            return store
+        return store.init(payload.name, payload.size, payload.sha256)
+
+    @app.get("/api/transfers/{transfer_id}")
+    def api_transfer_status(transfer_id: str, demo: bool = False):
+        store = _transfer_store(demo)
+        if isinstance(store, JSONResponse):
+            return store
+        return store.status(transfer_id)
+
+    @app.put("/api/transfers/{transfer_id}/chunks/{index}")
+    async def api_transfer_chunk(transfer_id: str, index: int, request: Request,
+                                 sha256: str | None = None, demo: bool = False):
+        store = _transfer_store(demo)
+        if isinstance(store, JSONResponse):
+            return store
+        limit = await asyncio.to_thread(store.expected_chunk_bytes, transfer_id, index)
+        length = request.headers.get("content-length")
+        if length is not None and length.isdigit() and int(length) > limit:
+            raise TransferError(413, "Chunk exceeds the negotiated size")
+        data = bytearray()
+        async for block in request.stream():
+            if len(data) + len(block) > limit:
+                raise TransferError(413, "Chunk exceeds the negotiated size")
+            data.extend(block)
+        digest = sha256 or request.headers.get("x-chunk-sha256")
+        return await asyncio.to_thread(store.put_chunk, transfer_id, index, bytes(data), digest)
+
+    @app.post("/api/transfers/{transfer_id}/complete")
+    def api_transfer_complete(transfer_id: str, payload: TransferComplete, demo: bool = False):
+        store = _transfer_store(demo)
+        if isinstance(store, JSONResponse):
+            return store
+        return store.complete(transfer_id, payload.sha256)
+
+    @app.delete("/api/transfers/{transfer_id}")
+    def api_transfer_cancel(transfer_id: str, demo: bool = False):
+        store = _transfer_store(demo)
+        if isinstance(store, JSONResponse):
+            return store
+        return store.cancel(transfer_id)
 
     @app.exception_handler(ClipNotFound)
     async def clip_not_found(request, exc):
