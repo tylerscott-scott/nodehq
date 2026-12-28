@@ -1509,7 +1509,6 @@ body:not(.dashboard-ready) :is(.tab-panel, .left-rail, .mobile-bottom-nav) { dis
 .empty-state { grid-column: 1 / -1; margin: 0; padding: 1rem; }
 .term-target { font-size: 0.85rem; margin: 0.75rem 0.85rem 0.35rem; overflow-wrap: anywhere; }
 
-<<<<<<< HEAD
 /* Files and Clipboard share the Glacier sheet and existing navigation rail. */
 .files-workspace {
   display: grid;
@@ -1743,7 +1742,8 @@ body.theme-glacier #clipboard-sheet {
   #clipboard-sheet > .clip-tools { grid-template-columns: 1fr 1fr; }
   #clipboard-sheet #clipboard-paste { grid-column: span 2; }
   #clipboard-sheet select { grid-column: span 1; }
-=======
+}
+
 /* Device quick share */
 .hw-qr {
   display: inline-grid;
@@ -1863,5 +1863,4 @@ body.theme-glacier #clipboard-sheet {
   }
   body.theme-glacier .qr-sheet:modal, body.theme-glacier .hw-qr { background: var(--sheet-bg); }
   .qr-sheet::backdrop { background: #07162ecc; -webkit-backdrop-filter: none; backdrop-filter: none; }
->>>>>>> ec7b4a4 (feat: share device links with client-side QR codes in every fleet view)
 }

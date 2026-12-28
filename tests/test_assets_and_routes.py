@@ -48,7 +48,7 @@ def asset_paths():
         seen.add(path)
         assert path.startswith("/static/"), path
         script = (STATIC_DIR / path.removeprefix("/static/")).read_text()
-        imports = re.findall(r"""\b(?:from\s*|import\s*(?:\(\s*)?)['"]([^'"]+)['"]""", script)
+        imports = re.findall(r"""(?:\bimport\s*(?:\(\s*)?|\bfrom\s+)['"](\.{1,2}/[^'"\s]+)['"]""", script)
         literals = re.findall(r"""['"`]((?:/static/|(?:\./)?(?:devices|wallpapers)/)[^'"`$]+)['"`]""", script)
         refs = {local_path(ref, path) for ref in imports + literals}
         paths.update(refs)

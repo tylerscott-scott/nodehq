@@ -1,8 +1,5 @@
-<<<<<<< HEAD
 import { initClipboard } from "./clipboard.js";
-=======
 import { showDeviceQR } from "./qr.js";
->>>>>>> ec7b4a4 (feat: share device links with client-side QR codes in every fleet view)
 import { Sha256 } from "./sha256.js";
 
 const state = {
@@ -1829,11 +1826,8 @@ async function init() {
   qs("cmd-modal").addEventListener("click", (e) => { if (e.target === qs("cmd-modal")) closeCmdPalette(); });
   qs("cmd-filter-input").addEventListener("input", () => { cmdState.selectedIdx = 0; renderCmdList(); });
   document.addEventListener("keydown", (e) => {
-<<<<<<< HEAD
-    if (qs("clipboard-editor").open) return;
-=======
+    if (qs("clipboard-editor")?.open) return;
     if (document.querySelector(".qr-sheet[open]")) return;
->>>>>>> ec7b4a4 (feat: share device links with client-side QR codes in every fleet view)
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
       cmdState.open && !cmdState.deviceId ? closeCmdPalette() : openCmdPalette();
