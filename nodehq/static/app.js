@@ -657,7 +657,18 @@ async function handleModelSwitch(modelId) {
 async function runSpeedTest() {
   if (state.readOnly) return;
   const btns = [qs("run-speedtest-btn"), qs("side-speedtest-btn")].filter(Boolean);
-  btns.forEach((b) => (b.disabled = true));
+  btns.forEach((b) => {
+    b.disabled = true;
+    b.dataset.origText = b.dataset.origText || b.textContent;
+    b.textContent = "Running…";
+  });
+  if (qs("speedtest-badge")) qs("speedtest-badge").textContent = "Running";
+  if (qs("speedtest-headline")) qs("speedtest-headline").textContent = "Running throughput test…";
+  if (qs("speedtest-meta")) qs("speedtest-meta").textContent = "Measuring generation speed, prefill & speculative draft acceptance…";
+  if (qs("side-speed-result")) {
+    qs("side-speed-result").textContent = "Running throughput test…";
+    qs("side-speed-result").classList.remove("hidden");
+  }
   try {
     const res = await apiFetch(apiUrl("/api/local-ai/speedtest"), { method: "POST" });
     const d = await res.json().catch(() => ({}));
@@ -685,8 +696,17 @@ async function runSpeedTest() {
         .join("");
     }
     fetchLocalAI();
+  } catch (e) {
+    const msg = "Speed test failed: " + (e?.message || "request error");
+    if (qs("speedtest-badge")) qs("speedtest-badge").textContent = "Failed";
+    if (qs("speedtest-headline")) qs("speedtest-headline").textContent = "Throughput test failed";
+    if (qs("speedtest-meta")) qs("speedtest-meta").textContent = msg;
+    if (qs("side-speed-result")) { qs("side-speed-result").textContent = msg; qs("side-speed-result").classList.remove("hidden"); }
   } finally {
-    btns.forEach((b) => (b.disabled = false));
+    btns.forEach((b) => {
+      b.disabled = false;
+      if (b.dataset.origText) b.textContent = b.dataset.origText;
+    });
   }
 }
 
