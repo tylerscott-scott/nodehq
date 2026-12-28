@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import socket
 import threading
 import time
 from collections import deque
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from urllib.parse import quote
 from pathlib import Path
 from typing import Any
@@ -15,7 +16,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket,
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.exceptions import RequestValidationError
 from fastapi.exception_handlers import request_validation_exception_handler
-from pydantic import BaseModel, StrictInt, StrictStr
+from pydantic import BaseModel, Field, StrictBool, StrictInt, StrictStr
 from starlette.background import BackgroundTask
 from starlette.requests import HTTPConnection
 from fastapi.staticfiles import StaticFiles
@@ -24,6 +25,7 @@ from nodehq import __version__
 from nodehq.audit import configure_audit, record
 from nodehq.config import Settings, enabled, load_settings, validate_bind
 from nodehq.security import PathTraversalError, is_denied_path_segment, verify_host, verify_mutating_origin, verify_request_access, verify_ws_access
+from nodehq.services.clipboard import ClipNotFound, Kind
 from nodehq.services.files import list_directory, preview_file, open_shared_file
 from nodehq.services.fleet import get_fleet_status
 from nodehq.services.local_ai import LocalAITelemetryService
@@ -35,9 +37,24 @@ from nodehq.services.v2_services import NodeHQError, UnknownDeviceError
 from nodehq.services.windows_telemetry import get_windows_telemetry
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+CLIPBOARD_SWEEP_SECONDS = 60
 TERMINAL_MAX_BYTES = 16 * 1024
 TERMINAL_MESSAGES_PER_SECOND = 30
 DOCS_PAGES = {"/docs", "/docs/oauth2-redirect", "/redoc"}
+
+
+class ClipboardPush(BaseModel):
+    text: StrictStr | None = None
+    body: StrictStr | None = None
+    kind: Kind | None = None
+    ttl_seconds: float | None = Field(default=None, gt=0, allow_inf_nan=False, strict=True)
+    sensitive: StrictBool = False
+    source_device: StrictStr = "Browser"
+
+
+class ClipboardEdit(BaseModel):
+    body: StrictStr
+    kind: Kind | None = None
 
 
 class UploadInit(BaseModel):
@@ -85,11 +102,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     docs = enabled("NODEHQ_ENABLE_DOCS")
     audit = configure_audit(cfg)
 
+    async def sweep_clipboards() -> None:
+        while True:
+            await asyncio.sleep(CLIPBOARD_SWEEP_SECONDS)
+            try:
+                await asyncio.to_thread(app.state.v2.sweep_clipboards)
+            except OSError:
+                logging.getLogger(__name__).warning("Clipboard expiry could not be saved")
+
     @asynccontextmanager
     async def lifespan(app):
+        sweep = asyncio.create_task(sweep_clipboards())
         try:
             yield
         finally:
+            sweep.cancel()
+            with suppress(asyncio.CancelledError):
+                await sweep
             for handler in audit.handlers:
                 handler.close()
 
@@ -110,25 +139,36 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allowlist_configured=bool(cfg.tailscale_allowed_users),
         local_ai_configured=cfg.local_llm_configured,
     )
-    app.state.v2 = NodeHQV2Manager(cfg)
+    app.state.v2 = NodeHQV2Manager(cfg, audit)
 
     @app.middleware("http")
     async def http_boundary(request: Request, call_next):
         path = request.scope["path"]
         is_docs_page = docs and path in DOCS_PAGES
         is_doc = is_docs_page or (docs and path == "/openapi.json")
+        mutating = request.method not in {"GET", "HEAD", "OPTIONS"}
+        # Enforce read-only before body validation, including an empty PUT.
+        # Keep the original collection POST available to the local demo.
+        readonly_clip = mutating and path.startswith("/api/clipboard/") and _is_demo(
+            any(v.lower() in {"1", "true", "yes", "on", "t", "y"} for v in request.query_params.getlist("demo"))
+        )
         try:
             expected = verify_host(request, cfg)
             if "token" in request.query_params:
                 raise HTTPException(401, "Use a token header")
-            if cfg.hosted_demo and request.method not in {"GET", "HEAD", "OPTIONS"}:
+            if cfg.hosted_demo and mutating:
                 raise HTTPException(403, "Read-only demo")
             if (path.startswith("/api/") and path != "/api/health") or is_doc:
                 request.state.actor = verify_request_access(request, cfg)
-                if request.method not in {"GET", "HEAD", "OPTIONS"}:
+                if mutating:
                     verify_mutating_origin(request, cfg, expected)
+                    if readonly_clip:
+                        raise HTTPException(403, "Read-only demo")
         except HTTPException as exc:
-            response = JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+            error = {"detail": exc.detail}
+            if readonly_clip and exc.status_code == 403:
+                error["error"] = "demo_readonly"
+            response = JSONResponse(error, status_code=exc.status_code)
         else:
             response = await call_next(request)
         response.headers.update(SECURITY_HEADERS)
@@ -140,6 +180,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.exception_handler(RequestValidationError)
     async def validation_error(request, exc):
+        if request.scope["path"].startswith("/api/clipboard"):
+            return JSONResponse({"detail": "Invalid clipboard parameters"}, status_code=400)
         if request.scope["path"].startswith("/api/files/upload/"):
             return JSONResponse({"detail": "Invalid upload parameters"}, status_code=400)
         return await request_validation_exception_handler(request, exc)
@@ -371,17 +413,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(400, str(exc)) from exc
 
     @app.get("/api/clipboard")
-    async def api_clipboard_get(demo: bool = False) -> dict[str, Any]:
-        return app.state.v2.get_clipboard(_is_demo(demo))
+    def api_clipboard_get(demo: bool = False, reveal: str | None = None) -> dict[str, Any]:
+        return app.state.v2.get_clipboard(_is_demo(demo), reveal)
 
     @app.post("/api/clipboard")
-    async def api_clipboard_post(payload: dict[str, Any], demo: bool = False) -> dict[str, Any]:
-        text = str(payload.get("text", ""))
-        source_device = str(payload.get("source_device", "Browser"))
-        try:
-            return app.state.v2.push_clipboard(text=text, source_device=source_device, demo=_is_demo(demo))
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    def api_clipboard_post(payload: ClipboardPush, demo: bool = False) -> dict[str, Any]:
+        text = payload.body if payload.body is not None else payload.text
+        if text is None:
+            raise HTTPException(400, "Clipboard text is required")
+        return app.state.v2.push_clipboard(
+            text, payload.source_device, demo=_is_demo(demo), kind=payload.kind,
+            ttl_seconds=payload.ttl_seconds, sensitive=payload.sensitive,
+        )
+
+    @app.exception_handler(ClipNotFound)
+    async def clip_not_found(request, exc):
+        return JSONResponse({"detail": "Clip not found"}, status_code=404)
+
+    @app.delete("/api/clipboard/{clip_id}")
+    def api_clipboard_delete(clip_id: str, demo: bool = False):
+        return app.state.v2.clipboard.change(clip_id, "delete")
+
+    @app.post("/api/clipboard/{clip_id}/pin")
+    def api_clipboard_pin(clip_id: str, demo: bool = False):
+        return app.state.v2.clipboard.change(clip_id, "pin")
+
+    @app.post("/api/clipboard/{clip_id}/unpin")
+    def api_clipboard_unpin(clip_id: str, demo: bool = False):
+        return app.state.v2.clipboard.change(clip_id, "unpin")
+
+    @app.put("/api/clipboard/{clip_id}")
+    def api_clipboard_edit(clip_id: str, payload: ClipboardEdit, demo: bool = False):
+        return app.state.v2.clipboard.change(clip_id, "edit", payload.body, payload.kind)
 
     # --- Terminal / tmux ---
     terminal = app.state.terminal

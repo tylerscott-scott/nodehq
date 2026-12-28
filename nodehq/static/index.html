@@ -417,62 +417,79 @@
           <div class="stage-header">
             <div>
               <h1 class="hero-title">Files &amp; Clipboard</h1>
-              <p class="hero-sub">SHA-256 verified chunked transfer, dotfile-guarded browser &amp; tap-to-sync clipboard</p>
             </div>
           </div>
 
-          <div class="two-col-grid">
-            <article class="glass-card">
+          <div class="files-workspace">
+            <article class="glass-card" id="clipboard-sheet" aria-labelledby="clipboard-title">
               <div class="card-head-row">
-                <div>
-                  <h2 class="card-h2">NodeHQ Upload</h2>
-                  <p class="side-k">Chunked upload with SHA-256 verification</p>
-                </div>
-                <span class="glass-badge badge-mint" id="upload-status-badge">Ready</span>
+                <h2 class="card-h2" id="clipboard-title">Clipboard</h2>
+                <button type="button" class="pill-btn" id="clipboard-pull-btn">Pull latest</button>
               </div>
-              <div class="inline-form">
-                <input type="file" id="nodehq-file-input" class="glass-input" aria-label="Select file to upload" />
-                <button type="button" class="pill-btn pill-btn-mint" id="nodehq-upload-btn">Upload</button>
-              </div>
-              <div class="thin-bar" style="margin-top:10px"><div class="thin-bar-fill" id="upload-progress-bar" style="width:0%"></div></div>
-              <p class="side-k mono" id="upload-feedback">Choose a file up to 256 MiB.</p>
-            </article>
-
-            <article class="glass-card">
-              <div class="card-head-row">
-                <div>
-                  <h2 class="card-h2">Tap-to-Sync Clipboard</h2>
-                  <p class="side-k">In-memory text sync (≤ 100 KB, never logged)</p>
-                </div>
-                <button type="button" class="pill-btn" id="clipboard-pull-btn">Pull Latest</button>
-              </div>
-              <div class="inline-form">
-                <input type="text" id="clipboard-input" class="glass-input" placeholder="Type text to sync..." aria-label="Clipboard text" />
+              <textarea id="clipboard-input" rows="2" class="glass-input" placeholder="Text, link or snippet"
+                        aria-label="Clipboard text" autocomplete="off" spellcheck="false"></textarea>
+              <div class="clip-tools">
+                <button type="button" id="clipboard-paste">From this device</button>
+                <label><input type="checkbox" id="clipboard-snippet" /> Snippet</label>
+                <label><input type="checkbox" id="clipboard-sensitive" /> Sensitive</label>
+                <select id="clipboard-ttl" class="glass-select" aria-label="Clip expiry">
+                  <option value="">No expiry</option>
+                  <option value="60">1 min</option>
+                  <option value="300">5 min</option>
+                  <option value="3600">1 h</option>
+                </select>
                 <button type="button" class="pill-btn pill-btn-mint" id="clipboard-push-btn">Send</button>
               </div>
-              <div class="stack-list" id="clipboard-history" style="margin-top:10px"></div>
-            </article>
-          </div>
-
-          <div class="glass-card breadcrumbs-bar" id="files-breadcrumbs"></div>
-
-          <div class="files-layout">
-            <div class="glass-card">
-              <div class="card-head-row">
-                <h2 class="card-h2">Shared Files</h2>
-                <span class="side-k mono" id="files-count">0 items</span>
-              </div>
-              <div class="file-list" id="files-list"></div>
-            </div>
-            <div class="glass-card">
-              <div class="card-head-row">
-                <div>
-                  <h2 class="card-h2" id="preview-title">Select a file</h2>
-                  <p class="side-k mono" id="preview-meta">Read-only preview (up to 128 KB)</p>
+              <div id="clipboard-history" aria-label="Clipboard history" role="region"></div>
+              <dialog id="clipboard-editor" aria-labelledby="clip-edit-title">
+                <h3 id="clip-edit-title">Edit pinned clip</h3>
+                <textarea rows="5" class="glass-input" aria-label="Edit clip text" autocomplete="off" spellcheck="false"></textarea>
+                <div class="clip-tools">
+                  <button type="button" id="clip-cancel">Cancel</button>
+                  <button type="button" id="clip-save" class="pill-btn pill-btn-mint">Save</button>
                 </div>
-                <a class="pill-btn hidden" id="preview-download" href="#" download>Download</a>
+                <div role="alert"></div>
+              </dialog>
+            </article>
+
+            <div class="files-stack">
+              <article class="glass-card">
+                <div class="card-head-row">
+                  <div>
+                    <h2 class="card-h2">NodeHQ Upload</h2>
+                    <p class="side-k">Chunked upload with SHA-256 verification</p>
+                  </div>
+                  <span class="glass-badge badge-mint" id="upload-status-badge">Ready</span>
+                </div>
+                <div class="inline-form">
+                  <input type="file" id="nodehq-file-input" class="glass-input" aria-label="Select file to upload" />
+                  <button type="button" class="pill-btn pill-btn-mint" id="nodehq-upload-btn">Upload</button>
+                </div>
+                <div class="thin-bar" style="margin-top:10px"><div class="thin-bar-fill" id="upload-progress-bar" style="width:0%"></div></div>
+                <p class="side-k mono" id="upload-feedback">Choose a file up to 256 MiB.</p>
+              </article>
+
+              <div class="glass-card breadcrumbs-bar" id="files-breadcrumbs"></div>
+
+              <div class="files-layout">
+                <div class="glass-card">
+                  <div class="card-head-row">
+                    <h2 class="card-h2">Shared Files</h2>
+                    <span class="side-k mono" id="files-count">0 items</span>
+                  </div>
+                  <div class="file-list" id="files-list"></div>
+                </div>
+                <div class="glass-card">
+                  <div class="card-head-row">
+                    <div>
+                      <h2 class="card-h2" id="preview-title">Select a file</h2>
+                      <p class="side-k mono" id="preview-meta">Read-only preview (up to 128 KB)</p>
+                    </div>
+                    <a class="pill-btn hidden" id="preview-download" href="#" download>Download</a>
+                  </div>
+                  <pre class="file-preview mono" id="preview-content">Choose a file to preview.</pre>
+                </div>
               </div>
-              <pre class="file-preview mono" id="preview-content">Choose a file to preview.</pre>
             </div>
           </div>
         </section>

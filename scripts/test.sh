@@ -11,6 +11,7 @@ else
   exit 1
 fi
 node --check nodehq/static/app.js
+node --check nodehq/static/clipboard.js
 node --check nodehq/static/sha256.js
 
 if node tests/e2e/verify.mjs --check; then

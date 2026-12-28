@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import logging
 import re
 import tempfile
 import threading
@@ -20,6 +21,7 @@ from nodehq import __version__
 from nodehq.services.tailscale import read_status, tailscale_cli, tailscale_env
 from nodehq.config import Settings, llm_endpoint as _llama_host_port
 from nodehq.security import PathTraversalError
+from nodehq.services.clipboard import Clipboard, Kind, MAX_CLIPBOARD_BYTES as MAX_CLIPBOARD_BYTES
 from nodehq.services.demo_models import DEMO_MODELS
 from nodehq.services.local_ai import friendly_model_name
 from nodehq.services.v2_services import (
@@ -30,7 +32,6 @@ from nodehq.services.v2_services import (
     send_wol,
 )
 
-MAX_CLIPBOARD_BYTES = 100 * 1024
 ALLOWED_INPUT_EVENTS = {"move", "click", "right_click", "scroll"}
 HOSTED_DEMO_FILES = {
     "Welcome.txt": "Welcome to the NodeHQ read-only demo share.\nThese sample files are in memory only.\n",
@@ -203,11 +204,17 @@ def apply_macos_pointer_event(event: dict[str, Any]) -> bool:
 
 
 class NodeHQV2Manager:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, audit: logging.Logger | None = None) -> None:
         self.settings = settings
         self.llm_base = settings.llama_server_url.partition("?")[0].partition("#")[0].rstrip("/")
         self.active_model_id: str = "demo-model-a"
-        self._clipboards = {False: deque(maxlen=5), True: deque(maxlen=5)}
+        path = None
+        if not settings.demo_mode and str(settings.fleet_db_path) != ":memory:":
+            path = settings.fleet_db_path.parent / "state" / "clipboard.json"
+            if path.resolve().is_relative_to(settings.file_browser_root.resolve()):
+                raise ValueError("Clipboard state must be outside FILE_BROWSER_ROOT")
+        self.clipboard = Clipboard(path, audit if not settings.demo_mode else None)
+        self._demo_clipboard = Clipboard()
         self._state_lock = threading.Lock()
         self._input_times: deque[float] = deque()
         self._speed_lock = threading.Lock()
@@ -284,28 +291,20 @@ class NodeHQV2Manager:
             return self._uploads[demo]
 
     # --- Tap-to-Sync Clipboard ---
-    def get_clipboard(self, demo: bool) -> dict[str, Any]:
-        with self._state_lock:
-            items = list(self._clipboards[demo])
-        return {
-            "latest": items[0] if items else None,
-            "history": items,
-            "max_bytes": MAX_CLIPBOARD_BYTES,
-        }
+    def get_clipboard(self, demo: bool, reveal: str | None = None) -> dict[str, Any]:
+        return (self._demo_clipboard if demo else self.clipboard).listing(reveal)
 
-    def push_clipboard(self, text: str, source_device: str = "Browser", *, demo: bool) -> dict[str, Any]:
-        raw_bytes = text.encode("utf-8")
-        if len(raw_bytes) > MAX_CLIPBOARD_BYTES:
-            raise ValueError(f"Clipboard payload exceeds {MAX_CLIPBOARD_BYTES} byte limit")
-        entry = {
-            "text": text,
-            "bytes": len(raw_bytes),
-            "source_device": source_device.strip()[:48] or "Browser",
-            "updated_at": round(time.time(), 2),
-        }
-        with self._state_lock:
-            self._clipboards[demo].appendleft(entry)
-        return entry
+    def push_clipboard(self, text: str, source_device: str = "Browser", *, demo: bool,
+                       kind: Kind | None = None, ttl_seconds: float | None = None,
+                       sensitive: bool = False) -> dict[str, Any]:
+        store = self._demo_clipboard if demo else self.clipboard
+        if demo and source_device not in {"Mac Studio", "Windows PC", "iPhone", "Alienware PC"}:
+            source_device = "Browser"
+        return store.push(text, source_device, kind, ttl_seconds, sensitive)
+
+    def sweep_clipboards(self) -> None:
+        self._demo_clipboard.sweep()
+        self.clipboard.sweep()
 
     # --- Constellation Topology ---
     def get_topology(self, demo: bool = False) -> dict[str, Any]:

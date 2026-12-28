@@ -47,7 +47,11 @@ def configure_audit(settings: Settings) -> logging.Logger:
     return logger
 
 
-def record(conn: HTTPConnection, event: str, result: str) -> None:
+def record(conn: HTTPConnection | logging.Logger, event: str, result: str) -> None:
+    # Clipboard operations, including background expiry, have no actor or content fields.
+    if isinstance(conn, logging.Logger):
+        conn.info(json.dumps({"event": event, "clip_id": result}, separators=(",", ":")))
+        return
     conn.app.state.audit.info(json.dumps({
         "time": datetime.now(timezone.utc).isoformat(),
         "actor": conn.state.actor,

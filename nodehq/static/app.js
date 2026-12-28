@@ -1,3 +1,4 @@
+import { initClipboard } from "./clipboard.js";
 import { Sha256 } from "./sha256.js";
 
 const state = {
@@ -187,6 +188,8 @@ function cycleTheme() {
   if (state.lastTopology) renderTopology(state.lastTopology);
 }
 
+let syncClipboardVisibility;
+
 function switchTab(tabName) {
   if (tabName === "local-ai" && state.localAIHidden) tabName = "connections";
   if (tabName !== state.activeTab) document.querySelector(".deck-body").scrollTop = 0;
@@ -202,7 +205,8 @@ function switchTab(tabName) {
   if (tabName === "local-ai") fetchLocalAI();
   if (tabName === "constellation") fetchTopology();
   if (tabName === "terminal") ensureTerminalWS();
-  if (tabName === "files") { fetchFiles(state.currentPath); fetchClipboard(); }
+  if (tabName === "files") fetchFiles(state.currentPath);
+  syncClipboardVisibility?.();
   if (tabName === "screen") fetchScreen();
   if (tabName === "services") fetchServices();
 }
@@ -1287,41 +1291,6 @@ async function handleNodeHQUpload() {
   }
 }
 
-async function fetchClipboard() {
-  const res = await apiFetch(apiUrl("/api/clipboard"));
-  if (!res.ok) return;
-  const d = await res.json();
-  qs("clipboard-history").innerHTML = (d.history || []).length
-    ? d.history.map((c) => '<div class="list-row"><span class="mono">' + escapeHtml(c.text.slice(0, 120)) + '</span><span class="side-k">' + escapeHtml(c.source_device) + " · " + fmtBytes(c.bytes) + "</span></div>").join("")
-    : '<span class="side-k">No synced clipboard items yet.</span>';
-}
-
-async function pushClipboard() {
-  if (state.readOnly) {
-    showDeckToast("Read-only demo");
-    return;
-  }
-  const text = qs("clipboard-input").value;
-  if (!text.trim()) { showDeckToast("Enter text to send."); return; }
-  try {
-    const res = await apiFetch(apiUrl("/api/clipboard"), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text, source_device: "NodeHQ UI" }),
-    });
-    if (res.ok) {
-      qs("clipboard-input").value = "";
-      fetchClipboard();
-      return;
-    }
-    const err = await res.json().catch(() => ({}));
-    showDeckToast(err.detail || ("Clipboard send failed (HTTP " + res.status + ")"));
-  } catch (e) {
-    console.error(e);
-    showDeckToast("Clipboard send failed. Check the connection and try again.");
-  }
-}
-
 async function fetchFiles(relPath = "") {
   const res = await apiFetch(apiUrl("/api/files/list?path=" + encodeURIComponent(relPath)));
   if (!res.ok) {
@@ -1841,6 +1810,7 @@ async function init() {
   qs("cmd-modal").addEventListener("click", (e) => { if (e.target === qs("cmd-modal")) closeCmdPalette(); });
   qs("cmd-filter-input").addEventListener("input", () => { cmdState.selectedIdx = 0; renderCmdList(); });
   document.addEventListener("keydown", (e) => {
+    if (qs("clipboard-editor").open) return;
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
       cmdState.open && !cmdState.deviceId ? closeCmdPalette() : openCmdPalette();
@@ -1929,30 +1899,7 @@ async function init() {
       qs("upload-feedback").textContent = error.message || "Upload interrupted";
     } finally { button.disabled = false; }
   });
-  qs("clipboard-push-btn").addEventListener("click", pushClipboard);
-  qs("clipboard-pull-btn").addEventListener("click", async () => {
-    if (state.readOnly) {
-      showDeckToast("Unavailable in read-only demo");
-      return;
-    }
-    try {
-      const res = await apiFetch(apiUrl("/api/clipboard"));
-      const d = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        showDeckToast(d.detail || ("Could not pull the latest clipboard item (HTTP " + res.status + ")"));
-        return;
-      }
-      if (d.latest && d.latest.text) {
-        qs("clipboard-input").value = d.latest.text;
-        showDeckToast("Pulled the latest clipboard item");
-      } else {
-        showDeckToast("No clipboard items yet");
-      }
-    } catch (e) {
-      console.error(e);
-      showDeckToast("Could not pull the latest clipboard item. Check the connection and try again.");
-    }
-  });
+  syncClipboardVisibility = initClipboard({ state, apiFetch, apiUrl, showDeckToast });
 
   // Screen & Touch Trackpad
   qs("screen-refresh-btn").addEventListener("click", refreshScreenFrame);
