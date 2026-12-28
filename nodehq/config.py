@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 from urllib.parse import urlsplit
 from dataclasses import dataclass
 from pathlib import Path
@@ -60,7 +61,6 @@ def llm_endpoint(url: str) -> str:
 
 def load_dotenv_file(dotenv_path: Path | None = None) -> set[str] | None:
     """Load .env. Returns the variable names set before the file was read, or None if skipped."""
-    """Load key=value pairs from .env without overwriting existing environment vars."""
     if dotenv_path is None and os.getenv("NODEHQ_TESTING") == "1":
         return None
     path = dotenv_path or (Path.cwd() / ".env")
@@ -77,8 +77,10 @@ def load_dotenv_file(dotenv_path: Path | None = None) -> set[str] | None:
             key, val = line.split("=", 1)
             key = key.strip()
             val = val.strip()
-            if len(val) >= 2 and val[0] in {"'", '"'} and val[-1] == val[0]:
-                val = val[1:-1]
+            # Keep hashes and interior quotes written by the setup wizard literal.
+            quoted = re.fullmatch(r"""(['"])(.*)\1(?:\s+#.*)?""", val)
+            if quoted:
+                val = quoted[2]
             else:
                 # Drop an unquoted inline comment (" #" or a leading "#").
                 if val.startswith("#"):

@@ -149,3 +149,17 @@ def test_shell_demo_alias_wins_over_dotenv_default_off(monkeypatch, tmp_path):
     monkeypatch.setenv("NODEHQ_DEMO", "0")
     with pytest.raises(ValueError, match="NODEHQ_DEMO=1"):
         load_settings(env_file)
+
+
+def test_dotenv_quoted_values_with_trailing_comments(monkeypatch, tmp_path):
+    monkeypatch.delenv("NODEHQ_PORT", raising=False)
+    monkeypatch.delenv("LOCAL_LLM_LABEL", raising=False)
+    config = tmp_path / "settings.txt"
+    config.write_text(
+        '\ufeffexport NODEHQ_PORT="9123" # custom port\n'
+        "LOCAL_LLM_LABEL='Lab #2'  # display name\n",
+        encoding="utf-8",
+    )
+    settings = load_settings(config)
+    assert settings.port == 9123
+    assert settings.local_llm_label == "Lab #2"
