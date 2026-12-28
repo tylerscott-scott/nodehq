@@ -14,6 +14,12 @@ final class TelemetryStore {
     var isSettingsPresented: Bool = false
     var hasHardwareNotch: Bool = false
     var topContentInset: CGFloat = 0
+    /// Drawn glass widths resolved from `NotchGeometry` for the active screen.
+    var compactContentWidth: CGFloat = NotchLayoutSpec.default.compactContentSize.width
+    var expandedContentWidth: CGFloat = NotchLayoutSpec.default.expandedContentSize.width
+    /// Token loaded from `NODEHQ_API_TOKEN` at launch, and the NodeHQ origin it is bound to.
+    let launchAPIToken: String?
+    let tokenOriginURL: URL
     var pulseActive: Bool = false
 
     // Settings popover draft fields (kept on @Observable store for CommandLineTools compatibility)
@@ -23,6 +29,9 @@ final class TelemetryStore {
     var settingsValidationError: String?
 
     private let aggregator: TelemetryAggregator
+    private var refreshGate = RefreshGate()
+    private var refreshTask: Task<TelemetrySnapshot, Never>?
+    private var activeRefreshGeneration: Int?
     private var pollingTask: Task<Void, Never>?
     private var collapseDebounceTask: Task<Void, Never>?
     private var hoverInside: Bool = false
@@ -33,6 +42,8 @@ final class TelemetryStore {
         aggregator: TelemetryAggregator = TelemetryAggregator()
     ) {
         self.config = config
+        self.launchAPIToken = config.apiToken
+        self.tokenOriginURL = config.nodehqURL
         self.aggregator = aggregator
         self.snapshot = TelemetrySnapshot(memory: DarwinMemoryReader().readSnapshot())
     }
@@ -57,17 +68,52 @@ final class TelemetryStore {
     }
 
     func refreshNow() async {
-        guard !isRefreshing else { return }
-        isRefreshing = true
-        defer { isRefreshing = false }
+        let generation = refreshGate.generation
+        if isRefreshing, activeRefreshGeneration == generation {
+            return
+        }
+        // A refresh from an older configuration is abandoned; its result is ignored below.
+        refreshTask?.cancel()
         let currentConfig = config
-        let result = await aggregator.collect(config: currentConfig)
-        self.snapshot = result
+        let aggregator = self.aggregator
+        let task = Task { await aggregator.collect(config: currentConfig) }
+        refreshTask = task
+        activeRefreshGeneration = generation
+        isRefreshing = true
+        let result = await task.value
+        guard refreshGate.isCurrent(generation) else { return }
+        snapshot = result
+        if activeRefreshGeneration == generation {
+            isRefreshing = false
+            activeRefreshGeneration = nil
+            refreshTask = nil
+        }
+    }
+
+    /// Call after any configuration change so in-flight results for the old config are dropped.
+    private func invalidateInFlightRefresh() {
+        refreshGate.advance()
+        refreshTask?.cancel()
+        refreshTask = nil
+        activeRefreshGeneration = nil
+        isRefreshing = false
+    }
+
+    /// True when a launch token exists but is not sent because the NodeHQ URL is on another origin.
+    var tokenWithheldForOrigin: Bool {
+        TokenBinding.isWithheld(launchToken: launchAPIToken, boundTo: tokenOriginURL, current: config.nodehqURL)
+    }
+
+    /// True when the active token would be sent over non-local plain HTTP.
+    var tokenOverCleartextRemote: Bool {
+        TokenBinding.warnsCleartext(token: config.apiToken, url: config.nodehqURL)
     }
 
     func updateScreenLayout(metrics: ScreenMetrics) {
         hasHardwareNotch = metrics.hasHardwareNotch
         topContentInset = NotchGeometry.topContentInset(for: metrics)
+        compactContentWidth = NotchGeometry.compactContentWidth(for: metrics)
+        expandedContentWidth = NotchGeometry.expandedContentWidth(for: metrics)
     }
 
     func setHovered(_ hovering: Bool) {
@@ -141,27 +187,45 @@ final class TelemetryStore {
         guard let parsedLLM = NotchConfig.parseHTTPURL(llmURLString) else {
             return "Enter a valid http:// or https:// LLM runtime URL."
         }
-        let clampedPoll = NotchConfig.clampPollInterval(pollInterval)
+        // Environment variables always win while set (README "Configuration").
+        let resolved = SettingsResolver.resolve(
+            current: config,
+            requestedNodeHQ: parsedNodeHQ,
+            requestedLLM: parsedLLM,
+            requestedPoll: pollInterval
+        )
 
         let updated = NotchConfig(
-            nodehqURL: parsedNodeHQ,
-            llmURL: parsedLLM,
-            pollInterval: clampedPoll,
-            apiToken: config.apiToken,
+            nodehqURL: resolved.nodehqURL,
+            llmURL: resolved.llmURL,
+            pollInterval: resolved.pollInterval,
+            apiToken: TokenBinding.token(launchAPIToken, boundTo: tokenOriginURL, for: resolved.nodehqURL),
             llamaModelAlias: config.llamaModelAlias,
-            nodehqURLFromEnv: false,
-            llmURLFromEnv: false,
-            pollIntervalFromEnv: false
+            nodehqURLFromEnv: config.nodehqURLFromEnv,
+            llmURLFromEnv: config.llmURLFromEnv,
+            pollIntervalFromEnv: config.pollIntervalFromEnv
         )
         updated.saveUserPreferences()
         config = updated
+        invalidateInFlightRefresh()
         startPolling()
         return nil
     }
 
     func resetSettings() {
         NotchConfig.resetUserPreferences()
-        config = NotchConfig.load()
+        let loaded = NotchConfig.load()
+        config = NotchConfig(
+            nodehqURL: loaded.nodehqURL,
+            llmURL: loaded.llmURL,
+            pollInterval: loaded.pollInterval,
+            apiToken: TokenBinding.token(launchAPIToken, boundTo: tokenOriginURL, for: loaded.nodehqURL),
+            llamaModelAlias: loaded.llamaModelAlias,
+            nodehqURLFromEnv: loaded.nodehqURLFromEnv,
+            llmURLFromEnv: loaded.llmURLFromEnv,
+            pollIntervalFromEnv: loaded.pollIntervalFromEnv
+        )
+        invalidateInFlightRefresh()
         startPolling()
     }
 

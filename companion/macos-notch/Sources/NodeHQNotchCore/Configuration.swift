@@ -92,10 +92,18 @@ public struct NotchConfig: Sendable, Equatable {
         )
     }
 
+    /// Saves preferences. Values pinned by environment variables are not written, so a
+    /// Settings save never copies an env-provided URL or interval into `UserDefaults`.
     public func saveUserPreferences(to userDefaults: UserDefaults = .standard) {
-        userDefaults.set(nodehqURL.absoluteString, forKey: DefaultsKey.nodehqURL)
-        userDefaults.set(llmURL.absoluteString, forKey: DefaultsKey.llmURL)
-        userDefaults.set(pollInterval, forKey: DefaultsKey.pollInterval)
+        if !nodehqURLFromEnv {
+            userDefaults.set(nodehqURL.absoluteString, forKey: DefaultsKey.nodehqURL)
+        }
+        if !llmURLFromEnv {
+            userDefaults.set(llmURL.absoluteString, forKey: DefaultsKey.llmURL)
+        }
+        if !pollIntervalFromEnv {
+            userDefaults.set(pollInterval, forKey: DefaultsKey.pollInterval)
+        }
     }
 
     public static func resetUserPreferences(in userDefaults: UserDefaults = .standard) {
@@ -104,26 +112,61 @@ public struct NotchConfig: Sendable, Equatable {
         userDefaults.removeObject(forKey: DefaultsKey.pollInterval)
     }
 
+    /// Parses an http(s) base URL and strips userinfo (`user:pass@`), query, and fragment
+    /// so credentials are never saved to `UserDefaults` or shown in the UI.
     public static func parseHTTPURL(_ raw: String?) -> URL? {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
             return nil
         }
-        guard let components = URLComponents(string: trimmed),
+        guard var components = URLComponents(string: trimmed),
               let scheme = components.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
-              let host = components.host, !host.isEmpty,
-              let url = components.url else {
+              let host = components.host, !host.isEmpty else {
+            return nil
+        }
+        components.scheme = scheme
+        components.user = nil
+        components.password = nil
+        components.query = nil
+        components.fragment = nil
+        guard let url = components.url else {
             return nil
         }
         return normalizeBaseURL(url)
     }
 
     public static func normalizeBaseURL(_ url: URL) -> URL {
-        var str = url.absoluteString
-        while str.count > 1 && str.hasSuffix("/") {
-            str.removeLast()
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return url
         }
-        return URL(string: str) ?? url
+        components.user = nil
+        components.password = nil
+        components.query = nil
+        components.fragment = nil
+        var path = components.percentEncodedPath
+        while path.count > 1 && path.hasSuffix("/") {
+            path.removeLast()
+        }
+        if path == "/" {
+            path = ""
+        }
+        components.percentEncodedPath = path
+        return components.url ?? url
+    }
+
+    /// Builds `baseURL` + `path` with `URLComponents`, keeping any base path prefix and
+    /// dropping userinfo, query, and fragment.
+    public static func endpointURL(baseURL: URL, path: String) -> URL? {
+        guard var components = URLComponents(url: normalizeBaseURL(baseURL), resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        var basePath = components.percentEncodedPath
+        if basePath == "/" {
+            basePath = ""
+        }
+        let suffix = path.hasPrefix("/") ? path : "/\(path)"
+        components.percentEncodedPath = basePath + suffix
+        return components.url
     }
 
     public static func parsePollInterval(_ raw: String?) -> TimeInterval? {

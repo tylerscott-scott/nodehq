@@ -31,6 +31,8 @@ struct SettingsPopoverView: View {
                 TextField("http://127.0.0.1:8840", text: $store.draftNodeHQURL)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 12, design: .monospaced))
+                    .disabled(store.config.nodehqURLFromEnv)
+                    .help(store.config.nodehqURLFromEnv ? "Set by NODEHQ_URL. Unset it to edit here." : "NodeHQ base URL")
             }
 
             VStack(alignment: .leading, spacing: 6) {
@@ -46,6 +48,8 @@ struct SettingsPopoverView: View {
                 TextField("http://127.0.0.1:11435", text: $store.draftLLMURL)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 12, design: .monospaced))
+                    .disabled(store.config.llmURLFromEnv)
+                    .help(store.config.llmURLFromEnv ? "Set by NODEHQ_LLM_URL. Unset it to edit here." : "Local LLM runtime URL")
             }
 
             VStack(alignment: .leading, spacing: 6) {
@@ -63,23 +67,37 @@ struct SettingsPopoverView: View {
                 }
                 Slider(
                     value: $store.draftPollInterval,
-                    in: NotchConfig.minPollInterval...30.0,
+                    in: NotchConfig.minPollInterval...NotchConfig.maxPollInterval,
                     step: 1.0
                 )
                 .tint(GlacierTheme.glacierBlue)
+                .disabled(store.config.pollIntervalFromEnv)
             }
 
-            HStack(spacing: 6) {
-                Image(systemName: store.config.apiToken != nil ? "lock.shield.fill" : "lock.open")
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: tokenIcon)
                     .font(.system(size: 10))
-                    .foregroundStyle(store.config.apiToken != nil ? GlacierTheme.statusOnline : GlacierTheme.inkMuted)
-                Text(
-                    store.config.apiToken != nil
-                        ? "NODEHQ_API_TOKEN active (memory only)"
-                        : "Optional auth: set NODEHQ_API_TOKEN env var"
-                )
-                .font(.system(size: 10))
-                .foregroundStyle(GlacierTheme.inkMuted)
+                    .foregroundStyle(tokenColor)
+                Text(tokenMessage)
+                    .font(.system(size: 10))
+                    .foregroundStyle(store.tokenWithheldForOrigin || store.tokenOverCleartextRemote
+                        ? GlacierTheme.statusIdle
+                        : GlacierTheme.inkMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if store.tokenOverCleartextRemote {
+                Text("Warning: NODEHQ_API_TOKEN is sent unencrypted over plain HTTP. Use https:// (for example the Tailscale Serve URL) or localhost.")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(GlacierTheme.statusAlert)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if store.config.nodehqURLFromEnv || store.config.llmURLFromEnv || store.config.pollIntervalFromEnv {
+                Text("Fields marked env are set by environment variables and always take precedence over Settings.")
+                    .font(.system(size: 10))
+                    .foregroundStyle(GlacierTheme.inkMuted)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             if let validationError = store.settingsValidationError {
@@ -125,6 +143,25 @@ struct SettingsPopoverView: View {
         .onAppear {
             store.syncSettingsDraftFromConfig()
         }
+    }
+
+    private var tokenIcon: String {
+        if store.tokenWithheldForOrigin { return "lock.slash" }
+        return store.config.apiToken != nil ? "lock.shield.fill" : "lock.open"
+    }
+
+    private var tokenColor: Color {
+        if store.tokenWithheldForOrigin { return GlacierTheme.statusIdle }
+        return store.config.apiToken != nil ? GlacierTheme.statusOnline : GlacierTheme.inkMuted
+    }
+
+    private var tokenMessage: String {
+        if store.tokenWithheldForOrigin {
+            return "Token not sent: URL differs from launch URL. The NODEHQ_API_TOKEN is only sent to the NodeHQ origin used at launch."
+        }
+        return store.config.apiToken != nil
+            ? "NODEHQ_API_TOKEN active (memory only, bound to launch URL)"
+            : "Optional auth: set NODEHQ_API_TOKEN env var"
     }
 
     private func envBadge(_ name: String) -> some View {

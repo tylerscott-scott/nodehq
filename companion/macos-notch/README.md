@@ -59,25 +59,27 @@ swift run nodehq-notch --dry-run
 
 ## Configuration
 
-Settings edited in the HUD **Settings** popover are saved in `UserDefaults`. Environment variables always take precedence when set:
+Settings edited in the HUD **Settings** popover are saved in `UserDefaults`. Environment variables always take precedence when set: while a variable is set, the matching Settings field is disabled and saving Settings leaves that value unchanged.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `NODEHQ_URL` | `http://127.0.0.1:8840` | NodeHQ base URL (e.g. `http://127.0.0.1:8840` or `https://mac-studio.tailnet.ts.net`) |
 | `NODEHQ_LLM_URL` | `http://127.0.0.1:11435` | Local `llama-server` or Ollama base URL |
-| `NODEHQ_API_TOKEN` | *(unset)* | Optional Bearer token sent as `Authorization: Bearer <token>` to NodeHQ; kept in memory only, never persisted or logged |
+| `NODEHQ_API_TOKEN` | *(unset)* | Optional Bearer token sent as `Authorization: Bearer <token>` to NodeHQ; kept in memory only, never persisted or logged. Bound to the NodeHQ origin (scheme, host, port) used at launch: if Settings changes the NodeHQ URL to a different origin, the token is not sent there |
 | `NODEHQ_POLL_INTERVAL` | `3` | Telemetry poll interval in seconds (`1`–`60`) |
 | `LLAMA_MODEL_ALIAS` | *(unset)* | Optional friendly model label when `llama-server` loads a raw `sha256-...` blob |
 
 Direct requests to `http://127.0.0.1:8840` can return `401` for `/api/meta`, `/api/fleet`, and `/api/local-ai` when NodeHQ requires a Tailscale identity. `/api/health` stays public, and the HUD shows an **Auth needed** state instead of crashing. To load fleet and NodeHQ local-AI stats, either set `NODEHQ_API_TOKEN`, or point `NODEHQ_URL` at the Tailscale Serve URL for NodeHQ so Serve can attach the tailnet identity. Do not put the token in the repo.
 
-Example with token and custom host:
+Example with token and the HTTPS Tailscale Serve URL:
 
 ```sh
-NODEHQ_URL="http://100.64.10.10:8840" \
+NODEHQ_URL="https://mac-studio.tailnet.ts.net" \
 NODEHQ_API_TOKEN="your-api-token" \
 .build/release/nodehq-notch --check
 ```
+
+Do not send `NODEHQ_API_TOKEN` over plain `http://` to a non-local host: the Bearer token would travel unencrypted. Use an `https://` URL such as the Tailscale Serve URL, or `http://127.0.0.1:8840` on the same Mac. Settings shows a warning when a token is configured and the NodeHQ URL is non-local plain HTTP. URLs that include `user:pass@`, a query, or a fragment are stored and displayed without those parts.
 
 ## Optional Installation
 
@@ -121,5 +123,7 @@ swift test
 
 - **Read-only HTTP**: Only issues `GET` requests (`/api/health`, `/api/meta`, `/api/fleet`, `/api/local-ai`, plus local LLM `/health`, `/props`, `/slots`, `/metrics`, `/v1/models`, and Ollama `/api/ps`). Never mutates NodeHQ state, files, services, or models.
 - **No token persistence or logging**: `NODEHQ_API_TOKEN` is read solely from the process environment, never saved to `UserDefaults`, and never printed in `--check` output.
+- **Token bound to one origin**: the token is sent only to the NodeHQ origin active at launch, and redirects to a different origin are not followed.
+- **Response size cap**: each HTTP response body is limited to 2 MiB.
 - **Native Darwin memory stats**: Reads unified RAM and swap directly via `host_statistics64` and `sysctlbyname` without spawning external commands (`vm_stat`, `sysctl`, etc.).
 - **No external telemetry**: Connects only to your configured `NODEHQ_URL` and `NODEHQ_LLM_URL`.

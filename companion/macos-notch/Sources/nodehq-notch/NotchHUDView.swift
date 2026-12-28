@@ -23,7 +23,7 @@ struct NotchHUDView: View {
             shellContent
                 .padding(.top, store.topContentInset)
                 .frame(
-                    width: store.isExpanded ? layoutSpec.expandedContentSize.width : compactWidth,
+                    width: store.isExpanded ? store.expandedContentWidth : compactWidth,
                     height: (store.isExpanded ? layoutSpec.expandedContentSize.height : layoutSpec.compactContentSize.height) + store.topContentInset,
                     alignment: .top
                 )
@@ -52,7 +52,7 @@ struct NotchHUDView: View {
     }
 
     private var compactWidth: CGFloat {
-        layoutSpec.compactContentSize.width
+        store.compactContentWidth
     }
 
     @ViewBuilder
@@ -313,7 +313,8 @@ struct NotchHUDView: View {
 
                 case .connected:
                     if let fleet = store.snapshot.nodehq.fleet, !fleet.devices.isEmpty {
-                        ScrollView(.vertical, showsIndicators: true) {
+                        // Indicators hidden so an overlay scroller never covers the trailing status labels.
+                        ScrollView(.vertical, showsIndicators: false) {
                             VStack(spacing: 0) {
                                 ForEach(Array(fleet.devices.enumerated()), id: \.element.id) { index, device in
                                     deviceRow(device)
@@ -349,6 +350,7 @@ struct NotchHUDView: View {
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(GlacierTheme.inkPrimary)
                         .lineLimit(1)
+                        .truncationMode(.tail)
 
                     if device.isSelf == true {
                         Text("This Mac")
@@ -366,15 +368,20 @@ struct NotchHUDView: View {
                         .font(.system(size: 10))
                         .foregroundStyle(GlacierTheme.inkMuted)
                         .lineLimit(1)
+                        .truncationMode(.tail)
                 }
             }
+            .layoutPriority(0)
 
             Spacer(minLength: 6)
 
+            // Status labels (e.g. "DERP den") keep their full width; the device name truncates first.
             Text(device.statusLabel)
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(statusColor(for: device.statusKind))
                 .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
         }
         .padding(.vertical, 4.5)
     }

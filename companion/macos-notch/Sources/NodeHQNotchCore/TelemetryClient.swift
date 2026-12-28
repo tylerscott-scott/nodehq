@@ -14,12 +14,48 @@ public protocol HTTPClientProtocol: Sendable {
     func get(url: URL, headers: [String: String], timeout: TimeInterval) async throws -> HTTPResponseData
 }
 
-public struct URLSessionHTTPClient: HTTPClientProtocol, Sendable {
-    private let session: URLSession
+/// Refuses HTTP redirects that leave the request's original origin, so an
+/// `Authorization` header can never follow a redirect to another host.
+public final class SameOriginRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    public override init() {
+        super.init()
+    }
 
-    public init(session: URLSession? = nil) {
+    public static func allowsRedirect(from original: URL?, to destination: URL?) -> Bool {
+        guard let original, let destination else { return false }
+        return HTTPOrigin.sameOrigin(original, destination)
+    }
+
+    public func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        let original = task.originalRequest?.url ?? response.url
+        if Self.allowsRedirect(from: original, to: request.url) {
+            completionHandler(request)
+        } else {
+            // Do not follow: the 3xx response itself is delivered to the caller.
+            completionHandler(nil)
+        }
+    }
+}
+
+public struct URLSessionHTTPClient: HTTPClientProtocol, Sendable {
+    /// Maximum response body accepted from any endpoint (2 MiB).
+    public static let defaultMaxResponseBytes = 2 * 1024 * 1024
+
+    private let session: URLSession
+    private let maxResponseBytes: Int
+    private let redirectDelegate: SameOriginRedirectDelegate?
+
+    public init(session: URLSession? = nil, maxResponseBytes: Int = URLSessionHTTPClient.defaultMaxResponseBytes) {
+        self.maxResponseBytes = max(1, maxResponseBytes)
         if let session {
             self.session = session
+            self.redirectDelegate = nil
         } else {
             let config = URLSessionConfiguration.ephemeral
             config.timeoutIntervalForRequest = 2.5
@@ -28,7 +64,9 @@ public struct URLSessionHTTPClient: HTTPClientProtocol, Sendable {
             config.urlCache = nil
             config.httpCookieAcceptPolicy = .never
             config.httpShouldSetCookies = false
-            self.session = URLSession(configuration: config)
+            let delegate = SameOriginRedirectDelegate()
+            self.redirectDelegate = delegate
+            self.session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         }
     }
 
@@ -40,9 +78,24 @@ public struct URLSessionHTTPClient: HTTPClientProtocol, Sendable {
             request.setValue(value, forHTTPHeaderField: key)
         }
 
-        let (data, response) = try await session.data(for: request)
+        let (bytes, response) = try await session.bytes(for: request)
         guard let http = response as? HTTPURLResponse else {
+            bytes.task.cancel()
             throw URLError(.badServerResponse)
+        }
+        if http.expectedContentLength > Int64(maxResponseBytes) {
+            bytes.task.cancel()
+            throw URLError(.dataLengthExceedsMaximum)
+        }
+
+        var data = Data()
+        data.reserveCapacity(min(maxResponseBytes, 64 * 1024))
+        for try await byte in bytes {
+            if data.count >= maxResponseBytes {
+                bytes.task.cancel()
+                throw URLError(.dataLengthExceedsMaximum)
+            }
+            data.append(byte)
         }
         return HTTPResponseData(statusCode: http.statusCode, data: data)
     }
@@ -270,7 +323,5 @@ public struct TelemetryAggregator: Sendable {
 }
 
 private func endpointURL(baseURL: URL, path: String) -> URL? {
-    let baseString = NotchConfig.normalizeBaseURL(baseURL).absoluteString
-    let normalizedPath = path.hasPrefix("/") ? path : "/\(path)"
-    return URL(string: baseString + normalizedPath)
+    NotchConfig.endpointURL(baseURL: baseURL, path: path)
 }

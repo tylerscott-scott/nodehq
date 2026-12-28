@@ -137,6 +137,75 @@ public enum NotchGeometry {
         )
     }
 
+    /// Index of the screen the HUD should attach to: the first screen with a hardware notch
+    /// (`safeAreaInsets.top > 0` or auxiliary notch areas), otherwise the first screen
+    /// (the menu-bar display). Never follows keyboard focus the way `NSScreen.main` does.
+    public static func preferredScreenIndex(notchFlags: [Bool]) -> Int? {
+        if let notched = notchFlags.firstIndex(of: true) {
+            return notched
+        }
+        return notchFlags.isEmpty ? nil : 0
+    }
+
+    /// Visible glass width of the compact pill, matching `compactPillFrame` (widens past a
+    /// hardware notch and clamps to narrow screens).
+    public static func compactContentWidth(
+        for screen: ScreenMetrics,
+        spec: NotchLayoutSpec = .default
+    ) -> CGFloat {
+        compactPillFrame(for: screen, spec: spec).width
+    }
+
+    /// Visible glass width of the expanded panel, matching `expandedPanelFrame`.
+    public static func expandedContentWidth(
+        for screen: ScreenMetrics,
+        spec: NotchLayoutSpec = .default
+    ) -> CGFloat {
+        expandedPanelFrame(for: screen, spec: spec).width
+    }
+
+    /// The visible glass shell inside the transparent window, in window coordinates with a
+    /// top-left origin. The window adds shadow padding on the left, right, and bottom.
+    public static func visibleShellRect(
+        windowSize: CGSize,
+        visibleWidth: CGFloat,
+        visibleHeight: CGFloat,
+        spec: NotchLayoutSpec = .default
+    ) -> CGRect {
+        let width = min(visibleWidth, max(0, windowSize.width - (spec.horizontalShadowPadding * 2)))
+        let height = min(visibleHeight, max(0, windowSize.height - spec.bottomShadowPadding))
+        let x = ((windowSize.width - width) / 2).rounded()
+        return CGRect(x: x, y: 0, width: width, height: height)
+    }
+
+    /// Hit test for the shell shape (square top corners, rounded bottom corners), using a
+    /// top-left origin. Points in the transparent shadow margin return false so clicks pass
+    /// through to whatever is underneath.
+    public static func shellContains(
+        _ point: CGPoint,
+        shell: CGRect,
+        bottomRadius: CGFloat
+    ) -> Bool {
+        guard point.x >= shell.minX, point.x <= shell.maxX,
+              point.y >= shell.minY, point.y <= shell.maxY else {
+            return false
+        }
+        let r = max(0, min(bottomRadius, min(shell.width / 2, shell.height)))
+        guard r > 0, point.y > shell.maxY - r else {
+            return true
+        }
+        let dy = point.y - (shell.maxY - r)
+        if point.x < shell.minX + r {
+            let dx = point.x - (shell.minX + r)
+            return (dx * dx) + (dy * dy) <= r * r
+        }
+        if point.x > shell.maxX - r {
+            let dx = point.x - (shell.maxX - r)
+            return (dx * dx) + (dy * dy) <= r * r
+        }
+        return true
+    }
+
     private static func anchoredTopCenterRect(
         width: CGFloat,
         height: CGFloat,
