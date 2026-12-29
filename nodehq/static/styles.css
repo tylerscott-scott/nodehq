@@ -155,7 +155,7 @@ body.theme-slate .wallpaper-layer {
   flex-shrink: 0;
 }
 .dot-green { background: #4ade80; box-shadow: 0 0 8px rgba(74, 222, 128, 0.75); }
-.dot-amber { background: #7fc9ff; box-shadow: 0 0 6px rgba(98, 175, 255, 0.6); }
+.dot-amber { background: #fbbf24; box-shadow: 0 0 6px rgba(251, 191, 36, 0.6); }
 .dot-gray { background: #9ca3af; border: 1px solid rgba(255,255,255,0.45); }
 
 /* Body Layout */
@@ -974,7 +974,7 @@ body.theme-glacier .top-pill[aria-pressed="true"] {
 }
 
 body.theme-glacier .dot-green { background: #10B981; box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.18); }
-body.theme-glacier .dot-amber { background: #075985; box-shadow: 0 0 0 3px rgba(7, 89, 133, 0.16); }
+body.theme-glacier .dot-amber { background: #a65a00; box-shadow: 0 0 0 3px rgba(166, 90, 0, 0.16); }
 body.theme-glacier .dot-gray { background: #64748B; border: 1px solid rgba(255, 255, 255, 0.9); }
 
 body.theme-glacier .rail-btn { color: #07162E; }

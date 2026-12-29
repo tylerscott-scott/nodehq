@@ -187,7 +187,12 @@ export function initClipboard({ state, apiFetch, apiUrl, showDeckToast: toast, b
       const res = await apiFetch(apiUrl(api + (reveal ? "?reveal=" + encodeURIComponent(reveal) : "")));
       if (!res.ok) throw new Error();
       const data = await res.json();
-      if (id !== requestId || !visible()) return;
+      if (id !== requestId || !visible()) {
+        // Keep an explicit pull even when navigation replaced this list request.
+        // Do not render the outdated list or reveal clipboard contents.
+        if (pull && data.latest && !data.latest.sensitive && canFill()) input.value = data.latest.text;
+        return;
+      }
       clockOffset = data.server_time - Date.now() / 1000;
       revealed = data.history.some(c => c.id === reveal) ? reveal : null;
       render(data.history);

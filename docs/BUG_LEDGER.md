@@ -21,6 +21,8 @@ The browser regressions run through `tests/test_mobile_e2e.py::test_mobile_live`
 | Map lost keyboard focus when long labels switched it to paired rows | The fallback render replaced the focused node and lost its ID. Pass the original focused ID to the fallback. | `checkMapFallbackFocus`, `checkMapFocusRedraw` |
 | Completed actions lost their state when the user moved on | Notification tracking also controlled clipboard clearing, previews and data refreshes. Track each operation separately and use notification tracking only for messages. | `regressions.mjs` function `verifyDelayedCompletion` |
 | Clipboard editing lost newer text, or delayed pull and paste results disappeared | Editor closure and input filling depended on notification state. Close only an unchanged editor and fill only input the user has not changed since starting. | `regressions.mjs` function `verifyClipboardEditorRaces` |
+| Switching tabs during a clipboard pull lost the pulled text | Leaving the tab invalidated the whole clipboard response. Preserve an explicit pull in the input without rendering the outdated list or moving focus. | `regressions.mjs` function `verifyClipboardEditorRaces` |
+| Idle and degraded status dots turned blue | The blue palette also recolored status indicators, and the default map already used blue for idle devices. Restore amber status colors and check cards and maps in every theme. | `checkStatusColors` |
 
 ## Lessons learned
 
@@ -28,3 +30,4 @@ The browser regressions run through `tests/test_mobile_e2e.py::test_mobile_live`
 - Match each device and link by stable identity, including when names coincide.
 - Run one shared set of live scenarios on both navigation layouts.
 - Suppressing an outdated notification must not discard the result of a completed action.
+- Keep status colors independent of accent colors: green for online, gray for offline, amber for idle or degraded, and blue only for accents.

@@ -156,7 +156,7 @@ function chartPalette() {
       nodeText: "#0B1B33",
       nodeSub: "#334155",
       online: "#10B981",
-      idle: "#0284C7",
+      idle: "#a65a00",
       offline: "#64748B",
     };
   }
@@ -178,7 +178,7 @@ function chartPalette() {
     nodeText: "#fff",
     nodeSub: "rgba(255,255,255,0.65)",
     online: "#4ade80",
-    idle: "#8bd1ff",
+    idle: "#fbbf24",
     offline: "#9ca3af",
   };
 }

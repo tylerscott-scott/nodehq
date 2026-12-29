@@ -929,6 +929,7 @@ async function verify(page, width, origin, runRecovery) {
   assert.ok(await page.isHidden("#connection-error"));
   await verifyRecovery(page, sockets, tab, origin);
   assert.deepEqual(wakes, Array.from({length: 4}, () => ({ device_id: "pc" })));
+  if (width === 390) await checkStatusColors(page);
   assert.deepEqual(errors, []);
 }
 
@@ -1414,6 +1415,76 @@ async function checkChartBaseline(page, theme) {
   assert.equal(baseline.color, theme === "glacier" ? "rgb(3, 105, 161)" : "rgb(139, 209, 255)");
 }
 
+async function checkStatusColors(page) {
+  const mobile = page.viewportSize().width <= 768;
+  const tab = async name => {
+    const request = name === "connections" ? "/api/fleet" : "/api/fleet/topology";
+    const response = responseFor(page, request);
+    await page.click((mobile ? ".mob-nav-btn" : ".rail-btn") + '[data-tab="' + name + '"]');
+    await response;
+    await page.waitForSelector("#panel-" + name + ".active");
+  };
+  const states = ["online", "idle", "degraded", "offline"];
+  const fleetPattern = u => u.pathname === "/api/fleet";
+  const mapPattern = u => u.pathname === "/api/fleet/topology";
+  const fleet = async route => {
+    const response = await route.fetch();
+    const data = await response.json();
+    const template = data.devices.find(d => d.is_self) || data.devices[0];
+    data.devices = states.map((status, i) => ({...template, id: "status-" + status,
+      name: "Status " + status, hostname: "status-" + status, is_self: i === 0,
+      tier: "primary", status, status_label: status}));
+    await route.fulfill({response, json: data});
+  };
+  const nodes = states.map((status, i) => ({id: "status-" + status, label: "Status " + status,
+    sub: status, status, is_hub: i === 0}));
+  const links = nodes.slice(1).map(n => ({from: nodes[0].id, to: n.id, transport: "DIRECT", latency_ms: 5}));
+  const map = route => route.fulfill({json: {nodes, links}});
+  const themeButton = mobile ? "#mob-theme-btn" : "#theme-cycle-btn";
+  const original = await page.evaluate(() => ["glacier", "slate", "dusk"].find(t => document.body.classList.contains("theme-" + t)));
+  const selectTheme = async theme => {
+    for (let i = 0; i < 3 && !(await page.locator("body.theme-" + theme).count()); i++) {
+      await page.click(themeButton);
+    }
+    await page.waitForSelector("body.theme-" + theme);
+  };
+  const style = await page.addStyleTag({content: ".status-dot, .const-node-dot, .const-node-disc { transition: none !important; }"});
+  await page.route(fleetPattern, fleet);
+  await page.route(mapPattern, map);
+  try {
+    for (const theme of ["glacier", "slate", "dusk"]) {
+      await tab("connections");
+      await selectTheme(theme);
+      const light = theme === "glacier";
+      const green = light ? "rgb(16, 185, 129)" : "rgb(74, 222, 128)";
+      const amber = light ? "rgb(166, 90, 0)" : "rgb(251, 191, 36)";
+      const gray = light ? "rgb(100, 116, 139)" : "rgb(156, 163, 175)";
+      await tab("connections");
+      await page.waitForSelector('#fleet-grid [data-device-id="status-offline"]', {state: "attached"});
+      const cards = await page.evaluate(states => states.map(status => {
+        const dot = document.querySelector('#fleet-grid [data-device-id="status-' + status + '"] .status-dot');
+        return dot ? getComputedStyle(dot).backgroundColor : null;
+      }), states);
+      assert.deepEqual(cards, [green, amber, amber, gray], theme + " device status colors");
+      await tab("constellation");
+      await page.waitForSelector('#constellation-svg [data-node-id="status-offline"]', {state: "attached"});
+      const markers = await page.evaluate(() =>
+        ["online", "idle", "offline"].map(status => {
+          const node = document.querySelector('#constellation-svg [data-node-id="status-' + status + '"]');
+          return [getComputedStyle(node.querySelector(".const-node-dot")).fill,
+            getComputedStyle(node.querySelector(".const-node-disc")).stroke];
+        }));
+      assert.deepEqual(markers, [[green, green], [amber, amber], [gray, gray]], theme + " map status colors");
+    }
+  } finally {
+    await page.unroute(fleetPattern, fleet);
+    await page.unroute(mapPattern, map);
+    await tab("connections");
+    await selectTheme(original);
+    await style.evaluate(el => el.remove());
+  }
+}
+
 async function verifyDesktop(page, origin) {
   page.setDefaultTimeout(8000);
   await page.goto(origin);
@@ -1445,6 +1516,7 @@ async function verifyDesktop(page, origin) {
     await checkChartBaseline(page, theme);
     await page.click("#tab-btn-connections");
   }
+  await checkStatusColors(page);
 }
 
 async function verifyActionRecovery(browser, options, origin) {

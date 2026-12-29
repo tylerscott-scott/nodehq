@@ -393,6 +393,29 @@ async function verifyClipboardEditorRaces(page) {
     await page.waitForTimeout(100);
     assert.equal(await page.inputValue("#clipboard-input"), "Typed during pull");
 
+    // A pull still fills the input after switching tabs, unless the user typed newer text.
+    for (const [newer, returnEarly] of [[false, false], [false, true], [true, false]]) {
+      await page.fill("#clipboard-input", "");
+      h = defer("GET");
+      await page.click("#clipboard-pull-btn"); await h.started;
+      await tab("connections");
+      if (returnEarly) await tab("files");
+      if (newer) {
+        await tab("files");
+        await page.fill("#clipboard-input", "Typed after leaving");
+        await tab("connections");
+      }
+      h.release();
+      const expected = newer ? "Typed after leaving" : pulled;
+      await page.waitForFunction(text => document.querySelector("#clipboard-input").value === text, expected);
+      assert.notEqual(await page.evaluate(() => document.activeElement?.id), "clipboard-input",
+        "Delayed pull moved focus after navigation");
+      if (!returnEarly && !newer) {
+        assert.equal(await page.locator("#panel-connections").evaluate(e => e.classList.contains("active")), true);
+      }
+      if (!returnEarly) await tab("files");
+    }
+
     await page.evaluate(() => {
       window.__clipboardDescriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
       Object.defineProperty(navigator, "clipboard", {configurable: true, value: {
