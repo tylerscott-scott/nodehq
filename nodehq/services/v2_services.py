@@ -118,7 +118,6 @@ _MAC_COLON_RE = re.compile(r"^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$")
 _MAC_HYPHEN_RE = re.compile(r"^[0-9A-Fa-f]{2}(?:-[0-9A-Fa-f]{2}){5}$")
 _MAC_LOOKS_LIKE_RE = re.compile(r"^(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$")
 
-WOL_PACKET_SIZE = 102
 
 
 def build_magic_packet(mac: str) -> bytes:
