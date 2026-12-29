@@ -16,7 +16,7 @@ function deviceLabel() {
   return "Browser";
 }
 
-export function initClipboard({ state, apiFetch, apiUrl, showDeckToast: toast }) {
+export function initClipboard({ state, apiFetch, apiUrl, showDeckToast: toast, beginFeedback }) {
   const history = byId("clipboard-history");
   const input = byId("clipboard-input");
   const sensitive = byId("clipboard-sensitive");
@@ -102,6 +102,7 @@ export function initClipboard({ state, apiFetch, apiUrl, showDeckToast: toast })
       if (masked) fetchClipboard(clip.id);
     });
     action("copy", "Copy", async () => {
+      const feedback = beginFeedback();
       try {
         if (navigator.clipboard && window.isSecureContext) await navigator.clipboard.writeText(clip.body);
         else {
@@ -113,8 +114,8 @@ export function initClipboard({ state, apiFetch, apiUrl, showDeckToast: toast })
           ta.remove();
           if (!copied) throw new Error();
         }
-        toast("Copied");
-      } catch { toast("Couldn’t copy. Check clipboard access."); }
+        feedback.show("Copied");
+      } catch { feedback.show("Couldn’t copy. Check clipboard access."); }
     }, masked);
     if (clip.pinned) action("edit", "Edit", () => {
       editor.dataset.id = clip.id;
@@ -167,6 +168,7 @@ export function initClipboard({ state, apiFetch, apiUrl, showDeckToast: toast })
 
   async function fetchClipboard(reveal = revealed, pull = false) {
     if (!visible()) return;
+    const feedback = pull || reveal !== revealed ? beginFeedback() : null;
     const id = ++requestId;
     loading = true;
     try {
@@ -179,9 +181,9 @@ export function initClipboard({ state, apiFetch, apiUrl, showDeckToast: toast })
       render(data.history);
       setUnavailable(false);
       tick();
-      if (pull) {
-        if (!data.latest) return toast("No clipboard items yet");
-        if (data.latest.sensitive) return toast("Use Reveal and Copy for sensitive clips.");
+      if (pull && feedback.current()) {
+        if (!data.latest) return feedback.show("No clipboard items yet");
+        if (data.latest.sensitive) return feedback.show("Use Reveal and Copy for sensitive clips.");
         input.value = data.latest.text;
         input.focus();
       }
@@ -189,7 +191,7 @@ export function initClipboard({ state, apiFetch, apiUrl, showDeckToast: toast })
       if (id === requestId) {
         hideRevealed();
         setUnavailable(true);
-        if (pull || reveal) toast("Couldn’t load the clipboard.");
+        feedback?.show("Couldn’t load the clipboard.");
       }
     } finally {
       if (id === requestId) loading = false;
@@ -198,6 +200,7 @@ export function initClipboard({ state, apiFetch, apiUrl, showDeckToast: toast })
 
   async function mutate(button, method, suffix, payload) {
     if (state.readOnly || (suffix && state.demo)) return toast("Read-only demo");
+    const feedback = beginFeedback();
     button.disabled = true;
     try {
       const res = await apiFetch(apiUrl(api + suffix), {
@@ -207,14 +210,17 @@ export function initClipboard({ state, apiFetch, apiUrl, showDeckToast: toast })
         const data = await res.json().catch(() => ({}));
         throw new Error(data.detail || "Couldn’t update the clipboard.");
       }
+      if (!feedback.current()) return;
       if (!suffix && input.value === payload.body) input.value = "";
       if (method === "PUT") editor.close();
       hideRevealed();
       await fetchClipboard();
+      feedback.show(!suffix ? "Clip sent" : method === "DELETE" ? "Clip deleted" : "Clip updated");
     } catch (err) {
+      if (!feedback.current()) return;
       if (editor.open) error.textContent = err.message;
-      else if (!suffix && err instanceof TypeError) toast("Couldn’t send the clip. Check the connection and try again.");
-      else toast(err.message);
+      else if (!suffix && err instanceof TypeError) feedback.show("Couldn’t send the clip. Check the connection and try again.");
+      else feedback.show(err.message);
     } finally { button.disabled = false; }
   }
 
@@ -229,8 +235,13 @@ export function initClipboard({ state, apiFetch, apiUrl, showDeckToast: toast })
   byId("clipboard-push-btn").addEventListener("click", pushClipboard);
   byId("clipboard-pull-btn").addEventListener("click", () => fetchClipboard(null, true));
   byId("clipboard-paste").addEventListener("click", async () => {
-    try { input.value = await navigator.clipboard.readText(); input.focus(); }
-    catch { toast("Paste into the text box to share a clip."); }
+    const feedback = beginFeedback();
+    try {
+      const value = await navigator.clipboard.readText();
+      if (!feedback.current()) return;
+      input.value = value;
+      input.focus();
+    } catch { feedback.show("Paste into the text box to share a clip."); }
   });
   sensitive.addEventListener("change", () => {
     if (sensitive.checked && !ttl.value) ttl.value = "300";

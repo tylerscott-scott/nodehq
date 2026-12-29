@@ -1,3 +1,4 @@
+import path from "node:path";
 import assert from "node:assert/strict";
 
 const visibleText = (page, selector, text) =>
@@ -73,13 +74,13 @@ export async function verifyFeedback(page) {
   console.log("Model rollback, throughput running/failure, wake and service feedback passed.");
 }
 
-export async function verifyIdle(page) {
+async function verifyIdle(page, tab) {
   await page.route("**/api/local-ai?*", route => route.fulfill({json: {
     mode: "live", configured: true, reachable: true, model: {name: "Lab model"},
     performance: {gen_tps: 4.2, draft_accept_pct: 23.3, metrics_source: "speedtest",
       metrics_filled: ["gen_tps", "draft_accept_pct"]},
   }}));
-  await page.click("#tab-btn-local-ai");
+  await tab("local-ai");
   await visibleText(page, "#kpi-gen-tps", "4.2");
   assert.equal(await page.textContent("#kpi-draft-pct"), "23.3%");
   for (const id of ["#side-model-select", "#local-ai-model-select"]) {
@@ -216,9 +217,33 @@ export async function verifyLiveFiles(page) {
   await verifyPreview(page);
 }
 
-export async function verifyLive(browser, url, screenshot, checkWidth) {
+export async function verifySetup(url) {
   const setup = await fetch(url);
   assert.ok(setup.ok && (await setup.text()).includes("serve --bg --https=" + new URL(url).port));
+}
+
+export async function verifyLinkedRefresh(page, width, screenshot, checkWidth) {
+  await page.locator(".device-deeplink .hw-img").evaluate(img => img.decode());
+  await checkWidth(page, "live fleet " + width);
+  await screenshot(page, "live-fleet-" + width + ".png");
+  const card = await page.locator(".device-deeplink").elementHandle();
+  const [refresh] = await Promise.all([
+    page.waitForResponse(res => new URL(res.url()).pathname === "/api/fleet"),
+    page.click("#refresh-btn"),
+  ]);
+  assert.equal((await refresh.json()).mode, "live");
+  await page.waitForFunction(el => !el.isConnected, card);
+  assert.ok(await page.locator("#refresh-btn:focus").count(), "Refresh stole focus back to the linked device");
+}
+
+export async function verifyLiveCommand(page) {
+  await page.fill("#term-input", "echo live-check");
+  await page.press("#term-input", "Enter");
+  await visibleText(page, "#term-output > div", /^live-check$/);
+}
+
+export async function verifyLive(browser, url, screenshot, checkWidth) {
+  await verifySetup(url);
   for (const width of [1440, 390]) {
     const mobile = width === 390;
     const page = await browser.newPage({
@@ -254,17 +279,7 @@ export async function verifyLive(browser, url, screenshot, checkWidth) {
     await page.goto(link);
     await page.waitForSelector('[data-device-id="lab"].device-deeplink:focus');
     // The card can receive focus before its artwork has decoded.
-    await page.locator(".device-deeplink .hw-img").evaluate(img => img.decode());
-    await checkWidth(page, "live fleet " + width);
-    await screenshot(page, "live-fleet-" + width + ".png");
-    const card = await page.locator(".device-deeplink").elementHandle();
-    const [refresh] = await Promise.all([
-      page.waitForResponse(res => new URL(res.url()).pathname === "/api/fleet"),
-      page.click("#refresh-btn"),
-    ]);
-    assert.equal((await refresh.json()).mode, "live");
-    await page.waitForFunction(el => !el.isConnected, card);
-    assert.ok(await page.locator("#refresh-btn:focus").count(), "Refresh stole focus back to the linked device");
+    await verifyLinkedRefresh(page, width, screenshot, checkWidth);
     await tab("files");
     if (!mobile) {
       await verifyLiveFiles(page);
@@ -279,9 +294,7 @@ export async function verifyLive(browser, url, screenshot, checkWidth) {
     await tab("constellation");
     await page.waitForSelector("#constellation-svg .const-node");
     await tab("terminal");
-    await page.fill("#term-input", "echo live-check");
-    await page.press("#term-input", "Enter");
-    await visibleText(page, "#term-output > div", /^live-check$/);
+    await verifyLiveCommand(page);
     await tab("screen");
     await visibleText(page, "#screen-unavailable", /disabled/);
     await tab("services");
@@ -293,4 +306,182 @@ export async function verifyLive(browser, url, screenshot, checkWidth) {
     await page.close();
     console.log("Live loopback browser checks passed at " + width + "px.");
   }
+}
+
+
+// Exercise the same response transitions on both rails. The mobile runner
+// supplies a fresh page because these routes, clock and socket live until close.
+export async function verifyLiveRecovery(page, BASE_URL, touch = false) {
+  const tab = name => touch ? page.tap('.mob-nav-btn[data-tab="' + name + '"]') : page.click("#tab-btn-" + name);
+  // Exercise failure and recovery without connecting the test server to a real tailnet.
+  await page.route("**/api/meta", fixtureFailure(401, "Missing identity"));
+  if (touch) await page.goto(BASE_URL);
+  else await page.reload();
+  await page.waitForSelector("#connection-error");
+  assert.match(await page.textContent("#connection-error"), /401.*Missing identity/);
+  assert.ok(await page.locator("#mode-dot.dot-gray").count());
+  assert.ok(await page.locator("#panel-connections").isHidden());
+  assert.ok(await page.locator("#tab-btn-local-ai").isHidden());
+  if (touch) {
+    assert.ok(await page.locator(".mobile-bottom-nav").isHidden());
+    assert.equal(await page.locator('[data-tab="local-ai"]:visible').count(), 0);
+  }
+  await page.unroute("**/api/meta");
+  await page.route("**/api/meta", route => route.fulfill({ json: { demo_mode: false, local_ai_configured: true, screen_control_enabled: false } }));
+  await page.route("**/api/fleet?*", fixtureFailure(503, "No authentication credentials configured"));
+  await page.route("**/api/local-ai?*", route => route.fulfill({ json: {
+    mode: "live", configured: true, history: [{ gen_tps: 12 }, { gen_tps: 10 }], models: { models: [{ id: "installed", label: "Installed" }], switch_supported: false }
+  } }));
+  await page.click("#connection-retry");
+  await page.waitForFunction(() => document.querySelector("#connection-error").textContent.includes("503"));
+  assert.match(await page.textContent("#connection-error"), /Run nodehq init/);
+  assert.equal(await page.textContent("#side-tailnet-meta"), "Disconnected");
+  await page.unroute("**/api/fleet?*");
+  await page.route("**/api/fleet?*", route => route.fulfill({ json: { mode: "live", devices: [], notice: "No peers found" } }));
+  await page.click("#refresh-btn");
+  await page.waitForFunction(() => document.querySelector("#fleet-grid").textContent.includes("No peers found"));
+  assert.ok(await page.locator("#connection-error").isHidden());
+  await page.route("**/api/fleet/topology?*", route => route.fulfill({ json: { nodes: [], links: [] } }));
+  await tab("constellation");
+  await page.waitForSelector("#constellation-empty");
+  assert.ok(await page.locator("#constellation-svg").isHidden());
+  assert.ok(await page.locator("#side-model-select").isDisabled());
+  await tab("services");
+  await page.waitForSelector("#services-grid [data-act=health]");
+  assert.equal(await page.locator("#services-grid [data-act=restart]").count(), 0);
+  await tab("local-ai");
+  await page.waitForFunction(() => document.querySelector("#kpi-gen-tps").textContent === "—");
+  assert.equal(await page.locator("#local-ai-chart").getByText(/Baseline/).count(), 0);
+  assert.equal(await page.textContent("#kpi-ctx-tokens"), "— / — tokens");
+  assert.equal(await page.textContent("#kpi-draft-pct"), "N/A");
+  assert.equal(await page.textContent("#kpi-ttft"), "");
+  assert.ok(await page.locator("#job-blender").isHidden());
+  await verifyIdle(page, tab);
+  await page.route("**/api/services?*", fixtureFailure(500, "Service probe failed"));
+  await tab("services");
+  await page.waitForFunction(() => document.querySelector("#connection-message").textContent.includes("Service probe failed"));
+  await page.unroute("**/api/services?*");
+  await page.route("**/api/services?*", route => route.fulfill({ json: {
+    services: ["unreachable", "not configured"].map(status => ({ name: "Example", status }))
+  } }));
+  await tab("services");
+  await page.waitForFunction(() => document.querySelector("#services-grid").textContent.includes("unreachable"));
+  assert.equal(await page.locator("#services-grid .badge-mint").count(), 0);
+  await visibleText(page, "#services-grid", "not configured");
+  assert.ok(await page.isHidden("#connection-error"));
+  await page.route("**/api/files/list?*", fixtureFailure(500, "Directory unavailable"));
+  await tab("files");
+  await page.waitForFunction(() => document.querySelector("#connection-message").textContent.includes("Directory unavailable"));
+  await page.locator("#files-list").getByText("Directory unavailable").waitFor();
+  await page.unroute("**/api/files/list?*");
+  await tab("files");
+  await page.waitForSelector("#connection-error", { state: "hidden" });
+  await page.waitForSelector("#files-list .file-row");
+  await page.route("**/api/screen/info?*", route => route.fulfill({ json: { snapshot_enabled: false } }));
+  let snapshots = 0;
+  page.on("request", req => { if (new URL(req.url()).pathname === "/api/screen/snapshot") snapshots++; });
+  await tab("screen");
+  assert.match(await page.textContent("#screen-unavailable"), /NODEHQ_ENABLE_SCREEN_CONTROL=1/);
+  assert.ok(await page.locator("#screen-refresh-btn").isDisabled());
+  assert.equal(snapshots, 0);
+  const socketPromise = page.waitForEvent("websocket");
+  await tab("terminal");
+  const socket = await socketPromise;
+  assert.equal(new URL(socket.url()).searchParams.get("demo"), "0");
+  await page.waitForFunction(() => document.querySelector("#term-ws-badge").textContent === "Connected");
+  // Chromium on macOS sometimes discards the old target before reporting its close.
+  // The new document must still attach a different socket in the requested mode.
+  const leaving = Promise.race([
+    socket.waitForEvent("close"),
+    page.waitForRequest(req => req.isNavigationRequest() && new URL(req.url()).searchParams.get("demo") === "1"),
+  ]);
+  const replacement = page.waitForEvent("websocket", ws => new URL(ws.url()).searchParams.get("demo") === "1");
+  await page.click("#demo-toggle");
+  await leaving;
+  assert.notEqual(await replacement, socket);
+  await page.waitForFunction(() => document.querySelector("#term-ws-badge").textContent === "Connected");
+  await page.waitForFunction(() => document.querySelector("#mode-label").textContent === "Demo");
+  assert.ok(await page.locator("#panel-terminal").isVisible());
+
+  // The transport is stubbed here so live toolbar checks never touch a host terminal.
+  await page.unroute("**/api/meta");
+  await page.route("**/api/meta", route => route.fulfill({ json: {
+    demo_mode: false, terminal_mode: "tmux", local_ai_configured: false, screen_control_enabled: false
+  } }));
+  await page.routeWebSocket("**/ws/terminal?*", ws => {
+    ws.send(JSON.stringify({ type: "attached", session: "example", mode: "tmux", host: "localhost" }));
+    for (const lines of [["immediate"], ["immediate", "late-output-marker"]]) {
+      ws.send(JSON.stringify({ type: "snapshot", session: "example", lines }));
+    }
+  });
+  const sentKeys = [];
+  await page.route("**/api/terminal/key?*", route => {
+    const { key, session } = route.request().postDataJSON();
+    assert.equal(session, "example");
+    sentKeys.push(key);
+    return route.fulfill({ json: { ok: true } });
+  });
+  let localAIPolls = 0;
+  page.on("request", req => { if (new URL(req.url()).pathname === "/api/local-ai") localAIPolls++; });
+  await page.clock.install();
+  await page.goto(BASE_URL);
+  await page.waitForSelector("#tab-btn-local-ai", { state: "hidden" });
+  await page.clock.runFor(3100);
+  assert.equal(localAIPolls, 0);
+  await tab("screen");
+  await page.clock.runFor(3100);
+  assert.equal(snapshots, 0);
+  assert.ok(await page.locator("#connection-error").isHidden());
+  // A running tab can outlive a host configuration change.
+  await page.unroute("**/api/screen/info?*");
+  await page.route("**/api/screen/info?*", route => route.fulfill({ json: { snapshot_enabled: true } }));
+  await page.route("**/api/screen/snapshot?*", route => route.fulfill({
+    status: 403, headers: { "X-Screen-Status": "disabled", "X-Fixture-Failure": "expected" }, json: { detail: "Disabled by configuration" }
+  }));
+  const disabledSnapshot = page.waitForResponse(res => new URL(res.url()).pathname === "/api/screen/snapshot");
+  await tab("screen");
+  await disabledSnapshot;
+  await page.waitForFunction(() => document.querySelector("#screen-refresh-btn").disabled);
+  await page.clock.runFor(4000);
+  assert.equal(snapshots, 1);
+  assert.ok(await page.locator("#connection-error").isHidden());
+  await page.unroute("**/api/screen/snapshot?*");
+  await page.route("**/api/screen/snapshot?*", fixtureFailure(403, "Forbidden identity"));
+  await tab("screen");
+  await page.waitForFunction(() => document.querySelector("#connection-message").textContent.includes("Forbidden identity"));
+  await tab("terminal");
+  await page.waitForSelector("#panel-terminal.active");
+  await visibleText(page, "#connection-error", /403.*Forbidden identity/);
+  await page.waitForFunction(() => document.querySelector("#term-mode-badge").textContent === "TMUX");
+  await page.waitForFunction(() => document.querySelector("#term-output").textContent.includes("late-output-marker"));
+  assert.equal(await page.textContent("#term-output"), "immediate\nlate-output-marker");
+  await page.fill("#term-input", "lla");
+  for (const [index, key] of ["C-c", "C-l", "Escape", "Tab", "Up", "Down"].entries()) {
+    const reply = page.waitForResponse(res => new URL(res.url()).pathname === "/api/terminal/key");
+    await page.click('[data-tmux-key="' + key + '"]');
+    await reply;
+    assert.equal(sentKeys[index], key);
+  }
+  assert.equal(await page.inputValue("#term-input"), "lla");
+}
+
+export async function screenshot(page, filename, dir) {
+  const options = { path: path.join(dir, filename) };
+  try {
+    await page.screenshot(options);
+  } catch (error) {
+    if (!error.message.includes("Page.captureScreenshot") || !error.message.includes("Unable to capture screenshot")) throw error;
+    await page.screenshot(options);
+  }
+}
+
+export async function assertNoHorizontalOverflow(page, label) {
+  const metrics = await page.evaluate(() => ({
+    scrollWidth: document.documentElement.scrollWidth,
+    clientWidth: document.documentElement.clientWidth,
+  }));
+  assert.ok(
+    metrics.scrollWidth <= metrics.clientWidth + 1,
+    `Horizontal overflow on ${label}: scrollWidth=${metrics.scrollWidth} > clientWidth=${metrics.clientWidth}`
+  );
 }

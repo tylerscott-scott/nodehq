@@ -350,7 +350,6 @@
             <article class="glass-card" id="constellation-focus-card" aria-live="polite">
               <h2 class="card-h2" id="focus-node-title">Select a node</h2>
               <p class="side-k" id="focus-node-sub">Tap any node in the constellation map to inspect its route and actions.</p>
-              <div class="wol-toast mono hidden" id="wol-toast"></div>
             </article>
           </div>
         </section>
@@ -532,7 +531,7 @@
               </div>
               <div class="screen-frame-wrap">
                 <img id="screen-snapshot-img" class="screen-img hidden" alt="NodeHQ host display" />
-                <div id="screen-unavailable" class="screen-unavailable hidden" role="status"><strong>Live Screen Sharing not connected yet</strong><span>Grant macOS Screen Recording permission to NodeHQ on this Mac, then press Refresh.</span></div>
+                <div id="screen-unavailable" class="screen-unavailable hidden" role="status"><strong>Loading screen…</strong><span></span></div>
               </div>
             </article>
 
@@ -582,7 +581,6 @@
           </article>
 
           <div class="services-grid" id="services-grid"></div>
-          <div class="wol-toast mono hidden" id="service-toast"></div>
         </section>
       </main>
     </div>
@@ -626,7 +624,8 @@
     </div>
   </dialog>
 
-  <div class="deck-toast mono hidden" id="deck-toast" role="status" aria-live="polite"></div>
+  <div class="deck-toast mono hidden" id="deck-toast" role="status" aria-live="polite"><span id="service-toast"></span></div>
+  <div class="deck-toast mono hidden" id="wol-toast" role="status"></div>
 
   <script type="module" src="/static/app.js"></script>
 </body>

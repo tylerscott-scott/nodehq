@@ -710,6 +710,7 @@ body.theme-slate .wallpaper-layer {
 
 /* Constellation SVG */
 .constellation-card { padding: 14px; }
+.constellation-svg[data-layout="paired"] { max-height: none; }
 .constellation-svg { width: 100%; height: auto; max-height: 600px; display: block; }
 .const-node-disc { filter: drop-shadow(0 3px 6px rgba(11, 27, 51, 0.16)); }
 .const-pill-bg { filter: drop-shadow(0 1px 2px rgba(11, 27, 51, 0.12)); }
@@ -726,6 +727,7 @@ body.theme-slate .wallpaper-layer {
 #term-cwd { min-width: 0; overflow-wrap: anywhere; max-height: 2lh; overflow-y: auto; }
 .term-main .term-bar > :first-child { flex: none; margin-right: 10px; }
 .term-output {
+  overflow-anchor: none;
   flex: 1; padding: 14px 16px; background: rgba(10, 8, 18, 0.62);
   font-size: 12.5px; line-height: 1.55; overflow-y: auto; max-height: 320px; white-space: pre-wrap; word-break: break-word;
 }
@@ -759,6 +761,8 @@ body:not(.theme-glacier) :is(.term-input, #new-session-name)::placeholder { colo
   color: #fff; display: flex; justify-content: space-between; align-items: center;
   font-family: var(--font-mono); font-size: 12px; cursor: pointer;
 }
+.session-btn > :first-child { min-width: 0; overflow-wrap: anywhere; }
+.session-btn > :last-child { flex: none; white-space: nowrap; }
 .session-btn.active { border-color: var(--mint); background: rgba(110, 231, 183, 0.16); }
 
 /* Files & Preview */
@@ -799,13 +803,6 @@ body:not(.theme-glacier) :is(.term-input, #new-session-name)::placeholder { colo
 
 /* Services Grid */
 .services-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
-.wol-toast {
-  margin-top: 12px; padding: 10px 14px; border-radius: 14px;
-  background: rgba(110, 231, 183, 0.18); border: 1px solid rgba(110, 231, 183, 0.45);
-  color: #ecfdf5; font-size: 12.5px;
-}
-
-
 
 /* ⌘K Palette / Mobile Bottom Sheet */
 .cmd-backdrop:not([open]) { display: none; }
@@ -1112,12 +1109,6 @@ body.theme-glacier .trackpad-surface {
   border-color: rgba(0, 102, 214, 0.30);
   background: radial-gradient(circle at 50% 50%, rgba(255, 255, 255, 0.9), rgba(214, 232, 248, 0.75));
 }
-body.theme-glacier .wol-toast {
-  background: rgba(0, 102, 214, 0.12);
-  border-color: rgba(0, 102, 214, 0.35);
-  color: #004AAD;
-}
-
 body.theme-glacier .cmd-backdrop { background: rgba(186, 214, 240, 0.55); }
 body.theme-glacier .cmd-sheet {
   background: linear-gradient(145deg, rgba(255, 255, 255, 0.44) 0%, rgba(255, 255, 255, 0.22) 55%, rgba(230, 244, 255, 0.28) 100%);
@@ -1416,11 +1407,19 @@ body.theme-glacier .cmd-device-meta { color: #0F284B; }
   /* Let the header, navigation and safe areas take their actual heights.
      Sessions follow the terminal in the scrollable deck. */
   .deck-body:has(#panel-terminal.active) { padding-bottom: 8px; }
-  .stage:has(#panel-terminal.active), #panel-terminal.active { height: 100%; }
+  .stage:has(#panel-terminal.active) { display: flex; flex-direction: column; height: 100%; }
+  #panel-terminal.active { flex: 1; min-height: 0; }
+  .stage:has(#panel-terminal.active) .connection-error {
+    flex: none; flex-wrap: nowrap; padding: 4px 8px; margin-bottom: 6px; gap: 6px; font-size: 13px;
+  }
+  .stage:has(#panel-terminal.active) #connection-message { max-height: 3lh; overflow-y: auto; }
+  .stage:has(.connection-error:not([hidden])) #panel-terminal .hero-sub { display: none; }
   #panel-terminal .stage-header { flex: none; }
   .terminal-layout { flex: 1; min-height: 0; grid-template-rows: min(100%, 400px) auto; }
   .term-main { grid-row: 1; min-height: min-content; }
-  .term-main .term-target { max-height: 2lh; overflow-y: auto; }
+  /* Anchor the session end even during the frame in which the host rewraps.
+     There is a single anonymous flex item, so text order is unchanged. */
+  .term-main .term-target { display: flex; flex-direction: column-reverse; max-height: 2lh; overflow-y: auto; }
   .term-output { min-height: calc(1lh + 28px); }
   .term-main > :not(.term-output) { flex-shrink: 0; }
   .term-main .mod-bar { padding-inline: 8px; gap: 4px; }
@@ -1484,7 +1483,15 @@ body.theme-glacier .cmd-device-meta { color: #0F284B; }
   }
 }
 
+@media (max-width: 360px) {
+  .term-main .term-target { font-size: 12px; }
+}
 @media (max-width: 768px) and (max-height: 620px) {
+  .connection-error:not([hidden]) ~ #panel-terminal .hero-title { display: none; }
+  .connection-error:not([hidden]) ~ #panel-terminal .mod-bar {
+    grid-template-columns: repeat(6, minmax(44px, 1fr)); gap: 2px; padding-inline: 4px;
+  }
+  .connection-error:not([hidden]) ~ #panel-terminal .mod-btn { padding-inline: 0; font-size: 12px; }
   #panel-terminal { gap: 8px; }
   #panel-terminal .stage-header > div { display: flex; flex-direction: row-reverse; align-items: center; gap: 8px; }
   #panel-terminal .badge-row { margin: 0; }
@@ -1584,7 +1591,7 @@ body.read-only-demo #new-session-form { opacity: 0.55; }
   background: #eef7ff;
   color: #0f284b;
 }
-.connection-error button { color: #004fab; border: 1px solid currentColor; background: white; }
+.connection-error button { flex: none; white-space: nowrap; color: #004fab; border: 1px solid currentColor; background: white; }
 body:not(.dashboard-ready) :is(.tab-panel, .left-rail, .mobile-bottom-nav) { display: none; }
 .empty-state { grid-column: 1 / -1; margin: 0; padding: 1rem; }
 .term-target { font-size: 0.85rem; margin: 0.75rem 0.85rem 0.35rem; overflow-wrap: anywhere; }
@@ -1967,7 +1974,7 @@ body.theme-glacier #clipboard-sheet {
   --tx-danger: #ff9f9a;
 }
 body.theme-glacier #transfers-card {
-  --tx-accent: #007aff;
+  --tx-accent: #0059bd;
   --tx-track: #d6e6f7;
   --tx-well: rgba(255, 255, 255, 0.55);
   --tx-row: rgba(255, 255, 255, 0.84);
