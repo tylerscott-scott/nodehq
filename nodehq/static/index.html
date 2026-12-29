@@ -47,7 +47,7 @@
       </div>
     </header>
 
-    <div class="deck-body">
+    <div class="deck-body" tabindex="0">
       <!-- Desktop Floating Frosted-Glass Left Icon Rail -->
       <aside class="left-rail glass-pill" aria-label="NodeHQ Navigation">
         <button class="rail-btn active" data-tab="connections" id="tab-btn-connections" title="Connections" aria-label="Connections">
@@ -405,7 +405,7 @@
               <div class="term-target mono" id="term-active-label" role="status">No session attached</div>
               <form class="term-input-form" id="term-input-form">
                 <span class="accent-mint mono">$</span>
-                <input type="text" id="term-input" class="term-input mono" placeholder="Type a command (try help)" autocomplete="off" aria-label="Terminal command" />
+                <input type="text" id="term-input" class="term-input mono" placeholder="Type a command" autocomplete="off" aria-label="Terminal command" />
                 <button type="submit" class="pill-btn pill-btn-mint">Run</button>
               </form>
             </div>
@@ -613,10 +613,10 @@
       </div>
       <div class="cmd-header">
         <span id="cmd-dialog-title" class="sr-only">NodeHQ Quick Actions</span>
-        <input type="text" id="cmd-filter-input" class="cmd-input" placeholder="Search devices, views, or actions..." autocomplete="off" aria-label="Filter quick actions" />
-        <button type="button" class="cmd-close-btn" id="cmd-close-btn" aria-label="Close">Esc</button>
+        <input type="text" id="cmd-filter-input" class="cmd-input" placeholder="Search quick actions" autocomplete="off" aria-label="Filter quick actions" />
+        <button type="button" class="cmd-close-btn" id="cmd-close-btn" title="Close (Esc)">Close</button>
       </div>
-      <div class="cmd-list" id="cmd-list" role="listbox" aria-label="Quick actions"></div>
+      <div class="cmd-list" id="cmd-list" role="group" aria-label="Quick actions"></div>
       <div class="cmd-footer mono">
         <span>↑↓ Navigate</span>
         <span>↵ Run</span>
