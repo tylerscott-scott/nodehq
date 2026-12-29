@@ -349,8 +349,8 @@ async function verifyFleetRefresh(browser, url) {
   assert.equal(wakes, 0);
   await page.keyboard.press("Escape");
 
-  // Only an abort can settle this request. The next manual refresh and poll must both run.
-  await page.evaluate(() => {
+  // Only an abort can settle the next fleet request.
+  const stallNextFleet = () => page.evaluate(() => {
     const original = window.fetch;
     window.fetch = (url, options) => {
       if (!String(url).startsWith("/api/fleet?")) return original(url, options);
@@ -359,8 +359,9 @@ async function verifyFleetRefresh(browser, url) {
         options?.signal?.addEventListener("abort", () => reject(options.signal.reason), {once: true});
       });
     };
-    document.dispatchEvent(new Event("visibilitychange"));
   });
+  await stallNextFleet();
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
   await page.clock.fastForward(11000);
   await visibleText(page, "#connection-error", "Connection failed");
   const next = snapshots + 1;
@@ -388,6 +389,20 @@ async function verifyFleetRefresh(browser, url) {
   await page.keyboard.press("Escape");
   await page.waitForSelector(".qr-sheet", {state: "hidden"});
   assert.ok(await trigger.evaluate(el => el.isConnected && document.activeElement === el));
+  await poll();
+  assert.ok(await page.isHidden("#connection-error"));
+
+  // A manual refresh can time out after the user opens the QR dialog.
+  await stallNextFleet();
+  await page.click("#refresh-btn");
+  const manualTrigger = await page.locator(".hw-qr").elementHandle();
+  await manualTrigger.press("Enter");
+  await page.waitForSelector(".qr-sheet[open]");
+  await page.clock.fastForward(11000);
+  await visibleText(page, "#connection-error", "Connection failed");
+  await page.keyboard.press("Escape");
+  await page.waitForSelector(".qr-sheet", {state: "hidden"});
+  assert.ok(await manualTrigger.evaluate(el => el.isConnected && document.activeElement === el));
   await poll();
   assert.ok(await page.isHidden("#connection-error"));
   await page.close();

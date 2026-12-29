@@ -507,18 +507,19 @@ function renderFleet(data, background = false) {
 const FLEET_TIMEOUT_MS = 10000;
 let fleetLoading = false;
 
-function canPollFleet() {
+function canRefreshFleet(background) {
   // A native QR dialog needs its original trigger to restore keyboard focus.
-  return state.demo === false && !state.readOnly && !document.hidden &&
-    state.activeTab === "connections" && !document.querySelector(".qr-sheet[open]");
+  if (document.querySelector(".qr-sheet[open]")) return false;
+  return !background || (state.demo === false && !state.readOnly && !document.hidden &&
+    state.activeTab === "connections");
 }
 
 function pollLiveFleet() {
-  if (canPollFleet()) fetchFleet(true);
+  fetchFleet(true);
 }
 
 async function fetchFleet(background = false) {
-  if (fleetLoading) return;
+  if (fleetLoading || !canRefreshFleet(background)) return;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), FLEET_TIMEOUT_MS);
   fleetLoading = true;
@@ -526,7 +527,7 @@ async function fetchFleet(background = false) {
     const res = await apiFetch(apiUrl("/api/fleet"), { cache: "no-store", signal: controller.signal });
     if (res.ok) {
       const data = await res.json();
-      if (background && !canPollFleet()) return;
+      if (!canRefreshFleet(background)) return;
       if (!Array.isArray(data.devices) || (data.devices.length && !Number.isFinite(data.updated_at))) {
         throw new Error("Invalid fleet snapshot");
       }
@@ -540,7 +541,7 @@ async function fetchFleet(background = false) {
     clearTimeout(timeout);
     fleetLoading = false;
   }
-  if (background && !canPollFleet()) return;
+  if (!canRefreshFleet(background)) return;
   renderFleet({devices: [], notice: "Fleet data unavailable."});
   qs("side-tailnet-meta").textContent = "Disconnected";
 }
