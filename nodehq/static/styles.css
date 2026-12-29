@@ -1,6 +1,5 @@
 :root {
   --glass-bg: linear-gradient(160deg, rgba(255, 255, 255, 0.14) 0%, rgba(255, 255, 255, 0.06) 100%);
-  --glass-bg-strong: rgba(28, 22, 38, 0.56);
   --glass-border: rgba(255, 255, 255, 0.22);
   --glass-border-hover: rgba(255, 255, 255, 0.38);
   --sheet-bg: #211e30;
@@ -9,8 +8,6 @@
   --text-soft: rgba(255, 255, 255, 0.78);
   --text-muted: rgba(255, 255, 255, 0.62);
   --mint: #6ee7b7;
-  --amber: #fcd34d;
-  --gray-dot: #9ca3af;
   --radius-card: 26px;
   --radius-pill: 20px;
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Inter", "Segoe UI", sans-serif;
@@ -919,7 +916,6 @@ body.theme-glacier {
   --text-soft: #0F284B;
   --text-muted: #0F284B;
   --mint: #0057C2;
-  --amber: #0B4FA8;
   --blue: #0066D6;
   --blue-strong: #0057C2;
   color: var(--text);
