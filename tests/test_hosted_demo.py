@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import re
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
+from nodehq import __version__
 from nodehq.config import load_settings
 from nodehq.main import create_app
 
@@ -86,7 +88,7 @@ def test_hosted_demo_is_public_read_only_and_sanitized(settings) -> None:
     fleet = client.get("/api/fleet", headers=headers).json()
     names = [d["name"] for d in fleet["devices"]]
     assert names[:3] == ["Mac Studio", "Workstation PC", "iPhone 17 Pro"] or set(names) >= {
-        "Mac Studio", "Workstation PC", "iPhone 17 Pro", "Alienware R7"
+        "Mac Studio", "Workstation PC", "iPhone 17 Pro", "Alienware PC"
     }
     blob = str(fleet)
     assert "100.64.10." in blob
@@ -150,3 +152,25 @@ def test_hosted_demo_attach_does_not_create_shared_sessions(settings) -> None:
         assert attached["session"] != "visitor-made-this"
     after = client.get("/api/terminal/sessions", headers=headers).json()["sessions"]
     assert sorted(item["name"] for item in after) == names_before
+
+
+def test_hosted_demo_uses_consistent_public_gaming_pc_name(settings) -> None:
+    client = _hosted_client(settings)
+    headers = {"Host": "nodehq.example"}
+    fleet = client.get("/api/fleet", headers=headers).json()
+    gaming = [d for d in fleet["devices"] if d["id"] == "gaming-pc"]
+    assert [d["name"] for d in gaming] == ["Alienware PC"]
+    topology = client.get("/api/fleet/topology", headers=headers).json()
+    nodes = [n for n in topology["nodes"] if n["id"] == "gaming-pc"]
+    assert [n["label"] for n in nodes] == ["Alienware PC"]
+
+
+def test_release_version_is_consistent(settings) -> None:
+    root = Path(__file__).resolve().parents[1]
+    project = (root / "pyproject.toml").read_text()
+    compose = (root / "docker-compose.yml").read_text()
+    assert re.search(r'^version = "([^"]+)"$', project, re.M).group(1) == __version__
+    assert re.search(r"^\s+image: nodehq:(\S+)$", compose, re.M).group(1) == __version__
+    assert tuple(map(int, __version__.split("."))) >= (1, 2, 0)
+    client = _hosted_client(settings)
+    assert client.get("/api/meta", headers={"Host": "nodehq.example"}).json()["version"] == __version__

@@ -6,7 +6,7 @@ import { createServer } from "node:net";
 import { once } from "node:events";
 import path from "node:path";
 import { chromium, launchOptions } from "./browser.mjs";
-import { screenshot as capture, assertNoHorizontalOverflow, verifyHelperCards, verifyLive, verifyReadOnly, verifyFeedback, verifyLiveRecovery } from "./regressions.mjs";
+import { screenshot as capture, assertNoHorizontalOverflow, verifyConstellationLayout, verifyHelperCards, verifyLive, verifyReadOnly, verifyFeedback, verifyLiveRecovery } from "./regressions.mjs";
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const PROOF_DIR = path.resolve(process.env.NODEHQ_PROOF_DIR || path.join(ROOT, "proof"));
@@ -144,7 +144,7 @@ async function verifyDemo(BASE_URL) {
   assert.ok(await page.locator("#mode-dot.dot-amber").count());
   assert.ok(await page.locator("#tailnet-dot.dot-amber").count());
   assert.ok(title.includes("NodeHQ"), `Expected NodeHQ title, got ${title}`);
-  assert.ok((await page.textContent("#fleet-grid")).includes("Alienware R7"));
+  assert.ok((await page.textContent("#fleet-grid")).includes("Alienware PC"));
   assert.ok((await page.textContent("#fleet-grid")).includes("Mac Studio"));
   assert.ok((await page.textContent("#fleet-grid")).includes("Workstation PC"));
   assert.ok((await page.textContent("#fleet-grid")).includes("iPhone 17 Pro"));
@@ -210,6 +210,7 @@ async function verifyDemo(BASE_URL) {
   // Constellation Map + WoL
   await page.click("#tab-btn-constellation");
   await page.waitForSelector("#constellation-svg .const-node");
+  await verifyConstellationLayout(page, "demo-1440x900");
   await page.click('.const-node[data-node-id="gaming-pc"]');
   assert.match(await page.textContent("#focus-node-sub"), /Status: Not on Tailscale$/);
   await page.click("#wol-device-btn");
@@ -353,6 +354,7 @@ async function verifyDemo(BASE_URL) {
   // Mobile Constellation
   await mPage.click('.mobile-bottom-nav [data-tab="constellation"]');
   await mPage.waitForSelector("#constellation-svg .const-node");
+  await verifyConstellationLayout(mPage, "demo-390x844");
   await assertNoHorizontalOverflow(mPage, "constellation-390x844");
   await screenshot(mPage, "v2-fleet-constellation-390x844.png");
 

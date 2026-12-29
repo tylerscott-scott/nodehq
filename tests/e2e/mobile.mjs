@@ -196,10 +196,9 @@ async function checkMap(page, expected = captions, links = null) {
       if (!visible(row) || !visible(title) || title.textContent !== expected[id][0] ||
           !visible(latency) || latency.textContent !== value) issues.push(id + " link");
     }
-    if (!links && pills.length !== peers.length) issues.push("missing latency pills");
-    const paired = peers.length > (innerWidth <= 640 ? 3 : 10);
+    const paired = svg.dataset.layout === "paired";
     const pillIds = pills.map(pill => pill.dataset.linkTo).sort();
-    if (svg.dataset.layout !== (paired ? "paired" : "radial") ||
+    if (!["radial", "paired"].includes(svg.dataset.layout) || (!links && paired) ||
         JSON.stringify(pillIds) !== JSON.stringify(paired ? [] : [...peers].sort()))
       issues.push("latency pill inventory " + pillIds);
     for (const pill of pills) {

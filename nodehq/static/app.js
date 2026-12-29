@@ -1097,43 +1097,163 @@ function constPillText(link) {
   return ms ? "Link · " + ms : "Idle";
 }
 
-/* Use a radial layout until crowded phone maps need a vertical list of pairs. */
-function layoutConstellation(nodes, stacked) {
+/* Lay the hub in the middle and arrange any number of peers without label overlap. */
+function layoutConstellation(nodes, stacked = false) {
   const hub = nodes.find((n) => n.is_hub) || nodes[0];
   const others = nodes.filter((n) => n !== hub);
-  const cx = CONST_W / 2;
-  if (stacked) {
-    // Two columns beside a shared trunk leave each caption its own row.
-    return [
-      { ...hub, x: cx, y: 40, r: 32, hub: true },
-      ...others.map((node, i) => ({
-        ...node, x: cx + (i % 2 ? 1 : -1) * CONST_W / 4, y: 155 + 114 * Math.floor(i / 2), r: 25, hub: false,
-      })),
-    ];
-  }
-  const cy = CONST_MOBILE ? 300 : 262;
-  const rx = CONST_MOBILE ? 104 : 345;
-  const ry = CONST_MOBILE ? 196 : 172;
+  const n = others.length;
   const out = [];
-  if (hub) out.push(Object.assign({}, hub, { x: cx, y: cy, r: CONST_MOBILE ? 32 : 36, hub: true }));
-  const n = Math.max(1, others.length);
-  others.forEach((d, i) => {
-    const ang = -Math.PI / 2 + (2 * Math.PI * i) / n + (n > 1 ? Math.PI / n : 0);
-    if (CONST_MOBILE && n === 2) {
-      // Keep both links above the hub caption, with space for wide names.
-      out.push({ ...d, x: i ? 65 : 275, y: 100, r: 25, hub: false });
-      return;
+
+  let width = CONST_MOBILE ? 360 : 920;
+  let height = CONST_MOBILE ? 600 : 540;
+  let cx = width / 2;
+  let cy = CONST_MOBILE ? 288 : 262;
+  const hubR = CONST_MOBILE ? 30 : n > 8 ? 34 : 36;
+  const peerR = CONST_MOBILE ? (n >= 7 ? 22 : 24) : n > 12 ? 22 : n > 8 ? 24 : 27;
+
+  if (stacked) {
+    // Two columns beside a shared trunk give extremely wide labels their own row.
+    height = Math.max(228, 114 + Math.ceil(n / 2) * 114);
+    if (hub) out.push(Object.assign({}, hub, { x: cx, y: 40, r: 32, hub: true }));
+    others.forEach((node, i) => {
+      out.push(Object.assign({}, node, {
+        x: Math.round(cx + (i % 2 ? 1 : -1) * (width / 4)),
+        y: 155 + 114 * Math.floor(i / 2),
+        r: 25,
+        hub: false,
+      }));
+    });
+    CONST_W = width;
+    CONST_H = height;
+    out.forEach((p) => {
+      p.labelAbove = false;
+      p.labelX = p.x;
+    });
+    return out;
+  }
+
+  if (CONST_MOBILE) {
+    if (n === 2) {
+      height = 460;
+      cy = 292;
+      if (hub) out.push(Object.assign({}, hub, { x: cx, y: cy, r: hubR, hub: true }));
+      others.forEach((d, i) => {
+        out.push(Object.assign({}, d, {
+          x: i ? 80 : width - 72,
+          y: i ? 124 : 112,
+          r: peerR,
+          hub: false,
+        }));
+      });
+    } else if (n === 5) {
+      height = 610;
+      cy = 286;
+      const slots = [[76, -168], [112, 92], [0, 216], [-112, 92], [-76, -168]];
+      if (hub) out.push(Object.assign({}, hub, { x: cx, y: cy, r: hubR, hub: true }));
+      others.forEach((d, i) => {
+        out.push(Object.assign({}, d, {
+          x: Math.round(cx + slots[i][0]),
+          y: Math.round(cy + slots[i][1]),
+          r: peerR,
+          hub: false,
+        }));
+      });
+    } else if (n === 6) {
+      height = 640;
+      cy = 310;
+      const slots = [[-88, -196], [88, -196], [-114, -46], [114, -46], [-88, 198], [88, 198]];
+      if (hub) out.push(Object.assign({}, hub, { x: cx, y: cy, r: hubR, hub: true }));
+      others.forEach((d, i) => {
+        out.push(Object.assign({}, d, {
+          x: Math.round(cx + slots[i][0]),
+          y: Math.round(cy + slots[i][1]),
+          r: peerR,
+          hub: false,
+        }));
+      });
+    } else if (n >= 7) {
+      const topCount = Math.ceil(n / 2);
+      const botCount = n - topCount;
+      const topRows = Math.ceil(topCount / 2);
+      const botRows = Math.ceil(botCount / 2);
+      const rowGap = 114;
+      const hubTopClear = 116;
+      const hubBotClear = 152;
+      const padY = 78;
+      cy = Math.round(padY + Math.max(0, topRows - 1) * rowGap + hubTopClear);
+      height = Math.round(cy + hubBotClear + Math.max(0, botRows - 1) * rowGap + padY);
+      const leftX = 76;
+      const rightX = width - 76;
+      if (hub) out.push(Object.assign({}, hub, { x: cx, y: cy, r: hubR, hub: true }));
+      // Place top half in paired rows moving upward from the hub.
+      let idx = 0;
+      for (let r = 0; r < topRows; r++) {
+        const y = Math.round(cy - hubTopClear - r * rowGap);
+        const remaining = topCount - idx;
+        if (remaining === 1) {
+          out.push(Object.assign({}, others[idx++], { x: cx, y, r: peerR, hub: false }));
+        } else {
+          out.push(Object.assign({}, others[idx++], { x: leftX, y, r: peerR, hub: false }));
+          out.push(Object.assign({}, others[idx++], { x: rightX, y, r: peerR, hub: false }));
+        }
+      }
+      // Place bottom half in paired rows moving downward below the hub label.
+      for (let r = 0; r < botRows; r++) {
+        const y = Math.round(cy + hubBotClear + r * rowGap);
+        const remaining = n - idx;
+        if (remaining === 1) {
+          out.push(Object.assign({}, others[idx++], { x: cx, y, r: peerR, hub: false }));
+        } else {
+          out.push(Object.assign({}, others[idx++], { x: leftX, y, r: peerR, hub: false }));
+          out.push(Object.assign({}, others[idx++], { x: rightX, y, r: peerR, hub: false }));
+        }
+      }
+    } else {
+      height = 580;
+      cy = 285;
+      const rx = 112;
+      const ry = 186;
+      if (hub) out.push(Object.assign({}, hub, { x: cx, y: cy, r: hubR, hub: true }));
+      const count = Math.max(1, n);
+      others.forEach((d, i) => {
+        const ang = -Math.PI / 2 + (2 * Math.PI * i) / count + (count > 1 ? Math.PI / count : 0);
+        out.push(Object.assign({}, d, {
+          x: Math.round(cx + rx * Math.cos(ang)),
+          y: Math.round(cy + ry * Math.sin(ang)),
+          r: peerR,
+          hub: false,
+        }));
+      });
     }
-    out.push(Object.assign({}, d, {
-      x: Math.round(cx + rx * Math.cos(ang)),
-      y: Math.round(cy + ry * Math.sin(ang)),
-      r: CONST_MOBILE ? 25 : 27,
-      hub: false,
-    }));
+  } else {
+    if (n > 8) {
+      height = Math.min(1100, 540 + (n - 8) * 56);
+      cy = Math.round(height / 2);
+    }
+    if (hub) out.push(Object.assign({}, hub, { x: cx, y: cy, r: hubR, hub: true }));
+    const count = Math.max(1, n);
+    const rxBase = n > 8 ? 355 : 345;
+    const ryBase = n > 8 ? Math.round((height - 176) / 2) : 172;
+    others.forEach((d, i) => {
+      const ang = -Math.PI / 2 + (2 * Math.PI * i) / count + (count > 1 ? Math.PI / count : 0);
+      const ringScale = n > 8 ? (i % 2 === 0 ? 1.04 : 0.72) : 1;
+      const px = Math.round(Math.max(82, Math.min(width - 82, cx + rxBase * ringScale * Math.cos(ang))));
+      const py = Math.round(Math.max(82, Math.min(height - 82, cy + ryBase * ringScale * Math.sin(ang))));
+      out.push(Object.assign({}, d, { x: px, y: py, r: peerR, hub: false }));
+    });
+  }
+
+  CONST_W = width;
+  CONST_H = height;
+
+  // Labels for upper-band peers sit above the circle so links toward the hub stay clear.
+  out.forEach((p) => {
+    p.labelAbove = !p.hub && p.y < cy - 30;
+    const titleHalf = (String(p.label || "").length * 13 * 0.6) / 2 + 6;
+    const subHalf = (String(p.sub || "").length * 10.5 * 0.56) / 2 + 6;
+    const half = Math.max(titleHalf, subHalf);
+    p.labelX = Math.round(Math.max(half + 6, Math.min(CONST_W - half - 6, p.x)));
   });
-  // Labels for nodes in the upper band sit above the circle so the link
-  // running down toward the hub never crosses the device name.
-  out.forEach((p) => { p.labelAbove = !p.hub && p.y < cy - 60; });
   return out;
 }
 
@@ -1147,22 +1267,92 @@ function constCircleHitsRect(c, rc, pad) {
   const rr = c.r + pad;
   return dx * dx + dy * dy < rr * rr;
 }
+function constEstimateTextBox(x, y, text, fontSize, fontWeight) {
+  const str = String(text || "");
+  if (!str) return { x, y: y - fontSize, w: 0, h: 0 };
+  const factor = fontWeight >= 700 ? 0.62 : fontWeight >= 600 ? 0.58 : 0.56;
+  const w = Math.max(20, str.length * fontSize * factor + 6);
+  const h = fontSize * 1.2;
+  return { x: x - w / 2, y: y - fontSize * 0.9, w, h };
+}
+function constMergeBoxes(est, measured) {
+  if (!measured || measured.width <= 0 || measured.height <= 0) return est;
+  if (est.w <= 0 || est.h <= 0) return { x: measured.x, y: measured.y, w: measured.width, h: measured.height };
+  const x1 = Math.min(est.x, measured.x);
+  const y1 = Math.min(est.y, measured.y);
+  const x2 = Math.max(est.x + est.w, measured.x + measured.width);
+  const y2 = Math.max(est.y + est.h, measured.y + measured.height);
+  return { x: x1, y: y1, w: x2 - x1, h: y2 - y1 };
+}
+function constRectDist(a, b) {
+  const dx = Math.max(0, b.x - (a.x + a.w), a.x - (b.x + b.w));
+  const dy = Math.max(0, b.y - (a.y + a.h), a.y - (b.y + b.h));
+  return Math.hypot(dx, dy);
+}
+function constCircleRectDist(c, rc) {
+  const nx = Math.max(rc.x, Math.min(c.x, rc.x + rc.w));
+  const ny = Math.max(rc.y, Math.min(c.y, rc.y + rc.h));
+  return Math.hypot(c.x - nx, c.y - ny) - c.r;
+}
+function constMinClearance(rc, obstacles, placedPills) {
+  let minD = Math.min(rc.x, rc.y, CONST_W - (rc.x + rc.w), CONST_H - (rc.y + rc.h));
+  for (const o of obstacles) {
+    const d = o.kind === "circle" ? constCircleRectDist(o, rc) : constRectDist(o, rc);
+    if (d < minD) minD = d;
+  }
+  for (const p of placedPills) {
+    const d = constRectDist(p, rc);
+    if (d < minD) minD = d;
+  }
+  return minD;
+}
+function constLinkClearSpan(a, b, endObstacles, margin) {
+  const dx = b.x - a.x, dy = b.y - a.y;
+  let bestStart = -1, bestEnd = -1, runStart = -1;
+  for (let step = 4; step <= 96; step++) {
+    const t = step / 100;
+    const px = a.x + dx * t, py = a.y + dy * t;
+    const pt = { x: px - 1, y: py - 1, w: 2, h: 2 };
+    let blocked = false;
+    for (const o of endObstacles) {
+      if (o.kind === "circle" ? constCircleHitsRect(o, pt, margin) : constRectsOverlap(o, pt, margin)) {
+        blocked = true;
+        break;
+      }
+    }
+    if (!blocked) {
+      if (runStart < 0) runStart = t;
+      if (t - runStart > bestEnd - bestStart) {
+        bestStart = runStart;
+        bestEnd = t;
+      }
+    } else {
+      runStart = -1;
+    }
+  }
+  if (bestStart >= 0 && bestEnd >= bestStart) {
+    return { tMin: bestStart, tMax: bestEnd, tCenter: (bestStart + bestEnd) / 2 };
+  }
+  // Fallback bias away from the hub's downward label when the link points downward.
+  const tCenter = dy > 20 && !a.labelAbove ? 0.64 : 0.52;
+  return { tMin: Math.max(0.2, tCenter - 0.12), tMax: Math.min(0.8, tCenter + 0.12), tCenter };
+}
 
 function renderTopology(data, forceRows = false, previousFocus = null) {
   state.lastTopology = data;
-  if (state.activeTab !== "constellation") return;
+  if (state.activeTab && state.activeTab !== "constellation") return;
   const svg = qs("constellation-svg");
   // Phones get a tall, narrow coordinate space so labels render at readable size.
   CONST_MOBILE = window.innerWidth <= 640;
-  CONST_W = CONST_MOBILE ? 340 : 920;
-  CONST_H = CONST_MOBILE ? (data.nodes?.length === 3 ? 390 : 600) : 540;
-  const peers = (data.nodes?.length || 0) - 1;
-  const stacked = forceRows || peers > (CONST_MOBILE ? 3 : 10);
-  svg.dataset.layout = stacked ? "paired" : "radial";
-  if (stacked) CONST_H = 114 + Math.ceil(peers / 2) * 114;
-  svg.setAttribute("viewBox", "0 0 " + CONST_W + " " + CONST_H);
-  const focusedId = previousFocus || (svg.contains(document.activeElement) ? document.activeElement.dataset.nodeId : null);
+  const stacked = Boolean(forceRows);
+  const focusedId = previousFocus || (
+    typeof document !== "undefined" && typeof svg.contains === "function" && svg.contains(document.activeElement)
+      ? document.activeElement.dataset?.nodeId
+      : null
+  );
   const placed = layoutConstellation(data.nodes || [], stacked);
+  if (svg.dataset) svg.dataset.layout = stacked ? "paired" : "radial";
+  svg.setAttribute("viewBox", "0 0 " + CONST_W + " " + CONST_H);
   const empty = qs("constellation-empty");
   empty.hidden = placed.length > 0;
   empty.textContent = placed.length ? "" : data.notice || "No nodes to map. Check Tailscale on the NodeHQ host.";
@@ -1194,151 +1384,262 @@ function renderTopology(data, forceRows = false, previousFocus = null) {
   const hub = placed.find((p) => p.hub), alien = nodeMap.get("gaming-pc");
   const alienLinked = alien && links.some((l) => l.to === alien.id || l.from === alien.id);
   if (hub && alien && alien !== hub && !alienLinked) {
-    const dx = alien.x - hub.x, dy = alien.y - hub.y, len = Math.hypot(dx, dy) || 1;
-    linesSvg += '<line x1="' + (hub.x + (dx / len) * (hub.r + 2)).toFixed(1) + '" y1="' + (hub.y + (dy / len) * (hub.r + 2)).toFixed(1) +
-      '" x2="' + (alien.x - (dx / len) * (alien.r + 2)).toFixed(1) + '" y2="' + (alien.y - (dy / len) * (alien.r + 2)).toFixed(1) +
-      '" stroke="' + pal.unlinked + '" stroke-dasharray="4 6" stroke-width="1.5"/>';
+    if (stacked) {
+      linesSvg += '<path d="M' + hub.x + ' ' + (hub.y + hub.r + 40) + ' V' + alien.y + ' H' + alien.x +
+        '" fill="none" stroke="' + pal.unlinked + '" stroke-dasharray="4 6" stroke-width="1.5"/>';
+    } else {
+      const dx = alien.x - hub.x, dy = alien.y - hub.y, len = Math.hypot(dx, dy) || 1;
+      linesSvg += '<line x1="' + (hub.x + (dx / len) * (hub.r + 2)).toFixed(1) + '" y1="' + (hub.y + (dy / len) * (hub.r + 2)).toFixed(1) +
+        '" x2="' + (alien.x - (dx / len) * (alien.r + 2)).toFixed(1) + '" y2="' + (alien.y - (dy / len) * (alien.r + 2)).toFixed(1) +
+        '" stroke="' + pal.unlinked + '" stroke-dasharray="4 6" stroke-width="1.5"/>';
+    }
   }
 
-  let defs = "<defs>";
-  let nodesSvg = "";
   // Keep a 44px target around the hardware independently of the text bounds.
-  const tapRadius = 22.5 / (svg.getScreenCTM()?.a || 1);
-  placed.forEach((n, i) => {
-    const dotColor = n.status === "online" ? pal.online : ["idle", "degraded", "stalled"].includes(n.status) ? pal.idle : pal.offline;
-    const r = n.r;
-    const clipId = "const-clip-" + i;
-    const inner = (r - 3) * 1.5; // square that fits inside the clipped circle with padding
-    const wide = /mini-pc/.test(constImageFor(n)); // wide hardware fills the circle instead of shrinking to a sliver
-    const box = wide ? (r - 2.5) * 2 : inner;
-    defs += '<clipPath id="' + clipId + '"><circle cx="' + n.x + '" cy="' + n.y + '" r="' + (r - 2.5) + '"/></clipPath>';
-    const titleY = n.labelAbove ? n.y - r - 22 : n.y + r + 17;
-    const subY = n.labelAbove ? n.y - r - 8 : n.y + r + 32;
-    nodesSvg +=
-      '<g class="const-node" role="button" tabindex="0" aria-label="' + escapeHtml([n.label, n.sub].filter(Boolean).join(" ")) +
-      '" data-node-id="' + escapeHtml(n.id) + '">' +
-      '<circle class="const-node-disc" cx="' + n.x + '" cy="' + n.y + '" r="' + r + '" fill="#ffffff" stroke="' + dotColor + '" stroke-width="2.5"/>' +
-      '<image class="const-node-img" href="' + escapeHtml(constImageFor(n)) + '" x="' + (n.x - box / 2).toFixed(1) + '" y="' + (n.y - box / 2).toFixed(1) +
-      '" width="' + box.toFixed(1) + '" height="' + box.toFixed(1) + '" preserveAspectRatio="' + (wide ? "xMidYMid slice" : "xMidYMid meet") + '" clip-path="url(#' + clipId + ')"/>' +
-      '<circle class="const-node-dot" cx="' + (n.x + r * 0.7).toFixed(1) + '" cy="' + (n.y - r * 0.7).toFixed(1) + '" r="5" fill="' + dotColor + '" stroke="#ffffff" stroke-width="1.5"/>' +
-      '<circle class="const-hit" cx="' + n.x + '" cy="' + n.y + '" r="' + Math.max(r, tapRadius) + '" fill="transparent"/>' +
-      '<text class="const-node-title" x="' + n.x + '" y="' + titleY + '" text-anchor="middle" fill="' + pal.nodeText + '" font-size="13" font-weight="700">' + escapeHtml(n.label) + "</text> " +
-      '<text class="const-node-sub" x="' + n.x + '" y="' + subY + '" text-anchor="middle" fill="' + pal.nodeSub + '" font-size="10.5">' + escapeHtml(n.sub) + "</text>" +
-      "</g>";
-  });
-  defs += "</defs>";
-
-  svg.innerHTML = defs + '<g class="const-connectors" mask="url(#const-clearance)">' + linesSvg + "</g>" + nodesSvg;
-
-  // Measure every circle and label, then place each latency pill where it hits nothing.
-  const obstacles = [];
-  placed.forEach((n) => obstacles.push({ kind: "circle", x: n.x, y: n.y, r: Math.max(n.r + 6, tapRadius) }));
-  // Move title and subtitle as a pair. Measure in viewBox units before
-  // placing link pills so they also avoid the final caption positions.
-  let crowded = false;
-  const svgElement = (tag, attrs, text = null) => {
-    const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
-    for (const [name, value] of Object.entries(attrs)) el.setAttribute(name, String(value));
-    if (text !== null) el.textContent = String(text ?? "");
-    return el;
+  const tapRadius = typeof svg.getScreenCTM === "function" ? 22.5 / (svg.getScreenCTM()?.a || 1) : 22.5;
+  let clipDefs = "";
+  const labelMeta = [];
+  const buildNodesSvg = (clamps) => {
+    let out = "";
+    placed.forEach((n, i) => {
+      const dotColor = n.status === "online" ? pal.online : ["idle", "degraded", "stalled"].includes(n.status) ? pal.idle : pal.offline;
+      const r = n.r;
+      const clipId = "const-clip-" + i;
+      const inner = (r - 3) * 1.5; // square that fits inside the clipped circle with padding
+      const wide = /mini-pc/.test(constImageFor(n)); // wide hardware fills the circle instead of shrinking to a sliver
+      const box = wide ? (r - 2.5) * 2 : inner;
+      if (!clamps) {
+        clipDefs += '<clipPath id="' + clipId + '"><circle cx="' + n.x + '" cy="' + n.y + '" r="' + (r - 2.5) + '"/></clipPath>';
+      }
+      const titleY = n.labelAbove ? n.y - r - 22 : n.y + r + 17;
+      const subY = n.labelAbove ? n.y - r - 8 : n.y + r + 32;
+      const lx = n.labelX != null ? n.labelX : n.x;
+      if (!clamps) {
+        labelMeta.push(
+          { nodeId: n.id, nodeIdx: i, est: constEstimateTextBox(lx, titleY, n.label, 13, 700) },
+          { nodeId: n.id, nodeIdx: i, est: constEstimateTextBox(lx, subY, n.sub, 10.5, 400) }
+        );
+      }
+      const titleClamp = clamps?.[i * 2] ? ' textLength="' + clamps[i * 2] + '" lengthAdjust="spacingAndGlyphs"' : "";
+      const subClamp = clamps?.[i * 2 + 1] ? ' textLength="' + clamps[i * 2 + 1] + '" lengthAdjust="spacingAndGlyphs"' : "";
+      out +=
+        '<g class="const-node" role="button" tabindex="0" aria-label="' + escapeHtml([n.label, n.sub].filter(Boolean).join(" ")) +
+        '" data-node-id="' + escapeHtml(n.id) + '">' +
+        '<circle class="const-node-disc" cx="' + n.x + '" cy="' + n.y + '" r="' + r + '" fill="#ffffff" stroke="' + dotColor + '" stroke-width="2.5"/>' +
+        '<image class="const-node-img" href="' + escapeHtml(constImageFor(n)) + '" x="' + (n.x - box / 2).toFixed(1) + '" y="' + (n.y - box / 2).toFixed(1) +
+        '" width="' + box.toFixed(1) + '" height="' + box.toFixed(1) + '" preserveAspectRatio="' + (wide ? "xMidYMid slice" : "xMidYMid meet") + '" clip-path="url(#' + clipId + ')"/>' +
+        '<circle class="const-node-dot" cx="' + (n.x + r * 0.7).toFixed(1) + '" cy="' + (n.y - r * 0.7).toFixed(1) + '" r="5" fill="' + dotColor + '" stroke="#ffffff" stroke-width="1.5"/>' +
+        '<circle class="const-hit" cx="' + n.x + '" cy="' + n.y + '" r="' + Math.max(r, tapRadius).toFixed(1) + '" fill="transparent"/>' +
+        '<text class="const-node-title" x="' + lx + '" y="' + titleY + '" text-anchor="middle" fill="' + pal.nodeText + '" font-size="13" font-weight="700"' + titleClamp + ">" + escapeHtml(n.label) + "</text>" +
+        '<text class="const-node-sub" x="' + lx + '" y="' + subY + '" text-anchor="middle" fill="' + pal.nodeSub + '" font-size="10.5"' + subClamp + ">" + escapeHtml(n.sub) + "</text>" +
+        "</g>";
+    });
+    return out;
   };
-  const cutouts = [];
-  svg.querySelectorAll(".const-node").forEach((group, i) => {
-    const labels = group.querySelectorAll("text");
-    const maxWidth = stacked && !placed[i].hub ? CONST_W / 2 - 14 : CONST_W - 12;
-    for (const text of labels) {
-      if (text.getBBox().width > maxWidth) {
-        text.setAttribute("textLength", maxWidth);
-        text.setAttribute("lengthAdjust", "spacingAndGlyphs");
+  const nodesSvg = buildNodesSvg(null);
+
+  // Render nodes plus hidden pill probe texts so getBBox() can measure both labels and pills when visible.
+  let probeSvg = "";
+  const pillTexts = links.map((l) => constPillText(l));
+  pillTexts.forEach((text, i) => {
+    probeSvg += '<text class="const-pill-probe" data-idx="' + i + '" x="-9999" y="-9999" font-size="10.5" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, ui-sans-serif, system-ui, sans-serif">' + escapeHtml(text) + "</text>";
+  });
+  svg.innerHTML = "<defs>" + clipDefs + "</defs>" + linesSvg + nodesSvg + probeSvg;
+
+  // Measure every circle and label (combining analytical fallback + live getBBox so hidden renders stay accurate).
+  const obstacles = [];
+  const nodeObstacles = new Map();
+  const addNodeObstacle = (nodeId, obs) => {
+    obstacles.push(obs);
+    if (!nodeObstacles.has(nodeId)) nodeObstacles.set(nodeId, []);
+    nodeObstacles.get(nodeId).push(obs);
+  };
+  placed.forEach((n) => addNodeObstacle(n.id, { kind: "circle", x: n.x, y: n.y, r: n.r + 6 }));
+  const textEls = svg.querySelectorAll(".const-node-title, .const-node-sub");
+  const measuredLabels = [];
+  const clamps = [];
+  let crowded = false;
+  labelMeta.forEach((meta, i) => {
+    let measured = null;
+    try {
+      const el = textEls[i];
+      if (el && typeof el.getBBox === "function") measured = el.getBBox();
+    } catch {}
+    const node = placed[meta.nodeIdx];
+    const maxWidth = stacked && !node.hub ? CONST_W / 2 - 14 : CONST_W - 12;
+    let clampedBox = measured;
+    if (measured && measured.width > maxWidth) {
+      if (!stacked) {
+        crowded = true;
+      } else {
+        clamps[i] = maxWidth;
+        const cxLabel = node.labelX != null ? node.labelX : node.x;
+        clampedBox = { x: cxLabel - maxWidth / 2, y: measured.y, width: maxWidth, height: measured.height };
       }
     }
-    const [title, sub] = [...labels].map(t => t.getBBox());
-    const w = Math.max(title.width, sub.width);
-    const h = sub.y + sub.height - title.y;
-    const x = Math.max(5, Math.min(CONST_W - w - 5, placed[i].x - w / 2));
-    const rect = { kind: "rect", x, y: title.y, w, h };
-    const clear = () => rect.y >= 4 && rect.y + h <= CONST_H - 4 &&
-      !obstacles.some(o => o.kind === "circle" ? constCircleHitsRect(o, rect, 0) : constRectsOverlap(o, rect, 3));
-    for (let step = 1; !clear() && step <= 3; step++) {
-      const offset = step * (placed[i].labelAbove ? -4 : 4);
-      rect.y = title.y + offset;
-      if (!clear()) rect.y = title.y - offset;
+    const box = stacked && clampedBox && clampedBox.width > 0
+      ? { x: clampedBox.x, y: clampedBox.y, w: clampedBox.width, h: clampedBox.height }
+      : constMergeBoxes(meta.est, clampedBox);
+    if (clampedBox && clampedBox.width > 0 && clampedBox.height > 0) {
+      measuredLabels.push({
+        nodeId: meta.nodeId,
+        rect: { x: clampedBox.x, y: clampedBox.y, w: clampedBox.width, h: clampedBox.height },
+      });
     }
-    if (!clear()) crowded = true;
-    cutouts.push(svgElement("rect", { x: x - 3, y: rect.y - 3, width: w + 6, height: h + 6, fill: "black" }));
-    labels.forEach(t => {
-      t.setAttribute("x", x + w / 2);
-      t.setAttribute("y", Number(t.getAttribute("y")) + rect.y - title.y);
-    });
-    obstacles.push(rect);
+    if (box.w > 0 && box.h > 0) addNodeObstacle(meta.nodeId, { kind: "rect", x: box.x, y: box.y, w: box.w, h: box.h });
   });
-  // Never solve a collision by pushing a caption into another device's row.
-  if (crowded && !stacked) return renderTopology(data, true, focusedId);
-  const mask = svgElement("mask", { id: "const-clearance", maskUnits: "userSpaceOnUse",
-    x: 0, y: 0, width: CONST_W, height: CONST_H });
-  mask.append(svgElement("rect", { width: "100%", height: "100%", fill: "white" }), ...cutouts);
-  svg.querySelector("defs").append(mask);
-  const placedPills = [];
-  const pills = [];
-  const hits = (rc) => {
-    if (rc.x < 4 || rc.y < 4 || rc.x + rc.w > CONST_W - 4 || rc.y + rc.h > CONST_H - 4) return true;
-    for (const o of obstacles) {
-      if (o.kind === "circle" ? constCircleHitsRect(o, rc, 3) : constRectsOverlap(o, rc, 5)) return true;
+
+  // Switch to paired rows if live measured captions genuinely collide or overflow.
+  if (!stacked && !crowded && measuredLabels.length) {
+    for (let i = 0; i < measuredLabels.length && !crowded; i++) {
+      const a = measuredLabels[i];
+      if (a.rect.x < 1 || a.rect.x + a.rect.w > CONST_W - 1 || a.rect.y < 1 || a.rect.y + a.rect.h > CONST_H - 1) {
+        crowded = true;
+        break;
+      }
+      for (let j = i + 1; j < measuredLabels.length; j++) {
+        const b = measuredLabels[j];
+        if (a.nodeId !== b.nodeId && constRectsOverlap(a.rect, b.rect, 2)) {
+          crowded = true;
+          break;
+        }
+      }
+      for (const n of placed) {
+        if (n.id !== a.nodeId && constCircleHitsRect({ x: n.x, y: n.y, r: n.r }, a.rect, 1)) {
+          crowded = true;
+          break;
+        }
+      }
     }
-    return placedPills.some((p) => constRectsOverlap(p, rc, 6));
+  }
+  if (crowded && !stacked) return renderTopology(data, true, focusedId);
+
+  const cutoutsSvg = obstacles
+    .filter((o) => o.kind === "rect")
+    .map((o) => '<rect x="' + (o.x - 3).toFixed(1) + '" y="' + (o.y - 3).toFixed(1) + '" width="' + (o.w + 6).toFixed(1) + '" height="' + (o.h + 6).toFixed(1) + '" fill="black"/>')
+    .join("");
+  const maskSvg = '<mask id="const-clearance" maskUnits="userSpaceOnUse" x="0" y="0" width="' + CONST_W + '" height="' + CONST_H + '">' +
+    '<rect width="100%" height="100%" fill="white"/>' + cutoutsSvg + "</mask>";
+  const finalDefs = "<defs>" + clipDefs + maskSvg + "</defs>";
+  const finalNodesSvg = clamps.some(Boolean) ? buildNodesSvg(clamps) : nodesSvg;
+
+  const measuredPillWidths = [];
+  const probeEls = svg.querySelectorAll(".const-pill-probe");
+  for (let i = 0; i < pillTexts.length; i++) {
+    let mw = 0;
+    try {
+      const el = probeEls[i];
+      if (el && typeof el.getBBox === "function") mw = el.getBBox().width || 0;
+    } catch {}
+    measuredPillWidths.push(mw);
+  }
+
+  const placedPills = [];
+  let pillsSvg = "";
+  const makeHits = (circlePad, labelPad, pillPad) => (rc) => {
+    if (rc.x < 6 || rc.y < 6 || rc.x + rc.w > CONST_W - 6 || rc.y + rc.h > CONST_H - 6) return true;
+    for (const o of obstacles) {
+      if (o.kind === "circle" ? constCircleHitsRect(o, rc, circlePad) : constRectsOverlap(o, rc, labelPad)) return true;
+    }
+    return placedPills.some((p) => constRectsOverlap(p, rc, pillPad));
   };
-  // The links list always carries full latency details, even on a packed map.
-  for (const link of stacked ? [] : links) {
+
+  const tShifts = [0, 0.04, -0.04, 0.08, -0.08, 0.12, -0.12, 0.16, -0.16, 0.22, -0.22, 0.28, -0.28];
+  const perpOffs = [0, 14, -14, 22, -22, 30, -30, 40, -40, 52, -52, 66, -66, 82, -82];
+
+  // The links list below always carries full latency details when paired fallback is active.
+  (stacked ? [] : links).forEach((link, linkIdx) => {
     const a = nodeMap.get(link.from), b = nodeMap.get(link.to);
     const isDirect = link.transport === "DIRECT";
     const stroke = isDirect ? pal.direct : pal.relay;
-    const text = constPillText(link);
-    const w = Math.max(58, Math.round(text.length * 6.3 + 20)), h = 19;
+    const text = pillTexts[linkIdx];
+    const w = Math.max(60, Math.ceil(Math.max(measuredPillWidths[linkIdx] || 0, text.length * 6.5) + 22));
+    const h = 20;
     const dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy) || 1;
     const px = -dy / len, py = dx / len;
-    let best = null;
-    const ts = [0.5, 0.44, 0.56, 0.38, 0.62, 0.32, 0.68, 0.26, 0.74];
-    const offs = [0, 18, -18, 30, -30, 42, -42, 56, -56, 70, -70, 86, -86];
-    for (const t of ts) {
-      for (const off of offs) {
-        const cxp = a.x + dx * t + px * off, cyp = a.y + dy * t + py * off;
-        const rc = { x: cxp - w / 2, y: cyp - h / 2, w, h };
-        if (hits(rc)) continue;
-        const score = Math.abs(t - 0.5) * 220 + Math.abs(off) * 0.8;
-        if (!best || score < best.score) best = { rc, cxp, cyp, score, t, off };
+    const endObs = [...(nodeObstacles.get(a.id) || []), ...(nodeObstacles.get(b.id) || [])];
+    const span = constLinkClearSpan(a, b, endObs, h / 2 + 8);
+    const tCenter = span.tCenter;
+
+    const searchOnLink = (hits) => {
+      let best = null;
+      for (const dt of tShifts) {
+        const t = Math.max(0.16, Math.min(0.84, tCenter + dt));
+        for (const off of perpOffs) {
+          const cxp = a.x + dx * t + px * off;
+          const cyp = a.y + dy * t + py * off;
+          const rc = { x: cxp - w / 2, y: cyp - h / 2, w, h };
+          if (hits(rc)) continue;
+          const clear = Math.min(24, constMinClearance(rc, obstacles, placedPills));
+          const score = Math.abs(t - tCenter) * 140 + Math.abs(off) * 1.15 - clear * 0.4;
+          if (!best || score < best.score) best = { rc, cxp, cyp, score, t, off };
+        }
       }
-      if (best && best.t === t && Math.abs(best.off) <= 18) break;
+      return best;
+    };
+
+    const searchSpiral = (hits) => {
+      const originX = a.x + dx * tCenter;
+      const originY = a.y + dy * tCenter;
+      for (let rad = 12; rad <= 220; rad += 12) {
+        let best = null;
+        for (let k = 0; k < 16; k++) {
+          const ang = (Math.PI * 2 * k) / 16;
+          const cxp = originX + Math.cos(ang) * rad;
+          const cyp = originY + Math.sin(ang) * rad;
+          const rc = { x: cxp - w / 2, y: cyp - h / 2, w, h };
+          if (hits(rc)) continue;
+          const clear = Math.min(24, constMinClearance(rc, obstacles, placedPills));
+          const score = rad - clear * 0.4;
+          if (!best || score < best.score) best = { rc, cxp, cyp, score, t: tCenter, off: rad };
+        }
+        if (best) return best;
+      }
+      return null;
+    };
+
+    const strictHits = makeHits(4, 10, 8);
+    const mediumHits = makeHits(3, 6, 5);
+    const tightHits = makeHits(2, 4, 3);
+    let best =
+      searchOnLink(strictHits) ||
+      searchOnLink(mediumHits) ||
+      searchSpiral(mediumHits) ||
+      searchSpiral(tightHits);
+    if (!best) {
+      // Grid scan across the canvas so dense graphs still avoid every obstacle.
+      for (let y = 12; y + h <= CONST_H - 12 && !best; y += 14) {
+        for (let x = 10; x + w <= CONST_W - 10 && !best; x += 16) {
+          const rc = { x, y, w, h };
+          if (!tightHits(rc)) best = { rc, cxp: x + w / 2, cyp: y + h / 2, t: tCenter, off: 99 };
+        }
+      }
     }
-    if (!best) return renderTopology(data, true, focusedId);
+    if (!best) {
+      const mx = a.x + dx * tCenter, my = a.y + dy * tCenter;
+      best = { rc: { x: mx - w / 2, y: my - h / 2, w, h }, cxp: mx, cyp: my, t: tCenter, off: 0 };
+    }
     placedPills.push(best.rc);
-    const anchorX = a.x + dx * best.t, anchorY = a.y + dy * best.t;
-    const pill = svgElement("g", { class: "const-pill", "data-link-to": String(link.to ?? "") });
-    if (Math.abs(best.off) > 20) {
-      pill.append(svgElement("line", { mask: "url(#const-clearance)",
-        x1: anchorX.toFixed(1), y1: anchorY.toFixed(1), x2: best.cxp.toFixed(1), y2: best.cyp.toFixed(1),
-        stroke, "stroke-opacity": "0.35", "stroke-width": 1 }));
-    }
-    pill.append(
-      svgElement("circle", { mask: "url(#const-clearance)", class: "const-pulse",
-        cx: anchorX.toFixed(1), cy: anchorY.toFixed(1), r: 4, fill: stroke }),
-      svgElement("rect", { class: "const-pill-bg",
-        x: best.rc.x.toFixed(1), y: best.rc.y.toFixed(1), width: w, height: h, rx: 9.5,
-        fill: pal.labelBg, stroke, "stroke-opacity": "0.55" }),
-      svgElement("text", { class: "const-pill-text",
-        x: best.cxp.toFixed(1), y: (best.cyp + 3.6).toFixed(1), "text-anchor": "middle",
-        fill: pal.labelText, "font-size": 10.5, "font-weight": 600,
-        "font-family": "-apple-system, BlinkMacSystemFont, ui-sans-serif, system-ui, sans-serif" }, text),
-    );
-    pills.push(pill);
-  }
+    const anchorT = Math.max(span.tMin, Math.min(span.tMax, best.t));
+    const anchorX = a.x + dx * anchorT, anchorY = a.y + dy * anchorT;
+    const displaced = Math.hypot(best.cxp - anchorX, best.cyp - anchorY) > 16;
+    pillsSvg +=
+      '<g class="const-pill" data-link-to="' + escapeHtml(link.to) + '">' +
+      (displaced ? '<line mask="url(#const-clearance)" x1="' + anchorX.toFixed(1) + '" y1="' + anchorY.toFixed(1) + '" x2="' + best.cxp.toFixed(1) + '" y2="' + best.cyp.toFixed(1) + '" stroke="' + stroke + '" stroke-opacity="0.35" stroke-width="1"/>' : "") +
+      '<circle mask="url(#const-clearance)" class="const-pulse" cx="' + anchorX.toFixed(1) + '" cy="' + anchorY.toFixed(1) + '" r="4" fill="' + stroke + '"/>' +
+      '<rect class="const-pill-bg" x="' + best.rc.x.toFixed(1) + '" y="' + best.rc.y.toFixed(1) + '" width="' + w + '" height="' + h + '" rx="10" fill="' + pal.labelBg + '" stroke="' + stroke + '" stroke-opacity="0.55"/>' +
+      '<text class="const-pill-text" x="' + best.cxp.toFixed(1) + '" y="' + (best.cyp + 3.6).toFixed(1) + '" text-anchor="middle" fill="' + pal.labelText + '" font-size="10.5" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, ui-sans-serif, system-ui, sans-serif">' + escapeHtml(text) + "</text>" +
+      "</g>";
+  });
   // Pills above lines, below node discs so a node always wins visually.
-  svg.querySelector(".const-node")?.before(...pills);
+  svg.innerHTML = finalDefs + '<g class="const-connectors" mask="url(#const-clearance)">' + linesSvg + "</g>" + pillsSvg + finalNodesSvg;
 
   svg.querySelectorAll(".const-node").forEach((g) => {
     const select = () => {
-      clearFeedback();
+      if (typeof clearFeedback === "function") clearFeedback();
+      else if (typeof clearWolToast === "function") clearWolToast();
       state.selectedNodeId = g.dataset.nodeId;
-      renderNodeSelection();
+      if (typeof renderNodeSelection === "function") renderNodeSelection();
     };
     g.addEventListener("click", select);
     g.addEventListener("keydown", event => {
@@ -1346,9 +1647,9 @@ function renderTopology(data, forceRows = false, previousFocus = null) {
       event.preventDefault();
       select();
     });
-    if (g.dataset.nodeId === focusedId) g.focus({ preventScroll: true });
+    if (g.dataset.nodeId === focusedId && typeof g.focus === "function") g.focus({ preventScroll: true });
   });
-  renderNodeSelection();
+  if (typeof renderNodeSelection === "function") renderNodeSelection();
 
   qs("constellation-links-list").innerHTML = (data.links || [])
     .map((l) => {
@@ -1769,12 +2070,6 @@ async function fetchPreview(relPath) {
 }
 
 /* ---------- SCREEN VIEW & TOUCH TRACKPAD ---------- */
-// The host permits one live capture per second. Coalesce manual, pointer
-// and auto refreshes, including clicks during a still-pending response.
-let captureTimer;
-let nextCapture = 0;
-let captureQueued = false;
-
 function discardScreenFrame() {
   const img = qs("screen-snapshot-img");
   if (img.dataset.blobUrl) URL.revokeObjectURL(img.dataset.blobUrl);
@@ -1791,18 +2086,17 @@ function showScreenStatus(title, message) {
   card.classList.remove("hidden");
 }
 
-function screenUnavailable() {
-  showScreenStatus("Live Screen Sharing not connected yet",
-    "Grant macOS Screen Recording permission to NodeHQ on this Mac, then press Refresh.");
-}
-
 function setScreenEnabled(enabled) {
   state.screenEnabled = enabled;
   if (enabled) {
     showScreenStatus("Loading screen…", "");
   } else {
-    clearTimeout(captureTimer);
-    captureQueued = false;
+    if (screenRefreshTimer !== null) {
+      clearTimeout(screenRefreshTimer);
+      screenRefreshTimer = null;
+    }
+    screenRefreshPending = false;
+    screenRateRetries = 0;
     showScreenStatus("Live screen control is disabled",
       "Set NODEHQ_ENABLE_SCREEN_CONTROL=1 on the host and restart NodeHQ to enable snapshots and pointer input.");
   }
@@ -1815,53 +2109,116 @@ function setScreenEnabled(enabled) {
   }
 }
 
-function refreshScreenFrame() {
+// The live server allows one capture per second. Coalesce rapid refreshes
+// and keep the last frame while waiting for the next permitted capture.
+const SCREEN_CAPTURE_INTERVAL_MS = 1200;
+let lastScreenRequest = -Infinity;
+let screenRefreshTimer = null;
+
+let screenRefreshPending = false;
+let screenRateRetries = 0;
+
+function deferScreenRefresh() {
   if (!state.screenEnabled || state.activeTab !== "screen") return;
-  captureQueued = true;
-  if (state.fetchingScreen) return;
-  clearTimeout(captureTimer);
-  captureTimer = setTimeout(captureFrame, Math.max(0, nextCapture - performance.now()));
+  screenRefreshPending = true;
+  if (screenRefreshTimer !== null) return;
+  const minGap = state.demo ? 0 : SCREEN_CAPTURE_INTERVAL_MS;
+  const remaining = minGap - (performance.now() - lastScreenRequest);
+  screenRefreshTimer = setTimeout(() => {
+    screenRefreshTimer = null;
+    // An in-flight request schedules the pending refresh again when it finishes.
+    if (state.fetchingScreen) return;
+    screenRefreshPending = false;
+    if (state.screenEnabled && state.activeTab === "screen") refreshScreenFrame();
+  }, Math.max(0, remaining));
 }
 
-async function captureFrame() {
-  captureQueued = false;
+async function refreshScreenFrame() {
   if (!state.screenEnabled || state.activeTab !== "screen") return;
+  const minGap = state.demo ? 0 : SCREEN_CAPTURE_INTERVAL_MS;
+  if (state.fetchingScreen || performance.now() - lastScreenRequest < minGap) {
+    deferScreenRefresh();
+    return;
+  }
+  if (screenRefreshTimer !== null) {
+    clearTimeout(screenRefreshTimer);
+    screenRefreshTimer = null;
+  }
+  screenRefreshPending = false;
   state.fetchingScreen = true;
+  lastScreenRequest = performance.now();
   const img = qs("screen-snapshot-img");
+  const card = qs("screen-unavailable");
+  const setStatus = (title, message) => {
+    if (img.dataset?.blobUrl) URL.revokeObjectURL(img.dataset.blobUrl);
+    if (img.dataset) delete img.dataset.blobUrl;
+    img.removeAttribute("src");
+    img.classList.add("hidden");
+    if (card) {
+      if (typeof card.querySelector === "function") {
+        const strong = card.querySelector("strong");
+        const span = card.querySelector("span");
+        if (strong) strong.textContent = title;
+        if (span) span.textContent = message;
+      }
+      card.classList.remove("hidden");
+    }
+  };
   let pendingUrl;
   try {
     const res = await apiFetch("/api/screen/snapshot?demo=" + (state.demo ? "1" : "0") + "&t=" + Date.now());
-    if (!state.demo) nextCapture = performance.now() + 1000;
+    lastScreenRequest = performance.now();
     if (!state.screenEnabled) return;
     if (res.status === 429) {
-      // Keep only a successfully decoded frame while another client is capturing.
-      if (!img.complete || !img.naturalWidth || img.currentSrc !== img.dataset.blobUrl) {
-        showScreenStatus("Screen capture busy", "Try Refresh again in a moment.");
+      const hasFrame = !img.classList.contains("hidden") && Boolean(img.getAttribute("src")) &&
+        (typeof Image !== "function" || (img.complete && img.naturalWidth > 0 && img.currentSrc === img.dataset.blobUrl));
+      if (hasFrame) {
+        // Another viewer captured a frame. Keep this one and retry once.
+        if (screenRateRetries < 1) {
+          screenRateRetries += 1;
+          screenRefreshPending = true;
+        } else {
+          screenRefreshPending = false;
+        }
+        if (screenRefreshTimer !== null) {
+          clearTimeout(screenRefreshTimer);
+          screenRefreshTimer = null;
+        }
+      } else {
+        setStatus("Screen capture busy", "Try Refresh again in a moment.");
       }
       return;
     }
-    if (!res.ok) throw new Error("Capture failed");
-    if (!res.headers.get("content-type")?.startsWith("image/")) {
-      screenUnavailable();
+    screenRateRetries = 0;
+    const type = res.headers.get("content-type") || "";
+    if (!res.ok) {
+      setStatus("Screen capture failed", "Check the connection and press Refresh.");
       return;
     }
-    const frame = new Image();
+    if (!type.startsWith("image/")) {
+      setStatus("Live Screen Sharing not connected yet",
+        "Grant macOS Screen Recording permission to NodeHQ on this Mac, then press Refresh.");
+      return;
+    }
     pendingUrl = URL.createObjectURL(await res.blob());
-    frame.src = pendingUrl;
-    await frame.decode();
+    if (typeof Image === "function") {
+      const frame = new Image();
+      frame.src = pendingUrl;
+      await frame.decode();
+    }
     if (!state.screenEnabled) return;
-    discardScreenFrame();
-    img.dataset.blobUrl = pendingUrl;
+    if (img.dataset?.blobUrl) URL.revokeObjectURL(img.dataset.blobUrl);
+    if (img.dataset) img.dataset.blobUrl = pendingUrl;
     img.src = pendingUrl;
     pendingUrl = null;
     img.classList.remove("hidden");
-    qs("screen-unavailable").classList.add("hidden");
+    if (card) card.classList.add("hidden");
   } catch {
-    if (state.screenEnabled) showScreenStatus("Screen capture failed", "Check the connection and press Refresh.");
+    if (state.screenEnabled) setStatus("Screen capture failed", "Check the connection and press Refresh.");
   } finally {
     if (pendingUrl) URL.revokeObjectURL(pendingUrl);
     state.fetchingScreen = false;
-    if (captureQueued) refreshScreenFrame();
+    if (screenRefreshPending) deferScreenRefresh();
   }
 }
 

@@ -4,7 +4,7 @@ A self-hosted Tailscale fleet dashboard, Local AI telemetry monitor, and Add-to-
 
 **[Try the live read-only demo →](https://nodehq.apps.grok.bot)** (no install or Tailscale required).
 
-![NodeHQ Desktop and Mobile](docs/media/nodehq-hero.png)
+<img src="docs/media/nodehq-hero-v1.2.0.png" width="1440" alt="NodeHQ Desktop and Mobile">
 
 ## Quick Start (30 seconds)
 
@@ -38,7 +38,12 @@ nodehq
 After `nodehq init` finds Tailscale, `nodehq` starts the live dashboard on loopback. Opening `http://127.0.0.1:8840/` on that computer shows setup instructions instead of the dashboard, because a direct loopback request has no Tailscale identity. Run the printed `tailscale serve` command, then open the HTTPS Serve address, including the NodeHQ port, for example `https://<machine>.<tailnet>.ts.net:8840/`. If Tailscale is offline, `nodehq init` configures the local demo preview and prints the loopback preview command.
 
 
-![NodeHQ Walkthrough](docs/media/nodehq-walkthrough.gif)
+<picture>
+  <source srcset="docs/media/nodehq-walkthrough-v1.2.0.webp" type="image/webp">
+  <img src="docs/media/nodehq-walkthrough-v1.2.0.png" width="1440" alt="NodeHQ Walkthrough">
+</picture>
+
+[Watch the tour as an MP4 video](docs/media/nodehq-walkthrough-v1.2.0.mp4)
 
 Browse devices and their Direct or DERP relay links, copy a peer’s SSH command, monitor a local llama.cpp or Ollama server, open a host terminal, or use the shared folder, clipboard, Wake-on-LAN, and optional macOS screen controls. On iOS or Android, open your Tailscale Serve URL and tap **Add to Home Screen** for a standalone phone app.
 
@@ -223,11 +228,14 @@ swift build -c release
 
 `swift run nodehq-notch` also launches it. See [companion/macos-notch/README.md](companion/macos-notch/README.md) for settings and smoke flags.
 
-## Roadmap (Coming in v1.2)
+## Roadmap
 
-1. [Optional live stats helper](#optional-live-stats-from-other-devices) for Macs, Windows PCs and Linux machines on your tailnet. Available from source.
-2. Real service controls and a live log viewer for Docker, systemd, and launchd.
-3. Offline, render, and disk push alerts (Add-to-Home-Screen phone PWA is already shipped in v1.0).
+v1.2.0 adds an [optional live stats helper](#optional-live-stats-from-other-devices) for Macs, Windows PCs and Linux machines on your tailnet.
+
+Coming next:
+
+1. Real service controls and a live log viewer for Docker, systemd, and launchd.
+2. Offline, render, and disk push alerts (Add-to-Home-Screen phone PWA is already shipped in v1.0).
 
 ## Privacy & Disclaimer
 

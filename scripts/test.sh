@@ -22,6 +22,8 @@ node --check nodehq/static/transfers.js
 node --check nodehq/static/sha256.js
 node --check nodehq/static/qr.js
 node --test tests/helper-stats.test.mjs
+node --test tests/screen-refresh.test.mjs
+node --test tests/constellation-layout.test.mjs
 
 if node tests/e2e/verify.mjs --check; then
   exec node tests/e2e/verify.mjs
