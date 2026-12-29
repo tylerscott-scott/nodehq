@@ -2,19 +2,21 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+import asyncio
 import colorsys
 import json
 import os
-from pathlib import Path
 import re
 import stat
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from pathlib import Path
 
 from fastapi.testclient import TestClient
 import pytest
 
 from nodehq.devices import clear_devices_cache, load_wol_allowlist
-from nodehq.main import STATIC_DIR, create_app
+from nodehq.main import SETTINGS_MAX_BYTES, STATIC_DIR, create_app
 from nodehq.services.device_settings import allowed_icon_keys
 
 
@@ -58,6 +60,17 @@ def _setup_devices_file(tmp_path: Path, monkeypatch, data: dict | None = None) -
     monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(path))
     clear_devices_cache()
     return path
+
+
+URL = "/api/settings/devices"
+FIELDS = ("aliases", "icons", "groups", "primary", "revision")
+
+
+def _payload(client, **kwargs):
+    response = client.get(URL, **kwargs)
+    assert response.status_code == 200
+    data = response.json()
+    return {field: data[field] for field in FIELDS}
 
 
 def _audit_events(audit_path: Path) -> list[dict]:
@@ -136,6 +149,7 @@ def test_put_atomic_save_and_immediate_fleet_reflection(settings, tmp_path: Path
         assert before_by_host["workstation-pc.tailnet.ts.net"]["tier"] == "primary"
 
         payload = {
+            "revision": _payload(client)["revision"],
             "aliases": {"mini-pc": "Studio Build Node", "workstation-pc": "Alienware PC"},
             "icons": {"mini-pc": "ai", "workstation-pc": "gaming"},
             "primary": ["mini-pc"],
@@ -202,6 +216,7 @@ def test_put_preserves_lan_devices_and_extra_keys(client: TestClient, tmp_path: 
     res = client.put(
         "/api/settings/devices",
         json={
+            "revision": _payload(client)["revision"],
             "aliases": {"mini-pc": "Linux Builder"},
             "icons": {"mini-pc": "linux"},
             "primary": ["mini-pc"],
@@ -235,7 +250,7 @@ def test_put_enforces_0600_permissions(client: TestClient, tmp_path: Path, monke
 
     res = client.put(
         "/api/settings/devices",
-        json={"aliases": {"mini-pc": "Private Box"}, "icons": {}, "primary": [], "groups": {}},
+        json={**_payload(client), "aliases": {"mini-pc": "Private Box"}},
     )
     assert res.status_code == 200
     assert stat.S_IMODE(devices_path.stat().st_mode) == 0o600
@@ -272,6 +287,8 @@ def test_put_validation_errors_reject_and_do_not_mutate_file(settings, tmp_path:
     cfg = replace(settings, audit_log=audit_path)
 
     with TestClient(create_app(cfg), base_url="http://localhost", headers={"X-API-Token": cfg.api_token}) as client:
+        if isinstance(bad_payload, dict):
+            bad_payload = {**_payload(client), **bad_payload}
         res = client.put("/api/settings/devices", json=bad_payload)
         assert res.status_code == 400
 
@@ -342,6 +359,8 @@ def test_demo_mode_get_is_isolated_and_put_returns_403(settings, tmp_path: Path,
         assert body["read_only"] is True
         assert len(body["devices"]) == 6
         assert body["aliases"] == {}
+        assert body["revision"] is None
+        assert "Alienware PC" in {row["name"] for row in body["devices"]}
 
         put_res = client.put(
             "/api/settings/devices",
@@ -396,10 +415,11 @@ def test_auth_and_origin_enforcement(settings, tmp_path: Path, monkeypatch) -> N
         ).status_code == 403
 
         # Allowed Tailscale user with matching Origin succeeds and logs actor.
+        admin_payload = _payload(client, headers={"Tailscale-User-Login": "Admin@Example.com"})
         ok_res = client.put(
             "/api/settings/devices",
             headers={"Tailscale-User-Login": "Admin@Example.com", "Origin": "http://localhost"},
-            json={"aliases": {"mini-pc": "Admin Named"}, "icons": {"mini-pc": "linux"}, "primary": ["mini-pc"], "groups": {}},
+            json={**admin_payload, "aliases": {"mini-pc": "Admin Named"}, "icons": {"mini-pc": "linux"}, "primary": ["mini-pc"], "groups": {}},
         )
         assert ok_res.status_code == 200
         assert ok_res.json()["aliases"] == {"mini-pc": "Admin Named"}
@@ -437,16 +457,224 @@ def test_frontend_settings_sheet_wiring_and_apple_palette() -> None:
     assert "prefers-reduced-motion" in css
     assert "@media (max-width: 640px)" in css
 
-    # No orange/amber or purple/violet palette tokens in the Settings sheet CSS.
-    bad_colors: list[str] = []
-    for hex_color in sorted(set(re.findall(r"#[0-9a-fA-F]{6}\b", css))):
-        r, g, b = (int(hex_color[i:i + 2], 16) / 255.0 for i in (1, 3, 5))
-        h, s, _ = colorsys.rgb_to_hsv(r, g, b)
-        hue_deg = h * 360.0
-        if s >= 0.25 and ((18.0 <= hue_deg <= 65.0) or (255.0 <= hue_deg <= 320.0)):
-            bad_colors.append(hex_color)
-    assert not bad_colors, f"Unexpected orange/purple colors in settings-sheet.css: {bad_colors}"
+    fonts = re.findall(r"font:\s*([^;]+);", css)
+    assert len(fonts) >= 6 and all(font.endswith("var(--font-sans)") for font in fonts)
 
     # Settings JS calls the dedicated API and handles demo read-only state.
     assert '"/api/settings/devices"' in js
     assert "read_only" in js
+
+
+@pytest.mark.parametrize("missing", FIELDS)
+def test_put_requires_complete_snapshot(client, tmp_path, monkeypatch, missing):
+    original = {"aliases": {"a": "A"}, "icons": {"a": "ai"}, "groups": {"a": "Lab"}, "primary": ["a"]}
+    path = _setup_devices_file(tmp_path, monkeypatch, original)
+    payload = _payload(client)
+    del payload[missing]
+    assert client.put(URL, json=payload).status_code == 400
+    assert json.loads(path.read_text()) == original
+
+
+def test_concurrent_writers_only_one_revision_wins(settings, tmp_path, monkeypatch):
+    path = _setup_devices_file(tmp_path, monkeypatch)
+    monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: SAMPLE_TAILSCALE_STATUS)
+    with TestClient(create_app(settings), base_url="http://localhost",
+                    headers={"X-API-Token": settings.api_token}) as client:
+        snapshot = _payload(client)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses = list(pool.map(
+                lambda name: client.put(URL, json={**snapshot, "aliases": {"mini-pc": name}}),
+                ["Editor A", "Editor B"],
+            ))
+        assert sorted(r.status_code for r in responses) == [200, 409]
+        saved = next(r.json() for r in responses if r.status_code == 200)
+        assert saved["revision"] != snapshot["revision"]
+        assert saved["revision"] == _payload(client)["revision"]
+        assert json.loads(path.read_text())["aliases"] == saved["aliases"]
+        path.write_text('{"aliases":{"other":"Manual edit"}}')
+        assert client.put(URL, json={k: saved[k] for k in FIELDS}).status_code == 409
+        assert json.loads(path.read_text())["aliases"] == {"other": "Manual edit"}
+
+
+def test_settings_io_runs_outside_event_loop(client, tmp_path, monkeypatch):
+    from nodehq import main
+
+    _setup_devices_file(tmp_path, monkeypatch)
+    calls = []
+
+    def off_loop(fn):
+        def wrapped(*args, **kwargs):
+            with pytest.raises(RuntimeError, match="no running event loop"):
+                asyncio.get_running_loop()
+            calls.append(fn.__name__)
+            return fn(*args, **kwargs)
+        return wrapped
+
+    monkeypatch.setattr(main, "get_device_settings", off_loop(main.get_device_settings))
+    monkeypatch.setattr(main, "save_device_settings", off_loop(main.save_device_settings))
+    assert client.put(URL, json=_payload(client)).status_code == 200
+    assert calls == ["get_device_settings", "save_device_settings", "get_device_settings"]
+
+
+def test_stream_limit_applies_before_json_with_and_without_content_length(client, tmp_path, monkeypatch):
+    path = _setup_devices_file(tmp_path, monkeypatch)
+    data = json.dumps(_payload(client)).encode().ljust(SETTINGS_MAX_BYTES)
+    for content in (data + b" ", iter([data, b" "])):
+        assert client.put(URL, content=content).status_code == 413
+        assert not path.exists()
+    assert client.put(URL, content=data).status_code == 200
+
+
+@pytest.mark.parametrize("joined", [False, True])
+def test_dotted_hosts_have_distinct_round_trip_keys(client, tmp_path, monkeypatch, joined):
+    _setup_devices_file(tmp_path, monkeypatch, {
+        "lan_devices": [{"id": "lan-home", "hostname": "lab.home", "icon": "mac"},
+                        {"id": "lan-work", "hostname": "lab.work", "icon": "windows"}],
+    })
+    status = {"Peer": {
+        "one": {"ID": "one", "HostName": "lab.home", "DNSName": "lab.home."},
+        "two": {"ID": "two", "HostName": "lab.work", "DNSName": "lab.work."},
+    }}
+    monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: status if joined else None)
+    rows = client.get(URL).json()["devices"]
+    assert {row["key"] for row in rows} == {"lab.home", "lab.work"}
+    data = _payload(client)
+    data["aliases"] = {"lab.home": "Home", "lab.work": "Office"}
+    data["icons"] = {"lab.home": "ai"}
+    data["groups"] = {"lab.work": "Secondary"}
+    saved = client.put(URL, json=data)
+    assert saved.status_code == 200
+    home, work = saved.json()["devices"]
+    assert (home["effective_icon"], home["automatic_icon"]) == ("ai", "mac")
+    assert home["automatic_image"].endswith("mac-studio.png")
+    assert work["tier"] == "other"
+    fleet = client.get("/api/fleet").json()["devices"]
+    assert [(d["id"], d["name"]) for d in fleet] == [(home["id"], "Home"), (work["id"], "Office")]
+    assert fleet[0]["image"].endswith("ai-node.svg")
+    assert fleet[1]["image"].endswith("windows-pc.png")
+
+
+def test_legacy_wizard_hostname_and_custom_icons_round_trip(client, tmp_path, monkeypatch):
+    from nodehq.init_wizard import starter_devices
+
+    status = {"Self": {"HostName": "Studio Mac", "ID": "self-1", "OS": "macOS"}}
+    monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: status)
+    original = starter_devices(status)
+    original["icons"] = {"self-1": "Tower.webp", "offline": "archive.svg"}
+    path = _setup_devices_file(tmp_path, monkeypatch, {
+        **original, "icons": {**original["icons"], "self-1": " Tower.webp "},
+    })
+    data = _payload(client)
+    assert data["icons"] == original["icons"]
+    data["aliases"]["other"] = "Archive"
+    saved = client.put(URL, json=data)
+    assert saved.status_code == 200
+    row = next(row for row in saved.json()["devices"] if row["is_self"])
+    assert row["key"] == "self-1" and row["alias"] == "Studio Mac"
+    assert row["image"].endswith("Tower.webp") and row["automatic_icon"] == "mac"
+    assert json.loads(path.read_text())["icons"] == original["icons"]
+    data = _payload(client)
+    data["icons"]["self-1"] = "replacement.webp"
+    assert client.put(URL, json=data).status_code == 400
+    del data["icons"]["self-1"]
+    result = client.put(URL, json=data).json()
+    assert result["icons"] == {"offline": "archive.svg"}
+    assert result["devices"][0]["effective_icon"] == "mac"
+
+
+def test_primary_uses_exact_ids_before_shared_heuristic(client, tmp_path, monkeypatch):
+    _setup_devices_file(tmp_path, monkeypatch, {"primary": ["lab", "peer-1", "shared"]})
+    monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: {"Peer": {
+        "a": {"ID": "peer-1", "HostName": "device-of-shared-to-user"},
+        "b": {"ID": "peer-10", "HostName": "lab-backup"},
+        "c": {"ID": "peer-2", "HostName": "shared"},
+        "d": {"ID": "peer-3", "HostName": "other", "OS": "shared"},
+    }})
+    tiers = {d["id"]: d["tier"] for d in client.get("/api/fleet").json()["devices"]}
+    assert tiers == {"peer-1": "primary", "peer-10": "other", "peer-2": "primary", "peer-3": "other"}
+
+
+def test_environment_name_precedence_without_persisting_env(client, tmp_path, monkeypatch):
+    path = _setup_devices_file(tmp_path, monkeypatch, {"aliases": {"mini-pc": "Local"}})
+    monkeypatch.setenv("NODEHQ_ALIASES", '{"MINI-PC":"Managed","absent":"Offline"}')
+    monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: SAMPLE_TAILSCALE_STATUS)
+    rows = {r["key"]: r for r in client.get(URL).json()["devices"]}
+    for key, label in [("mini-pc", "Managed"), ("absent", "Offline")]:
+        assert rows[key]["alias_read_only"] and rows[key]["alias"] == rows[key]["name"] == label
+    payload = _payload(client)
+    assert client.put(URL, json={**payload, "aliases": {}}).status_code == 400
+    payload["icons"]["mini-pc"] = "ai"
+    assert client.put(URL, json=payload).status_code == 200
+    assert json.loads(path.read_text())["aliases"] == {"mini-pc": "Local"}
+    assert "Managed" in {d["name"] for d in client.get("/api/fleet").json()["devices"]}
+
+
+def test_compose_writable_config_directory():
+    root = STATIC_DIR.parents[1]
+    compose = (root / "docker-compose.yml").read_text()
+    image = (root / "Dockerfile").read_text()
+    assert "NODEHQ_DEVICES_FILE: /app/config/devices.local.json" in compose
+    assert re.search(r"^ +- nodehq-config:/app/config(:rw)?$", compose, re.M)
+    assert "devices.local.json:ro" not in compose
+    assert "chmod 0700 /app/config" in image
+    assert image.index("chown -R nodehq:nodehq /app") < image.index("USER nodehq")
+    for doc in ("README.md", ".env.example"):
+        text = (root / doc).read_text()
+        assert "/app/config/devices.local.json" in text
+        assert "NODEHQ_ALIASES" in text and "takes precedence" in text
+
+
+def _palette_colors(source):
+    for match in re.finditer(r"#([0-9a-f]{8}|[0-9a-f]{6}|[0-9a-f]{3,4})\b", source, re.I):
+        value = match[1]
+        if len(value) < 5:
+            value = "".join(ch * 2 for ch in value)
+        yield match[0], tuple(int(value[i:i + 2], 16) for i in (0, 2, 4))
+    for match in re.finditer(r"rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)", source, re.I):
+        yield match[0], tuple(map(float, match.groups()))
+
+
+def test_settings_and_shared_palette():
+    for asset in STATIC_DIR.glob("*"):
+        if asset.suffix not in {".css", ".js"}:
+            continue
+        for token, rgb in _palette_colors(asset.read_text()):
+            hue, saturation, _ = colorsys.rgb_to_hsv(*rgb)
+            assert saturation < 0.25 or not (18 <= hue * 360 <= 65 or 255 <= hue * 360 <= 320), (asset.name, token)
+
+
+def test_ambiguous_peers_without_ids_keep_separate_keys(client, tmp_path, monkeypatch):
+    _setup_devices_file(tmp_path, monkeypatch)
+    peers = {key: {"HostName": "localhost"} for key in ("first-peer", "second-peer")}
+    monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: {"Peer": peers})
+    response = client.get(URL)
+    assert "first-peer" not in response.text
+    a, b = response.json()["devices"]
+    assert a["key"] != b["key"]
+    payload = _payload(client)
+    payload["aliases"] = {a["key"]: "A", b["key"]: "B"}
+    assert client.put(URL, json=payload).status_code == 200
+    assert [d["name"] for d in client.get("/api/fleet").json()["devices"]] == ["A", "B"]
+
+
+def test_managed_lan_alternate_keys_and_automatic_filename(client, tmp_path, monkeypatch):
+    _setup_devices_file(tmp_path, monkeypatch, {
+        "lan_devices": [{"id": "tower", "hostname": "lab.home", "icon": "Tower.webp"}],
+        "icons": {"tower": "gaming"},
+        "aliases": {"tower": "Local"},
+    })
+    monkeypatch.setenv("NODEHQ_ALIASES", '{"lab.home":"Managed"}')
+    monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: {
+        "Peer": {"example": {"ID": "node-id", "HostName": "lab.home", "DNSName": "joined.example."}},
+    })
+    row, = client.get(URL).json()["devices"]
+    assert row["alias_read_only"] and row["alias"] == "Managed"
+    assert {"tower", "lab.home", "node-id", "joined.example"} <= set(row["override_keys"])
+    assert row["automatic_icon"] == "Tower.webp"
+    assert row["automatic_image"] == "/static/devices/Tower.webp"
+    assert row["effective_icon"] == "gaming"
+    fleet_row, = client.get("/api/fleet").json()["devices"]
+    assert "override_keys" not in fleet_row
+    data = _payload(client)
+    data["aliases"]["node-id"] = "Hidden edit"
+    assert client.put(URL, json=data).status_code == 400

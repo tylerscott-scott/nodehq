@@ -59,7 +59,8 @@ body.theme-glacier .top-icon-btn:hover {
   --stg-ink: #07162e;
   --stg-ink-soft: #2e4b6e;
   --stg-ink-muted: #526e8f;
-  --stg-blue: #0066d6;
+  --stg-blue: #0055b8;
+  --stg-button: #0066d6;
   --stg-blue-hover: #0055b8;
   --stg-blue-tint: rgba(0, 102, 214, 0.10);
   --stg-blue-tint-strong: rgba(0, 102, 214, 0.18);
@@ -101,8 +102,7 @@ body:not(.theme-glacier) .settings-dialog {
   --stg-ink: #f4f8ff;
   --stg-ink-soft: #c7dcf5;
   --stg-ink-muted: #93b3d6;
-  --stg-blue: #0a84ff;
-  --stg-blue-hover: #2c96ff;
+  --stg-blue: #98d8ff;
   --stg-blue-tint: rgba(10, 132, 255, 0.18);
   --stg-blue-tint-strong: rgba(10, 132, 255, 0.28);
   --stg-input-bg: rgba(9, 19, 36, 0.85);
@@ -229,6 +229,11 @@ body:not(.theme-glacier) .settings-dialog {
 
 /* Device Rows */
 .settings-list {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+  flex-shrink: 0;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -301,7 +306,7 @@ body:not(.theme-glacier) .settings-dialog {
   border: 0;
   background: transparent;
   color: var(--stg-blue);
-  font: 600 11.5px/1.2 inherit;
+  font: 600 11.5px/1.2 var(--font-sans);
   padding: 2px 4px;
   border-radius: 8px;
   cursor: pointer;
@@ -400,7 +405,7 @@ body:not(.theme-glacier) .settings-dialog {
   border: 1px solid var(--stg-border);
   background: var(--stg-input-bg);
   color: var(--stg-ink);
-  font: 500 14px/1.3 inherit;
+  font: 500 14px/1.3 var(--font-sans);
 }
 
 .stg-input::placeholder {
@@ -437,14 +442,14 @@ body:not(.theme-glacier) .settings-dialog {
   border-radius: 9px;
   background: transparent;
   color: var(--stg-ink-soft);
-  font: 600 12.5px/1.2 inherit;
+  font: 600 12.5px/1.2 var(--font-sans);
   cursor: pointer;
   touch-action: manipulation;
   white-space: nowrap;
 }
 
 .stg-seg-btn[aria-pressed="true"] {
-  background: var(--stg-blue);
+  background: var(--stg-button);
   color: #ffffff;
   box-shadow: 0 2px 6px rgba(0, 102, 214, 0.28);
 }
@@ -499,24 +504,24 @@ body:not(.theme-glacier) .settings-dialog {
   border: 1px solid var(--stg-border);
   background: var(--stg-input-bg);
   color: var(--stg-ink);
-  font: 600 11px/1.2 inherit;
+  font: 600 11px/1.2 var(--font-sans);
   text-align: center;
   cursor: pointer;
   touch-action: manipulation;
 }
 
-.stg-icon-opt:hover:not(:disabled) {
+.stg-icon-opt:hover:has(:enabled) {
   border-color: var(--stg-blue);
   background: var(--stg-blue-tint);
 }
 
-.stg-icon-opt[aria-checked="true"] {
+.stg-icon-opt:has(:checked) {
   border: 2px solid var(--stg-blue);
   background: var(--stg-blue-tint);
   color: var(--stg-blue);
 }
 
-.stg-icon-opt[aria-checked="true"]::after {
+.stg-icon-opt:has(:checked)::after {
   content: "✓";
   position: absolute;
   top: 5px;
@@ -524,7 +529,7 @@ body:not(.theme-glacier) .settings-dialog {
   width: 17px;
   height: 17px;
   border-radius: 999px;
-  background: var(--stg-blue);
+  background: var(--stg-button);
   color: #ffffff;
   font-size: 11px;
   font-weight: 700;
@@ -539,16 +544,24 @@ body:not(.theme-glacier) .settings-dialog {
   object-fit: contain;
 }
 
-.stg-icon-auto-glyph {
-  width: 36px;
-  height: 36px;
-  border-radius: 10px;
-  border: 1px dashed var(--stg-border-strong);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 13px;
-  color: var(--stg-blue);
+.stg-icon-opt input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.stg-icon-opt:has(:focus-visible) {
+  outline: 3px solid var(--stg-blue);
+  outline-offset: 2px;
+}
+
+.stg-icon-picker-head,
+.stg-host-line {
+  overflow-wrap: anywhere;
 }
 
 /* Add Device Override Box */
@@ -577,7 +590,7 @@ body:not(.theme-glacier) .settings-dialog {
   border: 0;
   background: transparent;
   color: var(--stg-ink-muted);
-  font: 600 12px/1.2 inherit;
+  font: 600 12px/1.2 var(--font-sans);
   padding: 4px 8px;
   border-radius: 8px;
   cursor: pointer;
@@ -615,7 +628,7 @@ body:not(.theme-glacier) .settings-dialog {
   border: 1px solid var(--stg-border);
   background: var(--stg-input-bg);
   color: var(--stg-ink);
-  font: 600 13.5px/1.2 inherit;
+  font: 600 13.5px/1.2 var(--font-sans);
   cursor: pointer;
   touch-action: manipulation;
   display: inline-flex;
@@ -631,8 +644,8 @@ body:not(.theme-glacier) .settings-dialog {
 }
 
 .stg-btn-primary {
-  background: var(--stg-blue);
-  border-color: var(--stg-blue);
+  background: var(--stg-button);
+  border-color: var(--stg-button);
   color: #ffffff;
   box-shadow: 0 6px 16px rgba(0, 102, 214, 0.24);
 }
@@ -734,6 +747,11 @@ body:not(.theme-glacier) .settings-dialog {
     padding: 12px;
   }
 
+  .stg-meta-bar,
+  .stg-host-line {
+    flex-wrap: wrap;
+  }
+
   .stg-row-main {
     grid-template-columns: 64px minmax(0, 1fr);
     gap: 12px;
@@ -764,6 +782,7 @@ body:not(.theme-glacier) .settings-dialog {
   }
 
   .stg-seg-btn {
+    padding-inline: 5px;
     flex: 1 1 50%;
     min-height: 40px;
     font-size: 14px;
@@ -796,6 +815,9 @@ body:not(.theme-glacier) .settings-dialog {
 }
 
 @media (max-width: 420px) {
+  .read-only-demo .top-status {
+    display: none;
+  }
   .topbar-right {
     gap: 6px;
   }

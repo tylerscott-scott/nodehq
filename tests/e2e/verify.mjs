@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { createServer } from "node:net";
 import { once } from "node:events";
 import path from "node:path";
+import { verifySettings, verifySettingsDemo } from "./settings.mjs";
 import { verifyLive, verifyReadOnly, verifyFeedback, verifyIdle } from "./regressions.mjs";
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
@@ -146,6 +147,7 @@ echo '{"BackendState":"Running","Self":{"HostName":"lab","OS":"linux","Online":t
       PATH: work + path.delimiter + process.env.PATH,
       HOME: work, TMPDIR: work, PYTHONPATH: ROOT, PYTHONDONTWRITEBYTECODE: "1",
       NODEHQ_HOST: "127.0.0.1",
+      NODEHQ_ALIASES: '{"managed":"Managed host"}',
       TAILSCALE_ALLOWED_USERS: mode === "live" ? "operator@example.test" : "",
       FILE_BROWSER_ROOT: shared, NODEHQ_DB_PATH: ":memory:", TERMINAL_MODE: "sandbox",
       NODEHQ_DEMO: mode === "live" ? "0" : "1",
@@ -171,7 +173,10 @@ echo '{"BackendState":"Running","Self":{"HostName":"lab","OS":"linux","Online":t
 
 const browser = await chromium.launch(launchOptions);
 try {
-  await withServer("live", url => verifyLive(browser, url, screenshot, assertNoHorizontalOverflow));
+  await withServer("live", async url => {
+    await verifyLive(browser, url, screenshot, assertNoHorizontalOverflow);
+    await verifySettings(browser, url, screenshot, assertNoHorizontalOverflow);
+  });
   await withServer("hosted", url => verifyReadOnly(browser, url));
   await withServer("demo", verifyDemo);
 } finally {
@@ -190,10 +195,10 @@ async function verifyDemo(BASE_URL) {
   await page.waitForFunction(() => document.querySelectorAll(".hw-card").length === 6);
   const title = await page.title();
   assert.equal(await page.textContent("#mode-label"), "Demo");
-  assert.ok(await page.locator("#mode-dot.dot-amber").count());
-  assert.ok(await page.locator("#tailnet-dot.dot-amber").count());
+  assert.ok(await page.locator("#mode-dot.dot-sky").count());
+  assert.ok(await page.locator("#tailnet-dot.dot-sky").count());
   assert.ok(title.includes("NodeHQ"), `Expected NodeHQ title, got ${title}`);
-  assert.ok((await page.textContent("#fleet-grid")).includes("Alienware R7"));
+  assert.ok((await page.textContent("#fleet-grid")).includes("Alienware PC"));
   assert.ok((await page.textContent("#fleet-grid")).includes("Mac Studio"));
   assert.ok((await page.textContent("#fleet-grid")).includes("Workstation PC"));
   assert.ok((await page.textContent("#fleet-grid")).includes("iPhone 17 Pro"));
@@ -205,6 +210,7 @@ async function verifyDemo(BASE_URL) {
   assert.equal(await logo.evaluate(img => img.naturalWidth), 192);
   await screenshot(page, "v2-connections-home-1440x900.png");
   await screenshot(page, "v21-library-1440x900.png");
+  await verifySettingsDemo(page);
   await verifyQR(page, "glacier");
   assert.equal(await page.getAttribute("#fleet-grid", "data-view"), "library");
   assert.ok(await page.locator("#jobs-strip").isVisible());

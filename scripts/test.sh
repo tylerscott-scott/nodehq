@@ -17,6 +17,8 @@ fi
 "$python" -m pytest -q
 
 node --check nodehq/static/app.js
+node --check nodehq/static/settings-sheet.js
+node --check tests/e2e/settings.mjs
 node --check nodehq/static/clipboard.js
 node --check nodehq/static/transfers.js
 node --check nodehq/static/sha256.js

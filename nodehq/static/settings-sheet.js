@@ -2,6 +2,8 @@
 
 const SETTINGS_API = "/api/settings/devices";
 const FALLBACK_ICON_URL = "/static/devices/mini-pc.png";
+const REQUEST_TIMEOUT_MS = 15000;
+const reservedTier = (name) => ["primary", "secondary", "other"].includes(name.trim().toLowerCase());
 const MAX_ALIAS_LEN = 64;
 const MAX_GROUP_LEN = 32;
 const KEY_RE = /^[a-z0-9](?:[a-z0-9._-]{0,126}[a-z0-9])?$/;
@@ -39,7 +41,7 @@ function iconUrlFor(iconsCatalog, iconKey, fallbackUrl) {
 function iconLabelFor(iconsCatalog, iconKey, effectiveKey) {
   const target = iconKey || effectiveKey;
   const match = iconsCatalog.find((item) => item.key === target);
-  if (!iconKey) return match ? "Auto · " + match.label : "Auto";
+  if (!iconKey) return "Auto · " + (match?.label || effectiveKey);
   return match ? match.label : iconKey;
 }
 
@@ -65,7 +67,9 @@ export function initSettingsSheet({ state, apiFetch, apiUrl, showDeckToast, onSa
   let serverData = null;
   let draftRows = [];
   let iconsCatalog = [];
-  let expandedPickerKey = null;
+  let closePicker = null;
+  let generation = 0;
+  let request = null;
   let saving = false;
   let loading = false;
 
@@ -85,9 +89,11 @@ export function initSettingsSheet({ state, apiFetch, apiUrl, showDeckToast, onSa
 
   function cloneRowsFromServer(data) {
     return (data.devices || []).map((dev) => {
-      const customGroup = (data.groups && data.groups[dev.key]) || "";
-      const isSecondary = customGroup.toLowerCase() === "secondary" || customGroup.toLowerCase() === "other" || !dev.primary;
-      const customTag = customGroup && !["primary", "secondary", "other"].includes(customGroup.toLowerCase()) ? customGroup : "";
+      const keys = dev.override_keys?.length ? dev.override_keys : [dev.key];
+      const groupKey = keys.find(key => Object.hasOwn(data.groups || {}, key));
+      const group = groupKey && typeof data.groups[groupKey] === "string" ? data.groups[groupKey] : "";
+      const groupTag = reservedTier(group) ? "" : group;
+      const tier = dev.primary || dev.is_self ? "primary" : "secondary";
       return {
         key: dev.key,
         id: dev.id,
@@ -96,72 +102,88 @@ export function initSettingsSheet({ state, apiFetch, apiUrl, showDeckToast, onSa
         name: dev.name || dev.key,
         alias: dev.alias || "",
         icon: dev.icon || "",
-        effectiveIcon: dev.effective_icon || "linux",
-        defaultImage: dev.image || FALLBACK_ICON_URL,
+        aliasReadOnly: Boolean(dev.alias_read_only),
+        automaticIcon: dev.automatic_icon || "linux",
+        automaticImage: dev.automatic_image || FALLBACK_ICON_URL,
+        currentImage: dev.image,
+        keys,
+        initial: { alias: dev.alias || "", icon: dev.icon || "", tier, groupTag },
         os: dev.os || "",
         status: dev.status || "unknown",
         isSelf: Boolean(dev.is_self),
         lanDevice: Boolean(dev.lan_device),
         isOverrideOnly: dev.status === "saved_override",
-        tier: isSecondary && !dev.is_self ? "secondary" : "primary",
-        groupTag: customTag,
-        initialPrimary: Boolean(dev.primary),
+        tier,
+        selectedTier: tier,
+        groupTag,
       };
     });
   }
 
   function validateRow(row) {
     const errors = {};
-    if (row.alias) {
+    if (row.alias && !row.aliasReadOnly && row.alias !== row.initial?.alias) {
       if (hasControlChars(row.alias)) errors.alias = "Display name cannot include control characters.";
       else if (row.alias.trim().length > MAX_ALIAS_LEN) errors.alias = `Max ${MAX_ALIAS_LEN} characters.`;
     }
-    if (row.groupTag) {
-      if (hasControlChars(row.groupTag)) errors.groupTag = "Group name cannot include control characters.";
+    if (row.groupTag && row.groupTag !== row.initial?.groupTag) {
+      if (reservedTier(row.groupTag)) errors.groupTag = "Use the Group buttons for a tier. Choose a different custom name.";
+      else if (hasControlChars(row.groupTag)) errors.groupTag = "Group name cannot include control characters.";
       else if (row.groupTag.trim().length > MAX_GROUP_LEN) errors.groupTag = `Max ${MAX_GROUP_LEN} characters.`;
     }
-    if (row.icon && !iconsCatalog.some((item) => item.key === row.icon)) {
+    if (row.icon && row.icon !== row.initial?.icon && !iconsCatalog.some((item) => item.key === row.icon)) {
       errors.icon = "Choose one of the shipped device icons.";
     }
     return errors;
   }
 
   function hasValidationErrors() {
-    return draftRows.some((row) => Object.keys(validateRow(row)).length > 0);
+    return draftRows.some(row => Object.keys(validateRow(row)).length > 0 ||
+      (!row.initial && !row.alias.trim() && !row.icon && !row.tier));
   }
 
   function buildPayload() {
-    const aliases = {};
-    const icons = {};
-    const primary = [];
-    const groups = {};
-
+    // Start with the exact stored sections. Discovery can infer hundreds of
+    // tiers, and a single row can have overrides under several identifiers.
+    const aliases = { __proto__: null, ...serverData.aliases };
+    const icons = { __proto__: null, ...serverData.icons };
+    const groups = { __proto__: null, ...serverData.groups };
+    const primary = new Set(serverData.primary);
+    const remaining = new Set(draftRows.filter(row => row.initial).map(row => row.key));
+    for (const dev of serverData.devices) {
+      if (remaining.has(dev.key)) continue;
+      delete aliases[dev.key];
+      delete icons[dev.key];
+      delete groups[dev.key];
+      primary.delete(dev.key);
+    }
     for (const row of draftRows) {
-      const alias = row.alias.trim();
-      const tag = row.groupTag.trim();
-      if (alias) aliases[row.key] = alias;
-      if (row.icon) icons[row.key] = row.icon;
-      if (row.tier === "primary") {
-        if (!row.isSelf) primary.push(row.key);
-        if (tag) groups[row.key] = tag;
-      } else if (!row.isSelf) {
-        groups[row.key] = "Secondary";
-      } else if (tag) {
-        groups[row.key] = tag;
+      if (!row.aliasReadOnly && row.alias !== row.initial?.alias) {
+        for (const key of row.keys) delete aliases[key];
+        if (row.alias.trim()) aliases[row.key] = row.alias.trim();
+      }
+      if (row.icon !== row.initial?.icon) {
+        for (const key of row.keys) delete icons[key];
+        if (row.icon) icons[row.key] = row.icon;
+      }
+      if (row.tier && (row.tier !== row.initial?.tier || row.groupTag.trim() !== (row.initial?.groupTag || ""))) {
+        for (const key of row.keys) {
+          primary.delete(key);
+          delete groups[key];
+        }
+        if (row.tier === "secondary") groups[row.key] = "Secondary";
+        else {
+          if (!row.isSelf) primary.add(row.key);
+          if (row.groupTag.trim()) groups[row.key] = row.groupTag.trim();
+        }
       }
     }
-    return { aliases, icons, primary, groups };
+    return { revision: serverData.revision, aliases, icons, primary: [...primary], groups };
   }
 
   function isDirty() {
-    if (!serverData) return false;
-    const baseline = cloneRowsFromServer(serverData);
-    if (baseline.length !== draftRows.length) return true;
-    return draftRows.some((row, i) => {
-      const b = baseline[i];
-      return row.key !== b.key || row.alias !== b.alias || row.icon !== b.icon ||
-        row.tier !== b.tier || row.groupTag !== b.groupTag;
-    });
+    return serverData && (serverData.devices.length !== draftRows.length ||
+      draftRows.some(row => !row.initial || Object.keys(row.initial).some(k => row[k] !== row.initial[k])));
   }
 
   function syncActionButtons() {
@@ -169,17 +191,20 @@ export function initSettingsSheet({ state, apiFetch, apiUrl, showDeckToast, onSa
     const invalid = hasValidationErrors();
     const dirty = isDirty();
 
+    listEl.disabled = saving || readOnly || loading;
+    closeBtn.disabled = cancelBtn.disabled = saving;
     demoBanner.hidden = !readOnly;
     addBox.hidden = readOnly || loading || !serverData;
     addInput.disabled = readOnly || saving;
     addBtn.disabled = readOnly || saving;
 
     resetBtn.disabled = readOnly || saving || loading || !dirty;
-    saveBtn.disabled = readOnly || saving || loading || !serverData || invalid;
+    saveBtn.disabled = readOnly || saving || loading || !dirty || invalid;
     saveBtn.textContent = saving ? "Saving…" : "Save Changes";
   }
 
   function renderRows() {
+    closePicker = null;
     listEl.replaceChildren();
     const readOnly = isReadOnly();
 
@@ -202,19 +227,66 @@ export function initSettingsSheet({ state, apiFetch, apiUrl, showDeckToast, onSa
       thumbBtn.type = "button";
       thumbBtn.disabled = readOnly || saving;
       thumbBtn.setAttribute("aria-label", "Choose icon for " + (row.alias || row.name));
-      thumbBtn.setAttribute("aria-expanded", String(expandedPickerKey === row.key));
+      thumbBtn.setAttribute("aria-expanded", "false");
       const thumbImg = document.createElement("img");
       thumbImg.className = "stg-thumb-img";
-      thumbImg.src = iconUrlFor(iconsCatalog, row.icon, row.defaultImage);
+      thumbImg.src = iconUrlFor(iconsCatalog, row.icon, row.icon ? row.currentImage : row.automaticImage);
       thumbImg.alt = "";
       thumbBtn.append(thumbImg);
 
-      const toggleIconBtn = el("button", "stg-icon-toggle", expandedPickerKey === row.key ? "Hide icons" : "Change icon");
+      const toggleIconBtn = el("button", "stg-icon-toggle", "Change icon");
       toggleIconBtn.type = "button";
       toggleIconBtn.disabled = readOnly || saving;
+      toggleIconBtn.setAttribute("aria-expanded", "false");
       const togglePicker = () => {
-        expandedPickerKey = expandedPickerKey === row.key ? null : row.key;
-        renderRows();
+        const wasOpen = thumbBtn.getAttribute("aria-expanded") === "true";
+        closePicker?.();
+        if (wasOpen) return;
+        const picker = el("div", "stg-icon-picker");
+        const heading = el("div", "stg-icon-picker-head");
+        const grid = el("div", "stg-icon-grid");
+        grid.setAttribute("role", "radiogroup");
+        grid.setAttribute("aria-label", "Icon choices for " + row.key);
+        const refresh = () => {
+          thumbImg.src = iconUrlFor(iconsCatalog, row.icon, row.icon ? row.currentImage : row.automaticImage);
+          heading.textContent = "Hardware icon · " + iconLabelFor(iconsCatalog, row.icon, row.automaticIcon);
+        };
+        const choices = [{ key: "", label: "Auto", url: row.automaticImage }, ...iconsCatalog];
+        if (row.initial?.icon && !iconsCatalog.some(item => item.key === row.initial.icon)) {
+          choices.push({ key: row.initial.icon, label: "Custom", url: row.currentImage });
+        }
+        for (const item of choices) {
+          const label = el("label", "stg-icon-opt");
+          const radio = document.createElement("input");
+          radio.type = "radio";
+          radio.name = "icon-" + row.key;
+          radio.value = item.key;
+          radio.checked = row.icon === item.key;
+          radio.addEventListener("change", () => {
+            row.icon = radio.value;
+            refresh();
+            syncActionButtons();
+          });
+          const image = document.createElement("img");
+          image.src = item.url;
+          image.alt = "";
+          label.append(radio, image, el("span", "", item.label));
+          grid.append(label);
+        }
+        refresh();
+        picker.append(heading, grid);
+        card.append(picker);
+        const setExpanded = (open) => {
+          for (const button of [thumbBtn, toggleIconBtn]) button.setAttribute("aria-expanded", String(open));
+          toggleIconBtn.textContent = open ? "Hide icons" : "Change icon";
+        };
+        setExpanded(true);
+        closePicker = () => {
+          picker.remove();
+          setExpanded(false);
+          closePicker = null;
+        };
+        grid.querySelector(":checked").focus();
       };
       thumbBtn.addEventListener("click", togglePicker);
       toggleIconBtn.addEventListener("click", togglePicker);
@@ -231,17 +303,17 @@ export function initSettingsSheet({ state, apiFetch, apiUrl, showDeckToast, onSa
       metaBar.append(hostLine);
 
       const badges = el("div", "stg-host-line");
+      if (!row.initial) badges.append(el("span", "stg-label", "Enter a name or choose an icon or group."));
       if (row.isSelf) badges.append(el("span", "stg-badge", "This Host"));
       else if (row.lanDevice) badges.append(el("span", "stg-badge", "LAN Device"));
       else if (row.isOverrideOnly) {
-        badges.append(el("span", "stg-badge", "Saved Override"));
-        if (!readOnly) {
+        if (row.initial) badges.append(el("span", "stg-badge", "Saved Override"));
+        if (!readOnly && !row.aliasReadOnly) {
           const removeBtn = el("button", "stg-remove-btn", "Remove");
           removeBtn.type = "button";
           removeBtn.disabled = saving;
           removeBtn.addEventListener("click", () => {
             draftRows = draftRows.filter((item) => item.key !== row.key);
-            if (expandedPickerKey === row.key) expandedPickerKey = null;
             renderRows();
           });
           badges.append(removeBtn);
@@ -261,6 +333,8 @@ export function initSettingsSheet({ state, apiFetch, apiUrl, showDeckToast, onSa
       nameInput.placeholder = row.defaultName || row.key;
       nameInput.maxLength = MAX_ALIAS_LEN + 8;
       nameInput.disabled = readOnly || saving;
+      nameInput.readOnly = Boolean(row.aliasReadOnly);
+      if (row.aliasReadOnly) nameField.append(el("span", "stg-label", "Set by NODEHQ_ALIASES"));
       nameInput.setAttribute("aria-label", "Display name for " + row.key);
       const nameErr = el("p", "stg-field-error", errors.alias || "");
       nameErr.hidden = !errors.alias;
@@ -294,19 +368,14 @@ export function initSettingsSheet({ state, apiFetch, apiUrl, showDeckToast, onSa
       if (row.isSelf) secondaryBtn.title = "This host stays in the Primary group";
 
       primaryBtn.addEventListener("click", () => {
-        row.tier = "primary";
-        primaryBtn.setAttribute("aria-pressed", "true");
-        secondaryBtn.setAttribute("aria-pressed", "false");
-        syncActionButtons();
+        row.selectedTier = "primary";
+        updateGroup();
       });
       secondaryBtn.addEventListener("click", () => {
         if (row.isSelf) return;
-        row.tier = "secondary";
-        row.groupTag = "";
-        groupInput.value = "";
-        primaryBtn.setAttribute("aria-pressed", "false");
-        secondaryBtn.setAttribute("aria-pressed", "true");
-        syncActionButtons();
+        groupInput.value = row.groupTag = "";
+        row.selectedTier = "secondary";
+        updateGroup();
       });
       segment.append(primaryBtn, secondaryBtn);
       tierField.append(segment);
@@ -324,19 +393,23 @@ export function initSettingsSheet({ state, apiFetch, apiUrl, showDeckToast, onSa
       groupInput.setAttribute("aria-label", "Custom group label for " + row.key);
       const groupErr = el("p", "stg-field-error", errors.groupTag || "");
       groupErr.hidden = !errors.groupTag;
-      groupInput.addEventListener("input", () => {
-        row.groupTag = groupInput.value;
-        if (row.groupTag.trim() && row.tier === "secondary") {
-          row.tier = "primary";
-          primaryBtn.setAttribute("aria-pressed", "true");
-          secondaryBtn.setAttribute("aria-pressed", "false");
-        }
+      function updateGroup() {
+        const tag = row.groupTag.trim();
+        const tier = tag && !reservedTier(tag) ? "primary" : row.selectedTier;
+        row.tier = tier;
+        primaryBtn.setAttribute("aria-pressed", String(tier === "primary"));
+        secondaryBtn.setAttribute("aria-pressed", String(tier === "secondary"));
         const rowErrs = validateRow(row);
         groupInput.classList.toggle("stg-input-invalid", Boolean(rowErrs.groupTag));
+        groupInput.setAttribute("aria-invalid", String(Boolean(rowErrs.groupTag)));
         groupErr.textContent = rowErrs.groupTag || "";
         groupErr.hidden = !rowErrs.groupTag;
         card.classList.toggle("stg-row-invalid", Object.keys(rowErrs).length > 0);
         syncActionButtons();
+      }
+      groupInput.addEventListener("input", () => {
+        row.groupTag = groupInput.value;
+        updateGroup();
       });
       groupField.append(groupInput, groupErr);
 
@@ -345,117 +418,78 @@ export function initSettingsSheet({ state, apiFetch, apiUrl, showDeckToast, onSa
       main.append(thumbCol, fields);
       card.append(main);
 
-      // Expandable visual hardware icon picker
-      if (expandedPickerKey === row.key && !readOnly) {
-        const picker = el("div", "stg-icon-picker");
-        const pickerHead = el("div", "stg-icon-picker-head");
-        pickerHead.append(
-          el("span", "", "Select hardware icon · " + iconLabelFor(iconsCatalog, row.icon, row.effectiveIcon)),
-        );
-        const iconGrid = el("div", "stg-icon-grid");
-        iconGrid.setAttribute("role", "radiogroup");
-        iconGrid.setAttribute("aria-label", "Icon choices for " + row.key);
-
-        // Auto option
-        const autoBtn = el("button", "stg-icon-opt");
-        autoBtn.type = "button";
-        autoBtn.setAttribute("role", "radio");
-        autoBtn.setAttribute("aria-checked", String(!row.icon));
-        autoBtn.append(el("span", "stg-icon-auto-glyph", "Auto"), el("span", "", "Auto"));
-        autoBtn.addEventListener("click", () => {
-          row.icon = "";
-          renderRows();
-        });
-        iconGrid.append(autoBtn);
-
-        for (const item of iconsCatalog) {
-          const opt = el("button", "stg-icon-opt");
-          opt.type = "button";
-          opt.setAttribute("role", "radio");
-          opt.setAttribute("aria-checked", String(row.icon === item.key));
-          const img = document.createElement("img");
-          img.src = item.url;
-          img.alt = "";
-          opt.append(img, el("span", "", item.label));
-          opt.addEventListener("click", () => {
-            row.icon = item.key;
-            renderRows();
-          });
-          iconGrid.append(opt);
-        }
-
-        picker.append(pickerHead, iconGrid);
-        card.append(picker);
-      }
-
       listEl.append(card);
     }
 
     syncActionButtons();
   }
 
-  async function loadSettings() {
-    loading = true;
-    setError("");
-    loadingEl.hidden = false;
-    listEl.replaceChildren();
-    syncActionButtons();
-    try {
-      const res = await apiFetch(apiUrl(SETTINGS_API));
-      if (!res.ok) {
-        const errBody = await res.json().catch(() => ({}));
-        throw new Error(errBody.detail || "Could not load device settings.");
-      }
-      const data = await res.json();
-      serverData = data;
-      iconsCatalog = Array.isArray(data.available_icons) ? data.available_icons : [];
-      draftRows = cloneRowsFromServer(data);
-      expandedPickerKey = null;
-      renderRows();
-    } catch (err) {
-      serverData = null;
-      draftRows = [];
-      setError(err?.message || "Could not load device settings.");
-    } finally {
-      loading = false;
-      loadingEl.hidden = true;
-      syncActionButtons();
-    }
+  function cancelRequest() {
+    generation++;
+    request?.abort();
+    request = null;
+    saving = loading = false;
   }
 
-  async function saveSettings() {
-    if (isReadOnly() || saving || hasValidationErrors()) return;
-    saving = true;
+  async function sendRequest(save = false) {
+    cancelRequest();
+    const current = generation;
+    const controller = new AbortController();
+    request = controller;
+    const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    saving = save;
+    loading = !save;
     setError("");
+    loadingEl.hidden = save;
+    if (!save) {
+      serverData = closePicker = null;
+      draftRows = [];
+      listEl.replaceChildren();
+    }
     syncActionButtons();
     try {
-      const payload = buildPayload();
-      const res = await apiFetch(apiUrl(SETTINGS_API), {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.detail || "Could not save device settings.");
+      const options = { signal: controller.signal };
+      if (save) {
+        options.method = "PUT";
+        options.headers = { "Content-Type": "application/json" };
+        options.body = JSON.stringify(buildPayload());
       }
-      serverData = data;
-      iconsCatalog = Array.isArray(data.available_icons) ? data.available_icons : iconsCatalog;
-      draftRows = cloneRowsFromServer(data);
-      expandedPickerKey = null;
-      showDeckToast("Device settings saved");
-      dialog.close();
-      if (typeof onSaved === "function") await onSaved();
+      const res = await apiFetch(apiUrl(SETTINGS_API), options);
+      const data = await res.json();
+      if (current !== generation || !dialog.open) return;
+      controller.signal.throwIfAborted();
+      if (!res.ok) throw new Error(data.detail || "Device settings request failed.");
+      if (save) {
+        saving = false;
+        syncActionButtons();
+        showDeckToast("Device settings saved");
+        dialog.close();
+        await onSaved?.();
+      } else {
+        serverData = data;
+        iconsCatalog = data.available_icons;
+        draftRows = cloneRowsFromServer(data);
+        renderRows();
+      }
     } catch (err) {
-      setError(err?.message || "Could not save device settings.");
+      if (current !== generation || !dialog.open) return;
+      setError(controller.signal.aborted
+        ? "Request timed out. Reopen Device Settings to check the latest changes."
+        : err.message || "Device settings request failed.");
+      body.scrollTop = 0;
     } finally {
-      saving = false;
-      syncActionButtons();
+      clearTimeout(timeout);
+      if (current === generation) {
+        request = null;
+        saving = loading = false;
+        loadingEl.hidden = true;
+        syncActionButtons();
+      }
     }
   }
 
   function addCustomHostname() {
-    if (isReadOnly() || saving) return;
+    if (isReadOnly() || saving || loading || !serverData) return;
     const raw = addInput.value.trim().toLowerCase();
     addError.hidden = true;
     addError.textContent = "";
@@ -464,7 +498,7 @@ export function initSettingsSheet({ state, apiFetch, apiUrl, showDeckToast, onSa
       addError.hidden = false;
       return;
     }
-    if (draftRows.some((r) => r.key === raw)) {
+    if (draftRows.some((r) => r.key === raw || r.keys.includes(raw))) {
       addError.textContent = "That device is already in the list.";
       addError.hidden = false;
       return;
@@ -477,16 +511,17 @@ export function initSettingsSheet({ state, apiFetch, apiUrl, showDeckToast, onSa
       name: raw,
       alias: "",
       icon: "",
-      effectiveIcon: "linux",
-      defaultImage: FALLBACK_ICON_URL,
+      keys: [raw],
+      automaticIcon: "linux",
+      automaticImage: FALLBACK_ICON_URL,
       os: "Saved override",
       status: "saved_override",
       isSelf: false,
       lanDevice: false,
       isOverrideOnly: true,
-      tier: "primary",
+      tier: "",
+      selectedTier: "",
       groupTag: "",
-      initialPrimary: true,
     });
     addInput.value = "";
     renderRows();
@@ -495,14 +530,17 @@ export function initSettingsSheet({ state, apiFetch, apiUrl, showDeckToast, onSa
   }
 
   function openSheet() {
-    if (!dialog.open) dialog.showModal();
+    if (dialog.open || saving) return;
+    dialog.showModal();
     body.scrollTop = 0;
     addInput.value = "";
     addError.hidden = true;
-    loadSettings();
+    sendRequest();
   }
 
   function closeSheet() {
+    if (saving) return;
+    cancelRequest();
     if (dialog.open) dialog.close();
   }
 
@@ -512,11 +550,14 @@ export function initSettingsSheet({ state, apiFetch, apiUrl, showDeckToast, onSa
   resetBtn.addEventListener("click", () => {
     if (!serverData || saving) return;
     draftRows = cloneRowsFromServer(serverData);
-    expandedPickerKey = null;
     setError("");
+    addInput.value = "";
+    addError.hidden = true;
     renderRows();
   });
-  saveBtn.addEventListener("click", saveSettings);
+  saveBtn.addEventListener("click", () => {
+    if (!isReadOnly() && !saving && !loading && isDirty() && !hasValidationErrors()) sendRequest(true);
+  });
   addBtn.addEventListener("click", addCustomHostname);
   addInput.addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
@@ -527,8 +568,14 @@ export function initSettingsSheet({ state, apiFetch, apiUrl, showDeckToast, onSa
   dialog.addEventListener("click", (e) => {
     if (e.target === dialog && !saving) closeSheet();
   });
+  dialog.addEventListener("cancel", (event) => {
+    event.preventDefault();
+    closeSheet();
+  });
   dialog.addEventListener("close", () => {
-    expandedPickerKey = null;
+    if (dialog.open) return;
+    cancelRequest();
+    closePicker = null;
     openBtn.focus({ preventScroll: true });
   });
 

@@ -81,6 +81,7 @@ async function apiFetch(url, options) {
     }
     return res;
   } catch (error) {
+    if (options?.signal?.aborted) throw error;
     setRequestError(path, "Connection failed. Check that NodeHQ is running and your device is connected, then reload.");
     throw error;
   }
@@ -108,7 +109,7 @@ function syncDemoUI() {
     [...requestErrors.values()].some(message => message.startsWith("Access denied"));
   const active = lastFleet?.tailnet && lastFleet.tailnet !== "unavailable" &&
     lastFleet.devices?.some(device => device.is_self && device.status === "online");
-  const dot = disconnected ? "dot-gray" : state.demo ? "dot-amber" : active ? "dot-green" : "dot-gray";
+  const dot = disconnected ? "dot-gray" : state.demo ? "dot-sky" : active ? "dot-green" : "dot-gray";
   const label = disconnected ? "Disconnected" : state.readOnly ? "Read-only demo" : state.demo ? "Demo" : "Live";
   const detail = disconnected ? "Disconnected" : state.readOnly ? "Public read-only sample fleet" : state.demo ? "Simulated tailnet" :
     active ? "Tailscale active" : "Tailscale unavailable";
@@ -148,22 +149,22 @@ function chartPalette() {
   return {
     line: "#6ee7b7",
     fill: "#6ee7b7",
-    dotStroke: "#1b1428",
+    dotStroke: "#101e34",
     grid: "rgba(255,255,255,0.12)",
     axis: "rgba(255,255,255,0.55)",
     waiting: "rgba(255,255,255,0.6)",
-    baseline: "#fcd34d",
-    baselineText: "#fef3c7",
+    baseline: "#83d5ff",
+    baselineText: "#d9efff",
     direct: "#6ee7b7",
-    relay: "#fcd34d",
-    labelBg: "rgba(16,12,28,0.82)",
+    relay: "#83d5ff",
+    labelBg: "rgba(12,16,28,0.82)",
     labelText: "#fff",
     unlinked: "rgba(255,255,255,0.25)",
     nodeFill: "rgba(255,255,255,0.14)",
     nodeText: "#fff",
     nodeSub: "rgba(255,255,255,0.65)",
     online: "#4ade80",
-    idle: "#fbbf24",
+    idle: "#5ac8fa",
     offline: "#9ca3af",
   };
 }
@@ -219,7 +220,7 @@ function switchTab(tabName) {
 /* ---------- CONNECTIONS HOME (Apple Liquid Glass Squircle Cards) ---------- */
 function dotClassFor(status) {
   if (status === "online") return "dot-green";
-  if (status === "idle" || status === "degraded") return "dot-amber";
+  if (status === "idle" || status === "degraded") return "dot-sky";
   return "dot-gray";
 }
 
@@ -279,6 +280,13 @@ function actionButtons(d) {
   return html + "</div>";
 }
 
+function fleetSpec(device) {
+  const group = device.group;
+  const label = group && !/^(primary|secondary|other)$/i.test(group)
+    ? '<span class="hw-group">' + escapeHtml(group) + '</span>' : "";
+  return label + escapeHtml(device.role || device.os);
+}
+
 function libraryCard(d, starred) {
   const dotCls = dotClassFor(d.status);
   const statusTxt = d.status_label || d.status || "Offline";
@@ -297,7 +305,7 @@ function libraryCard(d, starred) {
     "</div>" +
     '<div class="hw-card-bottom">' +
     '<h2 class="hw-name">' + escapeHtml(d.name) + "</h2>" +
-    '<div class="hw-spec">' + escapeHtml(d.role || d.os) + "</div>" +
+    '<div class="hw-spec">' + fleetSpec(d) + "</div>" +
     '<div class="hw-footer"><span>' + escapeHtml(d.footer || d.ip) + "</span>" + wakeBtn + "</div>" +
     "</div>" +
     "</article>"
@@ -316,7 +324,7 @@ function liveCard(d, starred) {
     '<div class="hw-live-head">' +
     '<img class="hw-img hw-img-sm" src="' + escapeHtml(safeUrl(d.image, "/static/devices/mini-pc.png")) + '" alt="" />' +
     '<div><h2 class="hw-name">' + escapeHtml(d.name) + "</h2>" +
-    '<div class="hw-spec">' + escapeHtml(d.role || d.os) + "</div></div>" +
+    '<div class="hw-spec">' + fleetSpec(d) + "</div></div>" +
     "</div>" +
     '<div class="hw-metrics">' +
     '<div><span>CPU</span><strong>' + escapeHtml(m.cpu) + '</strong><i style="width:' + Math.min(100, m.cpuN) + '%"></i></div>' +
@@ -338,7 +346,7 @@ function compactRow(d, starred) {
     '<article class="glass-card hw-row" data-device-id="' + escapeHtml(d.id) + '">' +
     '<span class="status-dot ' + dotCls + '"></span>' +
     '<strong class="hw-name">' + escapeHtml(d.name) + "</strong>" +
-    '<span class="hw-spec">' + escapeHtml(d.role || d.os) + "</span>" +
+    '<span class="hw-spec">' + fleetSpec(d) + "</span>" +
     '<span class="hw-row-metric mono">' + escapeHtml(m.ping) + "</span>" +
     '<span class="hw-top-actions">' + qrButton(d) + starButton(d, starred) + "</span>" +
     actionButtons(d) +
@@ -646,7 +654,7 @@ function renderLocalAI(data) {
 
   // Full Local AI View
   qs("local-ai-source-badge").textContent = isDemo ? "DEMO" : "LIVE";
-  qs("local-ai-source-badge").className = "glass-badge " + (isDemo ? "badge-amber" : "badge-mint");
+  qs("local-ai-source-badge").className = "glass-badge " + (isDemo ? "badge-sky" : "badge-mint");
   qs("local-ai-status-badge").classList.toggle("badge-mint", Boolean(data.reachable));
   qs("local-ai-status-badge").textContent = data.reachable ? "Healthy" : "Unreachable";
   qs("local-ai-model-name").textContent = model.name || "No active model";
@@ -1034,7 +1042,7 @@ function renderTopology(data) {
       const target = nodeMap.get(l.to);
       return (
         '<div class="list-row"><div class="card-head-row">' +
-        '<span><strong>' + escapeHtml(target ? target.label : l.to) + '</strong> <span class="glass-badge ' + (l.transport === "DIRECT" ? "badge-mint" : "badge-amber") + '">' + escapeHtml(l.transport === "DERP" ? "Relay" + (l.relay ? " " + l.relay : "") : l.transport) + "</span></span>" +
+        '<span><strong>' + escapeHtml(target ? target.label : l.to) + '</strong> <span class="glass-badge ' + (l.transport === "DIRECT" ? "badge-mint" : "badge-sky") + '">' + escapeHtml(l.transport === "DERP" ? "Relay" + (l.relay ? " " + l.relay : "") : l.transport) + "</span></span>" +
         '<span class="mono">' + escapeHtml(pingText(l)) + "</span></div>" +
         '<svg width="100" height="22" viewBox="0 0 100 22"><polyline fill="none" stroke="' + chartPalette().line + '" stroke-width="1.8" points="' + pts + '"/></svg></div>'
       );

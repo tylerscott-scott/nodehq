@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -22,7 +23,8 @@ ICON_FILES = {
     "shared": "shared-device.svg",
     "ai": "ai-node.svg",
 }
-_SAFE_IMAGE = re.compile(r"^[A-Za-z0-9._-]+\.(png|svg|jpg|jpeg|webp)$")
+DEVICE_KEY = re.compile(r"^[a-z0-9](?:[a-z0-9._-]{0,126}[a-z0-9])?$")
+SAFE_IMAGE = re.compile(r"^[A-Za-z0-9._-]+\.(png|svg|jpg|jpeg|webp)$")
 
 
 # ---------------------------------------------------------------------------
@@ -39,39 +41,19 @@ def _json_env(name: str) -> Any:
         return None
 
 
-def _aliases() -> dict[str, str]:
-    """Friendly display names keyed by hostname (case-insensitive)."""
-    aliases: dict[str, str] = {}
-    for source in (_local_config().get("aliases"), _json_env("NODEHQ_ALIASES")):
-        if isinstance(source, dict):
-            aliases.update({str(k).strip().lower(): str(v).strip() for k, v in source.items() if str(v).strip()})
-    return aliases
-
-
-def _icons() -> dict[str, str]:
-    icons = _local_config().get("icons")
-    if not isinstance(icons, dict):
+def _mapping(raw: Any) -> dict[str, str]:
+    if not isinstance(raw, dict):
         return {}
-    return {str(k).strip().lower(): str(v).strip() for k, v in icons.items() if str(v).strip()}
+    return {str(k).strip().lower(): v.strip() for k, v in raw.items() if isinstance(v, str) and v.strip()}
 
 
-def _primary_markers() -> tuple[str, ...]:
-    markers = _local_config().get("primary")
-    if not isinstance(markers, list):
-        return ()
-    return tuple(str(m).strip().lower() for m in markers if str(m).strip())
+def environment_aliases() -> dict[str, str]:
+    return _mapping(_json_env("NODEHQ_ALIASES"))
 
 
-def _groups() -> dict[str, str]:
-    groups = _local_config().get("groups")
-    if not isinstance(groups, dict):
-        return {}
-    return {str(k).strip().lower(): str(v).strip() for k, v in groups.items() if str(v).strip()}
-
-
-def _lan_devices() -> list[dict[str, Any]]:
-    """Optional non-Tailscale LAN devices to show as 'Not joined' until a matching host joins."""
-    raw = _local_config().get("lan_devices")
+def _lan_devices(config: dict[str, Any]) -> list[dict[str, Any]]:
+    """Optional non-Tailscale LAN devices to show until a matching host joins."""
+    raw = config.get("lan_devices")
     if not isinstance(raw, list):
         return []
     out: list[dict[str, Any]] = []
@@ -102,9 +84,9 @@ def _lan_devices() -> list[dict[str, Any]]:
 
 
 def _icon_path(icon: str) -> str:
-    if icon in ICON_FILES:
-        return DEVICE_DIR + ICON_FILES[icon]
-    if _SAFE_IMAGE.match(icon):
+    if icon.lower() in ICON_FILES:
+        return DEVICE_DIR + ICON_FILES[icon.lower()]
+    if SAFE_IMAGE.fullmatch(icon):
         return DEVICE_DIR + icon
     return DEVICE_DIR + ICON_FILES["linux"]
 
@@ -119,9 +101,13 @@ def _lookup(mapping: dict[str, str], *keys: str) -> str | None:
 def friendly_peer_name(hostname: str, os_name: str, dns_name: str = "", device_id: str = "") -> str:
     """Display name for a tailnet peer: local alias first, then generic cleanup."""
     dns_short = (dns_name or "").split(".")[0]
-    alias = _lookup(_aliases(), hostname, dns_name, dns_short, device_id)
-    if alias:
-        return alias
+    keys = (hostname, dns_name, dns_short, device_id)
+    return (_lookup(environment_aliases(), *keys)
+            or _lookup(_mapping(_local_config().get("aliases")), *keys)
+            or _default_name(hostname, os_name, dns_short))
+
+
+def _default_name(hostname: str, os_name: str, dns_short: str) -> str:
     low_host = (hostname or "").strip().lower()
     os_low = (os_name or "").lower()
     blob = low_host + " " + dns_short.strip().lower()
@@ -138,19 +124,19 @@ def friendly_peer_name(hostname: str, os_name: str, dns_name: str = "", device_i
     return hostname
 
 
-def _tier_for(device: dict) -> str:
-    group_low = str(device.get("group") or "").strip().lower()
-    if group_low in {"secondary", "other"} and not device.get("is_self"):
+def _tier_for(device: dict, explicit_primary: bool) -> str:
+    if device.get("is_self"):
+        return "primary"
+    group = str(device.get("group") or "").strip().lower()
+    if group in {"secondary", "other"}:
         return "other"
-    if group_low and group_low not in {"secondary", "other"}:
+    if group or explicit_primary:
         return "primary"
     blob = f"{device.get('id', '')} {device.get('name', '')} {device.get('hostname', '')} {device.get('os', '')}".lower()
-    if device.get("is_self") or device.get("lan_device"):
+    if device.get("lan_device"):
         return "primary"
     if "shared-to-user" in blob or "shared device" in blob:
         return "other"
-    if any(m in blob for m in _primary_markers()):
-        return "primary"
     os_low = str(device.get("os") or "").lower()
     if any(m in os_low for m in ("macos", "windows", "ios", "ipados")):
         return "primary"
@@ -159,16 +145,86 @@ def _tier_for(device: dict) -> str:
     return "other"
 
 
-def assign_tiers(devices: list[dict], demo: bool = False) -> list[dict]:
-    for d in devices:
-        d["tier"] = "primary" if demo else _tier_for(d)
-        if demo and d.get("tier_demo"):
-            d["tier"] = d.pop("tier_demo")
-        d.pop("tier_demo", None)
-        if not d.get("group"):
-            d["group"] = "Primary" if d["tier"] == "primary" else "Secondary"
+def _device_keys(devices: list[dict], known: set[str]) -> list[tuple[str, list[str]]]:
+    """Resolve unambiguous identifiers across LAN placeholders and joined peers.
+
+    An exact ID owns its key ahead of a hostname, then a short DNS name.
+    Equal-priority collisions belong to neither device.
+    """
+    candidates = []
+    owners: dict[str, tuple[int, int | None]] = {}
+    for index, d in enumerate(devices):
+        names = d.pop("_names", [d["hostname"]])
+        ids = [d.get("lan_id", ""), d["id"]]
+        choices = {}
+        short = d.pop("_dns_short", "")
+        for rank, values in ((1, names), (2, ids), (0, [short])):
+            for value in values:
+                key = value.strip().rstrip(".").lower()
+                if not key:
+                    continue
+                if key in choices and choices[key] >= rank:
+                    continue
+                choices[key] = rank
+                previous, owner = owners.get(key, (-1, None))
+                if rank > previous:
+                    owners[key] = (rank, index)
+                elif rank == previous and owner != index:
+                    owners[key] = (rank, None)
+        candidates.append(choices)
+
+    resolved = []
+    for index, (d, choices) in enumerate(zip(devices, candidates)):
+        source = d.pop("_source", "lan")
+        keys = [k for k in choices if owners[k][1] == index]
+        # Prefer the configured hostname, then DNS name or stable ID. A DNS
+        # prefix is only a compatibility lookup for existing short overrides.
+        existing = [k for k in keys if k in known]
+        key = next((
+            k for k in existing + keys
+            if DEVICE_KEY.fullmatch(k) and ".." not in k and (k != "localhost" or k in existing)
+        ), None)
+        if not key:
+            # A host without a usable ID (for example an older CLI) still
+            # needs a stable, valid target for new overrides.
+            identity = json.dumps([source, d["id"], d["hostname"]])
+            base = "device-" + hashlib.sha256(identity.encode()).hexdigest()[:24]
+            key = base
+            suffix = 1
+            while key in owners:
+                suffix += 1
+                key = f"{base}-{suffix}"
+            owners[key] = (2, index)
+            keys.append(key)
+        resolved.append((key, keys))
+    return resolved
+
+
+def _apply_overrides(devices: list[dict], config: dict[str, Any], *, include_settings: bool) -> None:
+    aliases = _mapping(config.get("aliases"))
+    env = environment_aliases()
+    icons = _mapping(config.get("icons"))
+    groups = _mapping(config.get("groups"))
+    markers = config.get("primary")
+    primary = {str(m).strip().lower() for m in markers} if isinstance(markers, list) else set()
+    known = aliases.keys() | env.keys() | icons.keys() | groups.keys() | primary
+    for d, (key, keys) in zip(devices, _device_keys(devices, known)):
+        managed = _lookup(env, *keys)
+        if include_settings:
+            d["settings_key"] = key
+            d["override_keys"] = keys
+            d["alias_read_only"] = bool(managed)
+            d["automatic_image"] = d["image"]
+        d["name"] = managed or _lookup(aliases, *keys) or d["name"]
+        icon = _lookup(icons, *keys)
+        if icon:
+            d["image"] = _icon_path(icon)
+        group = _lookup(groups, *keys)
+        if group:
+            d["group"] = group
+        d["tier"] = _tier_for(d, bool(primary.intersection(keys)))
+        d["group"] = group or ("Primary" if d["tier"] == "primary" else "Secondary")
     devices.sort(key=lambda d: 0 if d.get("tier") == "primary" else 1)
-    return devices
 
 
 def wol_allowlist_ids(allowlist: tuple[tuple[str, str], ...] | None = None) -> set[str]:
@@ -185,16 +241,9 @@ def _apply_live_wol(devices: list[dict[str, Any]], allowlist: tuple[tuple[str, s
 
 
 def _lan_placeholder(lan: dict[str, Any], demo: bool = False) -> dict[str, Any]:
-    name = lan["name"]
-    icon = lan["icon"]
-    custom_group = None
-    if not demo:
-        name = _lookup(_aliases(), lan["hostname"], lan["id"]) or name
-        icon = _lookup(_icons(), lan["hostname"], lan["id"]) or icon
-        custom_group = _lookup(_groups(), lan["hostname"], lan["id"])
-    item = {
+    return {
         "id": lan["id"],
-        "name": name,
+        "name": lan["name"],
         "hostname": lan["hostname"],
         "ip": "—" if demo or not lan["lan_ip"] else lan["lan_ip"],
         "role": lan["subtitle"],
@@ -202,7 +251,7 @@ def _lan_placeholder(lan: dict[str, Any], demo: bool = False) -> dict[str, Any]:
         "status": "not_joined",
         "status_label": "Not joined",
         "footer": "Ready to link on Tailscale",
-        "image": _icon_path(icon),
+        "image": _icon_path(lan["icon"]),
         "latency_ms": None,
         "cpu_pct": None,
         "ram_used_gb": None,
@@ -216,16 +265,13 @@ def _lan_placeholder(lan: dict[str, Any], demo: bool = False) -> dict[str, Any]:
         "wol_id": None,
         "tier": "primary",
     }
-    if custom_group:
-        item["group"] = custom_group
-    return item
 
 
 DEMO_LAN_DEVICE = {
     "id": "gaming-pc",
-    "name": "Alienware R7",
-    "hostname": "alienware-r7",
-    "match": ["alienware-r7", "gaming-pc"],
+    "name": "Alienware PC",
+    "hostname": "alienware-pc",
+    "match": ["alienware-pc", "gaming-pc"],
     "subtitle": "Studio LAN",
     "os": "Windows 11 · Local",
     "lan_ip": "",
@@ -368,10 +414,7 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
     }
 
 
-def _pick_device_image(name: str, os_name: str, dns_name: str = "", device_id: str = "") -> str:
-    custom = _lookup(_icons(), name, dns_name, (dns_name or "").split(".")[0], device_id)
-    if custom:
-        return _icon_path(custom)
+def _automatic_image(name: str, os_name: str, dns_name: str = "") -> str:
     low = f"{name} {dns_name} {os_name}".lower()
     if "shared-to-user" in low or "shared device" in low:
         return DEVICE_DIR + ICON_FILES["shared"]
@@ -397,7 +440,8 @@ def peer_transport(node: dict[str, Any]) -> tuple[str, str | None]:
 
 
 def parse_tailscale_status(
-    raw_json: dict[str, Any], now: float | None = None, *, wol_allowlist: tuple[tuple[str, str], ...] | None = None,
+    raw_json: dict[str, Any], now: float | None = None, *, settings_config: dict[str, Any] | None = None,
+    wol_allowlist: tuple[tuple[str, str], ...] | None = None,
 ) -> dict[str, Any]:
     """Convert tailscale status --json payload into normalized devices.
 
@@ -406,10 +450,11 @@ def parse_tailscale_status(
     """
     t = now if now is not None else time.time()
     devices: list[dict[str, Any]] = []
-    lan_devices = _lan_devices()
+    config = _local_config() if settings_config is None else settings_config
+    lan_devices = _lan_devices(config)
     linked_lan: set[str] = set()
 
-    def _entry_to_device(node: dict[str, Any], is_self: bool) -> dict[str, Any]:
+    def _entry_to_device(node: dict[str, Any], is_self: bool, source: str) -> dict[str, Any]:
         ips = node.get("TailscaleIPs") or []
         ip = ips[0] if ips else "—"
         dns_name = (node.get("DNSName") or "").rstrip(".")
@@ -427,20 +472,13 @@ def parse_tailscale_status(
         if lan:
             linked_lan.add(lan["id"])
 
-        display_name = lan["name"] if lan else friendly_peer_name(host, os_name, dns_name, dev_id)
-        if lan:
-            alias = _lookup(_aliases(), host, dns_name, dns_short, lan["id"], dev_id)
-            display_name = alias or lan["name"]
+        display_name = lan["name"] if lan else _default_name(host, os_name, dns_short)
         role = lan["subtitle"] if lan else ("Local Tailscale Host" if is_self else "Tailnet Peer")
         status_label = "This host" if is_self else status.title()
         if not is_self and online and transport != "UNKNOWN":
             status_label = f"DERP {relay}" if relay else "Direct"
         actions = ["local-ai", "terminal", "files", "screen"] if is_self else ["copy-ssh"]
-        image = _pick_device_image(host, os_name, dns_name, dev_id)
-        if lan:
-            lan_icon_override = _lookup(_icons(), host, dns_name, dns_short, lan["id"], dev_id)
-            image = _icon_path(lan_icon_override or lan["icon"])
-        custom_group = _lookup(_groups(), host, dns_name, dns_short, lan["id"] if lan else "", dev_id)
+        image = _icon_path(lan["icon"]) if lan else _automatic_image(host, os_name, dns_name)
 
         device = {
             "id": dev_id,
@@ -463,29 +501,31 @@ def parse_tailscale_status(
             "is_self": is_self,
             "wol_eligible": False,
         }
-        if custom_group:
-            device["group"] = custom_group
+        device["_names"] = [host, dns_name]
+        device["_dns_short"] = dns_short
+        device["_source"] = source
         if lan:
+            device["_names"].insert(0, lan["hostname"])
             device["lan_id"] = lan["id"]
             device["lan_device"] = True
         return device
 
     self_node = raw_json.get("Self")
     if isinstance(self_node, dict):
-        devices.append(_entry_to_device(self_node, is_self=True))
+        devices.append(_entry_to_device(self_node, is_self=True, source="self"))
 
     peers = raw_json.get("Peer") or {}
     if isinstance(peers, dict):
-        for peer in peers.values():
+        for peer_key, peer in peers.items():
             if isinstance(peer, dict):
-                devices.append(_entry_to_device(peer, is_self=False))
+                devices.append(_entry_to_device(peer, is_self=False, source=f"peer:{peer_key}"))
 
     for lan in lan_devices:
         if lan["id"] not in linked_lan:
             devices.append(_lan_placeholder(lan, demo=False))
 
     _apply_live_wol(devices, wol_allowlist)
-    assign_tiers(devices, demo=False)
+    _apply_overrides(devices, config, include_settings=settings_config is not None)
 
     summary = {
         "total": len(devices),
@@ -507,21 +547,26 @@ def parse_tailscale_status(
 
 
 def get_fleet_status(
-    demo: bool = False, windows_hostname: str = "Windows PC", *, wol_allowlist: tuple[tuple[str, str], ...] | None = None,
+    demo: bool = False, windows_hostname: str = "Windows PC", *, settings_config: dict[str, Any] | None = None,
+    wol_allowlist: tuple[tuple[str, str], ...] | None = None,
 ) -> dict[str, Any]:
     if demo:
         data = _demo_fleet()
-        assign_tiers(data["devices"], demo=True)
+        for d in data["devices"]:
+            d["tier"] = d.pop("tier_demo", "primary")
+            d["group"] = "Primary" if d["tier"] == "primary" else "Secondary"
+        data["devices"].sort(key=lambda d: d["tier"] != "primary")
         return data
 
     status = read_status()
     if status is not None:
-        return parse_tailscale_status(status, wol_allowlist=wol_allowlist)
+        return parse_tailscale_status(status, settings_config=settings_config, wol_allowlist=wol_allowlist)
 
     # Live mode never falls back to simulated demo devices.
-    devices = [_lan_placeholder(lan, demo=False) for lan in _lan_devices()]
+    config = _local_config() if settings_config is None else settings_config
+    devices = [_lan_placeholder(lan, demo=False) for lan in _lan_devices(config)]
     _apply_live_wol(devices, wol_allowlist)
-    assign_tiers(devices, demo=False)
+    _apply_overrides(devices, config, include_settings=settings_config is not None)
     return {
         "mode": "live",
         "tailnet": "unavailable",

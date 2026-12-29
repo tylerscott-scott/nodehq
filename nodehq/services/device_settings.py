@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
-import logging
 import os
-import re
 import tempfile
 import threading
 from dataclasses import dataclass
@@ -13,16 +12,15 @@ from pathlib import Path
 from typing import Any
 
 from nodehq.devices import clear_devices_cache, devices_file_path, local_devices
-from nodehq.services.fleet import DEVICE_DIR, ICON_FILES, get_fleet_status
-
-logger = logging.getLogger(__name__)
+from nodehq.services.fleet import (
+    DEVICE_DIR, DEVICE_KEY, ICON_FILES, SAFE_IMAGE, environment_aliases, get_fleet_status,
+)
 
 STATIC_DEVICES_DIR = Path(__file__).resolve().parent.parent / "static" / "devices"
 MAX_ENTRIES = 200
 MAX_KEY_LEN = 128
 MAX_ALIAS_LEN = 64
 MAX_GROUP_LEN = 32
-_KEY_RE = re.compile(r"^[a-z0-9](?:[a-z0-9._-]{0,126}[a-z0-9])?$")
 _WRITE_LOCK = threading.Lock()
 
 ICON_LABELS: dict[str, str] = {
@@ -54,6 +52,11 @@ class ValidatedDeviceSettings:
     groups: dict[str, str]
 
 
+def _revision(config: dict[str, Any]) -> str:
+    snapshot = json.dumps(config, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(snapshot.encode()).hexdigest()
+
+
 def available_icons() -> list[dict[str, str]]:
     """Return the allowlist of shipped device icons present in static/devices/."""
     out: list[dict[str, str]] = []
@@ -76,18 +79,22 @@ def _has_control_chars(value: str) -> bool:
     return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
 
 
-def _validate_key(raw: Any, field_name: str) -> str:
+def _validate_key(raw: Any, field_name: str, legacy: set[str]) -> str:
     if not isinstance(raw, str):
         raise DeviceSettingsValidationError(f"{field_name} keys must be strings")
     key = raw.strip().lower()
-    if not key or len(key) > MAX_KEY_LEN or ".." in key or not _KEY_RE.fullmatch(key):
+    # The setup wizard can seed OS hostnames such as "Studio Mac". Only
+    # grandfather identifiers already on disk, never new arbitrary keys.
+    if key in legacy and not _has_control_chars(key) and not any(c in key for c in ("/", "\\", "..")):
+        return key
+    if not key or len(key) > MAX_KEY_LEN or ".." in key or not DEVICE_KEY.fullmatch(key):
         raise DeviceSettingsValidationError(
             f"Invalid device key in {field_name}: use 1-{MAX_KEY_LEN} letters, digits, '.', '_' or '-'"
         )
     return key
 
 
-def _validate_text(raw: Any, field_name: str, max_len: int) -> str:
+def _validate_text(raw: Any, field_name: str, max_len: int, previous: str | None) -> str:
     if not isinstance(raw, str):
         raise DeviceSettingsValidationError(f"{field_name} values must be strings")
     if _has_control_chars(raw):
@@ -95,25 +102,29 @@ def _validate_text(raw: Any, field_name: str, max_len: int) -> str:
     text = raw.strip()
     if not text:
         raise DeviceSettingsValidationError(f"{field_name} values cannot be empty")
-    if len(text) > max_len:
+    if len(text) > max_len and text != previous:
         raise DeviceSettingsValidationError(f"{field_name} values must be at most {max_len} characters")
     return text
 
 
-def validate_device_settings(payload: Any) -> ValidatedDeviceSettings:
+def validate_device_settings(payload: Any, stored: dict[str, Any], managed_keys: set[str]) -> ValidatedDeviceSettings:
     """Validate and normalize a PUT /api/settings/devices payload."""
     if not isinstance(payload, dict):
         raise DeviceSettingsValidationError("Expected a JSON object")
 
-    allowed_fields = {"aliases", "icons", "primary", "groups"}
-    unknown = sorted(set(payload.keys()) - allowed_fields)
-    if unknown:
-        raise DeviceSettingsValidationError(f"Unsupported fields: {', '.join(unknown)}")
+    if set(payload) != {"aliases", "icons", "primary", "groups", "revision"}:
+        raise DeviceSettingsValidationError("Expected aliases, icons, primary, groups and revision")
+    if not isinstance(payload["revision"], str) or not payload["revision"]:
+        raise DeviceSettingsValidationError("Missing configuration revision")
+    if payload["revision"] != _revision(stored):
+        raise DeviceSettingsConflictError("Settings changed. Reopen Device Settings before saving again.")
 
-    raw_aliases = payload.get("aliases", {})
-    raw_icons = payload.get("icons", {})
-    raw_primary = payload.get("primary", [])
-    raw_groups = payload.get("groups", {})
+    old_aliases, old_icons, old_primary, old_groups = _clean_stored_overrides(stored)
+    legacy = old_aliases.keys() | old_icons.keys() | old_groups.keys() | set(old_primary)
+    raw_aliases = payload["aliases"]
+    raw_icons = payload["icons"]
+    raw_primary = payload["primary"]
+    raw_groups = payload["groups"]
 
     if not isinstance(raw_aliases, dict):
         raise DeviceSettingsValidationError("aliases must be an object")
@@ -124,37 +135,43 @@ def validate_device_settings(payload: Any) -> ValidatedDeviceSettings:
     if not isinstance(raw_groups, dict):
         raise DeviceSettingsValidationError("groups must be an object")
 
-    if len(raw_aliases) > MAX_ENTRIES or len(raw_icons) > MAX_ENTRIES or len(raw_primary) > MAX_ENTRIES or len(raw_groups) > MAX_ENTRIES:
+    if any(len(section) > MAX_ENTRIES for section in (raw_aliases, raw_icons, raw_primary, raw_groups)):
         raise DeviceSettingsValidationError(f"At most {MAX_ENTRIES} entries are allowed per section")
 
     aliases: dict[str, str] = {}
     for k, v in raw_aliases.items():
-        key = _validate_key(k, "aliases")
-        aliases[key] = _validate_text(v, "aliases", MAX_ALIAS_LEN)
+        key = _validate_key(k, "aliases", legacy)
+        aliases[key] = _validate_text(v, "aliases", MAX_ALIAS_LEN, old_aliases.get(key))
+
+    if any(aliases.get(k) != old_aliases.get(k) for k in managed_keys):
+        raise DeviceSettingsValidationError("Names managed by NODEHQ_ALIASES are read-only")
 
     valid_icons = allowed_icon_keys()
     icons: dict[str, str] = {}
     for k, v in raw_icons.items():
-        key = _validate_key(k, "icons")
+        key = _validate_key(k, "icons", legacy)
         if not isinstance(v, str):
             raise DeviceSettingsValidationError("icons values must be strings")
+        if v == old_icons.get(key):
+            icons[key] = v
+            continue
         icon_key = v.strip().lower()
         if icon_key not in valid_icons:
-            raise DeviceSettingsValidationError(f"Unsupported icon key '{icon_key}'")
+            raise DeviceSettingsValidationError("Unsupported icon key")
         icons[key] = icon_key
 
     primary: list[str] = []
     seen_primary: set[str] = set()
     for item in raw_primary:
-        key = _validate_key(item, "primary")
+        key = _validate_key(item, "primary", legacy)
         if key not in seen_primary:
             seen_primary.add(key)
             primary.append(key)
 
     groups: dict[str, str] = {}
     for k, v in raw_groups.items():
-        key = _validate_key(k, "groups")
-        groups[key] = _validate_text(v, "groups", MAX_GROUP_LEN)
+        key = _validate_key(k, "groups", legacy)
+        groups[key] = _validate_text(v, "groups", MAX_GROUP_LEN, old_groups.get(key))
 
     return ValidatedDeviceSettings(
         aliases=aliases,
@@ -187,9 +204,14 @@ def _clean_stored_overrides(raw: dict[str, Any]) -> tuple[dict[str, str], dict[s
         valid = allowed_icon_keys()
         for k, v in raw["icons"].items():
             key = str(k).strip().lower()
-            norm = _normalize_icon_key(v)
-            if key and norm in valid:
-                icons[key] = norm
+            if not key or not isinstance(v, str):
+                continue
+            if v.strip().lower() in valid:
+                icons[key] = v.strip().lower()
+            elif SAFE_IMAGE.fullmatch(v.strip()):
+                # Filename overrides can round-trip but cannot be introduced
+                # through the API. Never return arbitrary filesystem paths.
+                icons[key] = v.strip()
 
     primary: list[str] = []
     seen: set[str] = set()
@@ -210,21 +232,6 @@ def _clean_stored_overrides(raw: dict[str, Any]) -> tuple[dict[str, str], dict[s
     return aliases, icons, primary, groups
 
 
-def _canonical_device_key(device: dict[str, Any], known_keys: set[str]) -> str:
-    hostname = str(device.get("hostname") or "").strip().rstrip(".").lower()
-    short_host = hostname.split(".")[0] if hostname else ""
-    dev_id = str(device.get("id") or "").strip().lower()
-    lan_id = str(device.get("lan_id") or "").strip().lower()
-
-    for candidate in (short_host, hostname, lan_id, dev_id):
-        if candidate and candidate in known_keys:
-            return candidate
-    for candidate in (short_host, lan_id, dev_id, hostname):
-        if candidate and candidate != "localhost" and _KEY_RE.fullmatch(candidate):
-            return candidate
-    return dev_id or short_host or "device"
-
-
 def get_device_settings(
     *,
     demo: bool = False,
@@ -232,122 +239,89 @@ def get_device_settings(
     wol_allowlist: tuple[tuple[str, str], ...] | None = None,
 ) -> dict[str, Any]:
     """Build the Settings Screen payload without exposing secrets or host paths."""
-    icons_catalog = available_icons()
-
-    if demo:
-        fleet = get_fleet_status(demo=True, windows_hostname=windows_hostname)
-        demo_devices: list[dict[str, Any]] = []
-        demo_primary: list[str] = []
-        for dev in fleet.get("devices") or []:
-            key = _canonical_device_key(dev, set())
-            eff_icon = _normalize_icon_key(dev.get("image")) or "linux"
-            is_primary = dev.get("tier") != "other"
-            if is_primary:
-                demo_primary.append(key)
-            demo_devices.append({
-                "key": key,
-                "id": str(dev.get("id") or key),
-                "hostname": str(dev.get("hostname") or key),
-                "name": str(dev.get("name") or key),
-                "alias": "",
-                "icon": eff_icon,
-                "effective_icon": eff_icon,
-                "image": str(dev.get("image") or (DEVICE_DIR + ICON_FILES["linux"])),
-                "os": str(dev.get("os") or ""),
-                "status": str(dev.get("status") or "unknown"),
-                "is_self": bool(dev.get("is_self")),
-                "lan_device": bool(dev.get("lan_device")),
-                "primary": is_primary,
-                "tier": str(dev.get("tier") or ("primary" if is_primary else "other")),
-                "group": str(dev.get("group") or ("Primary" if is_primary else "Secondary")),
-            })
-        return {
-            "mode": "demo",
-            "read_only": True,
-            "aliases": {},
-            "icons": {},
-            "primary": demo_primary,
-            "groups": {},
-            "available_icons": icons_catalog,
-            "devices": demo_devices,
-        }
-
-    stored = local_devices()
+    stored = {} if demo else local_devices()
+    managed = {} if demo else environment_aliases()
     aliases, icons, primary, groups = _clean_stored_overrides(stored)
-    known_keys = set(aliases) | set(icons) | set(primary) | set(groups)
-
+    known = aliases.keys() | icons.keys() | groups.keys() | set(primary) | managed.keys()
     fleet = get_fleet_status(
-        demo=False,
-        windows_hostname=windows_hostname,
-        wol_allowlist=wol_allowlist,
+        demo=demo, settings_config=stored, windows_hostname=windows_hostname, wol_allowlist=wol_allowlist,
     )
 
     rows: list[dict[str, Any]] = []
-    seen_keys: set[str] = set()
-    for dev in fleet.get("devices") or []:
-        key = _canonical_device_key(dev, known_keys)
-        seen_keys.add(key)
-        eff_icon = icons.get(key) or _normalize_icon_key(dev.get("image")) or "linux"
-        is_primary = dev.get("tier") != "other"
-        group_val = groups.get(key) or str(dev.get("group") or ("Primary" if is_primary else "Secondary"))
+    for dev in fleet["devices"]:
+        key = dev.get("settings_key", dev["id"])
+        keys = dev.get("override_keys", [])
+        known.difference_update(keys)
+        alias = next((aliases[k] for k in keys if k in aliases), "")
+        icon = next((icons[k] for k in keys if k in icons), "")
+        automatic = dev.get("automatic_image", dev["image"])
+        auto_icon = _normalize_icon_key(automatic) or automatic.removeprefix(DEVICE_DIR)
         rows.append({
             "key": key,
-            "id": str(dev.get("id") or key),
-            "hostname": str(dev.get("hostname") or key),
-            "name": str(dev.get("name") or key),
-            "alias": aliases.get(key, ""),
-            "icon": icons.get(key, ""),
-            "effective_icon": eff_icon,
-            "image": str(dev.get("image") or (DEVICE_DIR + ICON_FILES[eff_icon])),
-            "os": str(dev.get("os") or ""),
-            "status": str(dev.get("status") or "unknown"),
+            "override_keys": keys,
+            "id": dev["id"],
+            "hostname": dev["hostname"],
+            "name": dev["name"],
+            "alias": dev["name"] if dev.get("alias_read_only") else alias,
+            "alias_read_only": bool(dev.get("alias_read_only")),
+            "icon": icon,
+            "automatic_icon": auto_icon,
+            "automatic_image": automatic,
+            "effective_icon": _normalize_icon_key(dev["image"]) or icon or auto_icon,
+            "image": dev["image"],
+            "os": dev["os"],
+            "status": dev["status"],
             "is_self": bool(dev.get("is_self")),
             "lan_device": bool(dev.get("lan_device")),
-            "primary": is_primary,
-            "tier": str(dev.get("tier") or ("primary" if is_primary else "other")),
-            "group": group_val,
+            "primary": dev["tier"] == "primary",
+            "tier": dev["tier"],
+            "group": dev["group"],
         })
 
-    # Include any saved overrides for devices not currently discovered in the fleet.
-    for key in sorted(known_keys - seen_keys):
-        icon_key = icons.get(key, "")
-        eff_icon = icon_key or "linux"
-        group_val = groups.get(key, "")
-        in_primary = key in primary or (bool(group_val) and group_val.lower() not in {"secondary", "other"})
+    # Saved overrides stay editable even when discovery is unavailable.
+    for key in sorted(known):
+        icon = icons.get(key, "")
+        group = groups.get(key, "")
+        is_primary = group.lower() not in {"secondary", "other"} if group else key in primary
+        alias = managed.get(key) or aliases.get(key, "")
         rows.append({
-            "key": key,
-            "id": key,
-            "hostname": key,
-            "name": aliases.get(key) or key,
-            "alias": aliases.get(key, ""),
-            "icon": icon_key,
-            "effective_icon": eff_icon,
-            "image": DEVICE_DIR + ICON_FILES[eff_icon],
-            "os": "Saved override",
-            "status": "saved_override",
-            "is_self": False,
-            "lan_device": False,
-            "primary": in_primary,
-            "tier": "primary" if in_primary else "other",
-            "group": group_val or ("Primary" if in_primary else "Secondary"),
+            "key": key, "override_keys": [key], "id": key, "hostname": key,
+            "name": alias or key, "alias": alias, "alias_read_only": key in managed,
+            "icon": icon, "effective_icon": _normalize_icon_key(icon) or icon or "linux",
+            "image": DEVICE_DIR + ICON_FILES.get(icon, icon or ICON_FILES["linux"]),
+            "automatic_icon": "linux", "automatic_image": DEVICE_DIR + ICON_FILES["linux"],
+            "os": "Saved override", "status": "saved_override",
+            "is_self": False, "lan_device": False,
+            "primary": is_primary, "tier": "primary" if is_primary else "other",
+            "group": group or ("Primary" if is_primary else "Secondary"),
         })
 
     return {
-        "mode": "live",
-        "read_only": False,
+        "mode": "demo" if demo else "live",
+        "read_only": demo,
+        "revision": None if demo else _revision(stored),
         "aliases": aliases,
         "icons": icons,
-        "primary": primary,
+        "primary": [row["key"] for row in rows if row["primary"]] if demo else primary,
         "groups": groups,
-        "available_icons": icons_catalog,
+        "available_icons": available_icons(),
         "devices": rows,
     }
 
 
 def save_device_settings(payload: Any) -> ValidatedDeviceSettings:
     """Validate and atomically save device overrides while preserving untouched keys."""
-    validated = validate_device_settings(payload)
     path = devices_file_path()
+
+    # Check alternate hostnames and IDs too. Keep discovery outside the lock,
+    # then compare the revision against the actual file inside the lock.
+    managed_keys = set(environment_aliases())
+    if managed_keys:
+        config = local_devices() if not path.is_symlink() and path.is_file() else {}
+        fleet = get_fleet_status(settings_config=config, wol_allowlist=())
+        for device in fleet["devices"]:
+            if device["alias_read_only"]:
+                managed_keys.update(device["override_keys"])
 
     with _WRITE_LOCK:
         if path.is_symlink():
@@ -369,6 +343,7 @@ def save_device_settings(payload: Any) -> ValidatedDeviceSettings:
                 )
             merged = dict(existing)
 
+        validated = validate_device_settings(payload, merged, managed_keys)
         merged["aliases"] = dict(validated.aliases)
         merged["icons"] = dict(validated.icons)
         merged["primary"] = list(validated.primary)

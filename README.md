@@ -78,11 +78,22 @@ Run NodeHQ in a container with Docker Compose. The image runs as a non-root user
 git clone https://github.com/tylerscott-scott/nodehq
 cd nodehq
 cp .env.example .env
-cp devices.local.example.json devices.local.json
-docker compose up -d
+docker compose up -d --build
 ```
 
-For an instant local demo preview, set `NODEHQ_DEMO=1` and `NODEHQ_ALLOW_NO_AUTH=1` in `.env` (or uncomment those lines in `docker-compose.yml`). That preview is simulated, and demo uploads, clipboard, and terminal state can still be changed. For a strictly read-only demo, also set `NODEHQ_HOSTED_DEMO=1`, start the container, and open `http://127.0.0.1:8840/`. For live use, leave Demo off, set `TAILSCALE_ALLOWED_USERS` in `.env`, and run `tailscale serve --bg --https=8840 http://127.0.0.1:8840` on the Docker host. Edit `devices.local.json` and run `docker compose restart` to apply device changes. Check status with `docker compose ps`.
+Compose stores `/app/config/devices.local.json` in the writable `nodehq-config` volume. The directory is private to the container user (UID 10001). Atomic saves need space to create and rename a temporary file in that same directory. The first save creates the file.
+
+When upgrading from the old single-file mount, import your existing file once **before starting the new container**. The command refuses to overwrite an existing configuration. Keep your original as a backup.
+
+```sh
+docker compose run --build --rm --no-deps -T nodehq sh -c '
+  umask 077
+  set -C
+  cat > "$NODEHQ_DEVICES_FILE"
+' < devices.local.json
+```
+
+For an instant local demo preview, set `NODEHQ_DEMO=1` and `NODEHQ_ALLOW_NO_AUTH=1` in `.env` (or uncomment those lines in `docker-compose.yml`). That preview is simulated, and demo uploads, clipboard, and terminal state can still be changed. For a strictly read-only demo, also set `NODEHQ_HOSTED_DEMO=1`, start the container, and open `http://127.0.0.1:8840/`. For live use, leave Demo off, set `TAILSCALE_ALLOWED_USERS` in `.env`, and run `tailscale serve --bg --https=8840 http://127.0.0.1:8840` on the Docker host. Use Device Settings for display changes. Restart after changing Wake-on-LAN targets. Check status with `docker compose ps`.
 
 Keep the Compose port mapping on `127.0.0.1:8840` and never publish `8840` publicly: Docker's port forwarder makes outside traffic look like it came from loopback. Live Docker mode needs access to the host's Tailscale, and `tailscale serve` runs on the Docker host.
 
@@ -145,6 +156,10 @@ Uploads accept up to **256 MiB per file** and up to 4 MiB per chunk. Each share 
 ### Devices, Settings Screen, and Wake-on-LAN
 
 Open the **Device Settings** sheet from the top bar (sliders icon) to edit friendly display names (`aliases`), hardware icons (`icons` from the shipped set in `nodehq/static/devices/`), and Primary / Secondary or custom group labels (`primary`, `groups`) directly in the browser without hand-editing `devices.local.json`. Saving via `PUT /api/settings/devices` requires authenticated live access, writes `devices.local.json` atomically with `0600` permissions, preserves untouched sections such as `lan_devices` and Wake-on-LAN allowlists, logs an audit entry, and updates `/api/fleet` immediately without restarting the server. In Demo mode, the Settings sheet opens as a read-only preview and `PUT /api/settings/devices` returns `403`.
+
+`NODEHQ_ALIASES` takes precedence over file aliases for matching hostnames and device IDs. These names are read-only in the sheet. Remove the environment entry and restart to use the file alias or rename the device in the browser.
+
+For API clients, fetch `GET /api/settings/devices` and send its `revision` and all four sections (`aliases`, `icons`, `primary`, `groups`) in the PUT. Missing fields return `400`. If another edit changed the file, the server returns `409`. Reload and reapply your changes. The request limit is 256 KiB. Existing custom icon filenames can be kept or replaced with a shipped icon.
 
 You can also edit `devices.local.json` directly (or copy `devices.local.example.json` for manual setup) to customize names, icons, groups, and LAN devices. Add a LAN device under `lan_devices` with a stable `id`, exact hostname matches (case-insensitive), and its MAC address to allow Wake-on-LAN for that device. You can also supply a device-ID-to-MAC map in `WOL_ALLOWLIST_JSON` or `WOL_DEVICES_JSON`. The server loads Wake-on-LAN targets at startup. Clients request a wake by ID. The server looks up the destination in its own allowlist. Replace the example’s documentation-only address and placeholder MAC with the device’s actual LAN settings. Keep the local device file private. [Example device file](devices.local.example.json)
 

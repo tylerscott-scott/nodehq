@@ -48,6 +48,7 @@ from nodehq.services.windows_telemetry import get_windows_telemetry
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 CLIPBOARD_SWEEP_SECONDS = 60
 TRANSFER_SWEEP_SECONDS = 3600
+SETTINGS_MAX_BYTES = 256 * 1024
 TERMINAL_MAX_BYTES = 16 * 1024
 TERMINAL_MESSAGES_PER_SECOND = 30
 DOCS_PAGES = {"/docs", "/docs/oauth2-redirect", "/redoc"}
@@ -337,8 +338,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     # --- Device Settings (names, icons, primary/groups) ---
     @app.get("/api/settings/devices")
-    def api_settings_devices_get(demo: bool | None = Query(default=None)) -> dict[str, Any]:
-        return get_device_settings(
+    async def api_settings_devices_get(demo: bool | None = Query(default=None)) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            get_device_settings,
             demo=_is_demo(demo),
             windows_hostname=app.state.settings.windows_agent_hostname,
             wol_allowlist=cfg.wol_allowlist,
@@ -352,13 +354,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         actor = getattr(request.state, "actor", None)
         if cfg.allow_no_auth or not actor or actor in {"no-auth", "hosted-demo"}:
             raise HTTPException(403, "Authenticated admin access required")
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > SETTINGS_MAX_BYTES:
+                record(request, "settings.devices.save", "rejected")
+                raise HTTPException(413, "Device settings payload too large")
+            body.extend(chunk)
         try:
-            payload = await request.json()
-        except ValueError:
+            payload = json.loads(body)
+        except (ValueError, RecursionError):
             record(request, "settings.devices.save", "rejected")
             raise HTTPException(400, "Invalid JSON payload") from None
         try:
-            save_device_settings(payload)
+            await asyncio.to_thread(save_device_settings, payload)
         except DeviceSettingsValidationError as exc:
             record(request, "settings.devices.save", "rejected")
             raise HTTPException(400, str(exc)) from exc
@@ -369,7 +377,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             record(request, "settings.devices.save", "failed")
             raise HTTPException(500, "Could not save device settings") from None
         record(request, "settings.devices.save", "ok")
-        result = get_device_settings(
+        result = await asyncio.to_thread(
+            get_device_settings,
             demo=False,
             windows_hostname=app.state.settings.windows_agent_hostname,
             wol_allowlist=cfg.wol_allowlist,
