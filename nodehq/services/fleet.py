@@ -8,7 +8,7 @@ import time
 from typing import Any
 
 from nodehq.devices import load_wol_allowlist, local_devices as _local_config
-from nodehq.services.metrics_history import valid_id
+from nodehq.services.metrics_history import demo_usage, valid_id
 from nodehq.services.tailscale import read_status
 from nodehq.services.windows_telemetry import get_windows_telemetry
 
@@ -218,7 +218,12 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
     wave2 = math.cos(t / 11.0)
     win_tel = get_windows_telemetry(demo=True, hostname=windows_hostname)
     gen_tps = round(40.2 + 1.4 * wave, 1)
-    ram_free = round(win_tel["memory_total_gb"] - win_tel["memory_used_gb"], 1) if (win_tel["memory_total_gb"] and win_tel["memory_used_gb"]) else 19.4
+    # The sample meters and the final point on each chart share one source.
+    host_cpu, host_ram = demo_usage("workstation")
+    windows_cpu, windows_ram = demo_usage("windows-pc")
+    mini_cpu, mini_ram = demo_usage("mini-pc")
+    ram_used = 32 * windows_ram / 100
+    ram_free = round(32 - ram_used, 1)
 
     return {
         "mode": "demo",
@@ -244,8 +249,8 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
                 "footer": f"100.64.10.10 · This host · Local AI {gen_tps} tok/s",
                 "image": "/static/devices/mini-pc.png",
                 "latency_ms": round(1.2 + 0.3 * abs(wave), 1),
-                "cpu_pct": round(34.0 + 6.0 * wave, 1),
-                "ram_used_gb": round(16.0 + 1.1 * wave2, 1),
+                "cpu_pct": host_cpu,
+                "ram_used_gb": 32 * host_ram / 100,
                 "ram_total_gb": 32.0,
                 "gpu_pct": round(78.0 + 7.5 * wave, 1),
                 "services": ["llama-server :8080", "tmux (3)"],
@@ -265,14 +270,14 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
                 "footer": f"100.64.10.13 · Direct · {ram_free} GB RAM free",
                 "image": "/static/devices/mini-pc.png",
                 "latency_ms": round(2.6 + 0.5 * abs(wave2), 1),
-                "cpu_pct": win_tel["cpu_percent"],
-                "ram_used_gb": win_tel["memory_used_gb"],
+                "cpu_pct": windows_cpu,
+                "ram_used_gb": ram_used,
                 "ram_total_gb": win_tel["memory_total_gb"],
                 "disk_percent": win_tel["disk_percent"],
                 "helper": {
                     "state": "simulated",
-                    "cpu_pct": win_tel["cpu_percent"],
-                    "ram": {"used": round(win_tel["memory_used_gb"] * 2**30), "total": 32 * 2**30},
+                    "cpu_pct": windows_cpu,
+                    "ram": {"used": round(ram_used * 2**30), "total": 32 * 2**30},
                     "gpu_pct": round(34 + 7 * wave, 1),
                     "disk": {"used": round(581.6 * 2**30), "total": 1000 * 2**30},
                 },
@@ -338,8 +343,8 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
                 "footer": "Build server · Ready",
                 "image": "/static/devices/mini-pc.png",
                 "latency_ms": round(14.1 + 1.2 * abs(wave), 1),
-                "cpu_pct": round(12.0 + 3.0 * abs(wave2), 1),
-                "ram_used_gb": 4.2,
+                "cpu_pct": mini_cpu,
+                "ram_used_gb": 16 * mini_ram / 100,
                 "ram_total_gb": 16.0,
                 "gpu_pct": None,
                 "services": ["SSH", "Playwright", "pytest"],

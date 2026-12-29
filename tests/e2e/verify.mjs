@@ -183,6 +183,24 @@ try {
   await browser.close();
 }
 
+async function verifyCardSparklines(page) {
+  const plots = page.locator(".hw-card .card-sparklines");
+  for (const id of ["workstation", "windows-pc", "iphone", "ipad", "mini-pc"]) {
+    const inset = page.locator(`[data-device-id="${id}"] .card-sparklines`);
+    assert.equal(await inset.locator('.card-spark[role="img"][aria-label]').count(), 3);
+    assert.equal(await inset.locator("svg .spark-line").count(), 4);
+    assert.ok(await inset.locator(".spark-line").evaluateAll(lines =>
+      lines.every(line => /^M.*L/.test(line.getAttribute("d")) && !/NaN|Infinity/.test(line.getAttribute("d")))));
+  }
+  assert.equal(await page.locator('[data-device-id="gaming-pc"] .card-spark').count(), 0);
+  assert.equal(await page.locator('[data-device-id="workstation"] .rx b').textContent(), "1.2 MB/s");
+  assert.ok(await plots.evaluateAll(elements => elements.every(el =>
+    !el.clientWidth || (el.scrollWidth <= el.clientWidth + 1 && el.getBoundingClientRect().bottom <=
+      el.closest(".hw-card").getBoundingClientRect().bottom))));
+  assert.equal(await page.evaluate(() => performance.getEntriesByType("resource")
+    .filter(entry => /\/api\/fleet\/[^/]+\/history/.test(entry.name)).length), 0);
+}
+
 async function verifyDemo(BASE_URL) {
   // 1. Desktop 1440x900 @ 2x
   const desktopCtx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2, permissions: ["clipboard-read", "clipboard-write"] });
@@ -203,6 +221,7 @@ async function verifyDemo(BASE_URL) {
   assert.ok((await page.textContent("#fleet-grid")).includes("Workstation PC"));
   assert.ok((await page.textContent("#fleet-grid")).includes("iPhone 17 Pro"));
   await assertNoHorizontalOverflow(page, "connections-1440x900");
+  await verifyCardSparklines(page);
   const logo = page.locator("header .brand-logo");
   assert.ok(await logo.isVisible());
   assert.equal(await logo.getAttribute("src"), "/static/icon-192.png");
@@ -225,6 +244,7 @@ async function verifyDemo(BASE_URL) {
   assert.equal(await page.locator('#fleet-grid [data-jump="terminal"]').count(), 1);
   assert.ok(await page.locator('[data-device-id="workstation"] [data-jump="terminal"]').isVisible());
   await assertNoHorizontalOverflow(page, "live-1440x900");
+  await verifyCardSparklines(page);
   await screenshot(page, "v21-live-1440x900.png");
   await verifyHistory(page, screenshot);
   for (const theme of ["glacier", "slate", "dusk"]) {
@@ -518,6 +538,7 @@ async function verifyDemo(BASE_URL) {
   await mPage.goto(`${BASE_URL}/`, { waitUntil: "networkidle" });
   await mPage.waitForFunction(() => document.querySelectorAll(".hw-card").length === 6);
   await assertNoHorizontalOverflow(mPage, "connections-390x844");
+  await verifyCardSparklines(mPage);
   await screenshot(mPage, "v2-connections-home-390x844.png");
   await screenshot(mPage, "v21-library-390x844.png");
   assert.ok(await mPage.locator("#demo-toggle").isVisible());
@@ -537,6 +558,7 @@ async function verifyDemo(BASE_URL) {
   await mPage.click('.view-switch-btn[data-view="live"]');
   await mPage.waitForSelector(".hw-live");
   await assertNoHorizontalOverflow(mPage, "live-390x844");
+  await verifyCardSparklines(mPage);
   await screenshot(mPage, "v21-live-390x844.png");
   await verifyHistory(mPage, screenshot);
   await mPage.click('.view-switch-btn[data-view="compact"]');

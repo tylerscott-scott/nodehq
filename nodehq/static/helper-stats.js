@@ -1,5 +1,6 @@
 import { showHistory } from "./history-charts.js";
 import { fetchStats } from "./stats-request.js";
+import { renderSparklines } from "./card-sparklines.js";
 
 // Live cards update in place so a poll never replaces focused actions or open menus.
 const notes = {pending: "Checking helper…", stale: "Stale", offline: "Helper offline", simulated: "Simulated"};
@@ -41,7 +42,7 @@ async function fetchSamples(signal) {
 }
 
 // Host counters don't depend on a paired peer or a configured Local AI service.
-function watchHost(card, signal) {
+function watchHost(card, device, signal) {
   let timer;
   signal.addEventListener("abort", () => clearTimeout(timer), {once: true});
   async function poll() {
@@ -51,6 +52,7 @@ function watchHost(card, signal) {
         point = (await fetchStats("/api/telemetry/host", signal)).data;
       } catch { /* Clear unavailable readings below. */ }
       if (signal.aborted) return;
+      renderSparklines(card, device, false, point ?? null);
       for (const row of card.querySelectorAll("[data-counter]")) {
         const key = row.dataset.counter;
         const value = point?.[key + "_percent"];
@@ -70,6 +72,7 @@ let activeHistory;
 function bindHistory(grid, devices, mode, signal) {
   for (const card of grid.querySelectorAll(".hw-live[data-device-id]")) {
     const device = devices.get(card.dataset.deviceId);
+    if (!device) continue;
     const button = card.querySelector("[data-history]");
     button?.addEventListener("click", () => {
       const controller = new AbortController();
@@ -80,16 +83,14 @@ function bindHistory(grid, devices, mode, signal) {
         activeHistory = undefined;
         // A retry can replace the button the native dialog would focus.
         if (signal.aborted && !controller.signal.aborted) {
-          const card = [...grid.querySelectorAll(".hw-live[data-device-id]")]
+          const currentCard = [...grid.querySelectorAll(".hw-live[data-device-id]")]
             .find(item => item.dataset.deviceId === device.id);
-          card?.querySelector("[data-history]")?.focus();
+          currentCard?.querySelector("[data-history]")?.focus();
         }
       }, {once: true});
     }, {signal});
-    if (mode === "live" && device.is_self && !device.helper) watchHost(card, signal);
   }
 }
-
 // Grid stretch normally equalizes cards within each row. Measure those rows
 // with their original metrics so only paired cards grow to fit the new panel.
 function preserveLiveRows(grid, signal) {
@@ -169,21 +170,28 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
       if (device.helper !== incoming) restored.add(device.id);
     }
   }
-  if (grid.dataset.view !== "live") return;
+  if (grid.dataset.view === "compact") return;
   activePoll = new AbortController();
   const {signal} = activePoll;
   bindHistory(grid, devices, fleet.mode, signal);
+  const demo = fleet.mode === "demo";
+  const cards = [];
+  for (const card of grid.querySelectorAll(".hw-card")) {
+    const device = devices.get(card.dataset?.deviceId ?? card.closest("[data-device-id]")?.dataset.deviceId);
+    if (!device) continue;
+    if (device.helper && !demo) {
+      const block = card.querySelector(".helper-stats");
+      if (block && restored.has(device.id)) block.querySelector(".helper-values").innerHTML = rows(device.helper);
+      cards.push({element: card, block, device});
+    } else {
+      renderSparklines(card, device, demo);
+      if (!demo && device.is_self && !device.helper) watchHost(card, device, signal);
+    }
+  }
   // The dashboard owns the single capped retry timer for incomplete fleets.
   if (retryAttachment) return;
-  if (!grid.querySelector(".helper-stats")) return;
-  preserveLiveRows(grid, signal);
-  if (fleet.mode !== "live") return;
-
-  const cards = [...grid.querySelectorAll(".helper-stats")].map(block => {
-    const device = devices.get(block.closest("[data-device-id]").dataset.deviceId);
-    if (restored.has(device.id)) block.querySelector(".helper-values").innerHTML = rows(device.helper);
-    return {block, device};
-  });
+  if (grid.dataset.view === "live" && grid.querySelector(".helper-stats")) preserveLiveRows(grid, signal);
+  if (fleet.mode !== "live" || !cards.length) return;
 
   // Expire the label independently of network activity, including a hidden tab.
   function showStatus(card) {
@@ -200,12 +208,14 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
       }
     }
     const {state} = device.helper;
+    if (state !== "live") renderSparklines(card.element, device, false);
     if (state === card.state) return;
+    card.state = state;
+    if (!block) return;
     block.querySelector(".helper-note").textContent = notes[state] || "";
     const message = state === "live" ? "Helper live" : notes[state];
     const status = block.querySelector('[role="status"]');
     status.textContent = `${device.name || device.hostname || device.id}. ${message}`;
-    card.state = state;
   }
 
   let timer;
@@ -239,8 +249,9 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
         if (samples && !Object.hasOwn(samples, device.id)) return reloadFleet();
         device.helper = samples?.[device.id] ?? {...device.helper, state: "offline"};
         remember(device, started);
-        block.querySelector(".helper-values").innerHTML = rows(device.helper);
+        if (block) block.querySelector(".helper-values").innerHTML = rows(device.helper);
         showStatus(card);
+        if (device.helper.state === "live") renderSparklines(card.element, device, false, device.helper);
       }
     } finally {
       if (!signal.aborted) timer = setTimeout(update, 5000);
@@ -250,5 +261,11 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
   document.addEventListener("visibilitychange", refreshStatus, {signal});
   window.addEventListener("pageshow", refreshStatus, {signal});
   refreshStatus();
+  for (const card of cards) {
+    if (card.device.helper.state === "live") {
+      renderSparklines(card.element, card.device, false);
+      if (restored.has(card.device.id)) renderSparklines(card.element, card.device, false, card.device.helper);
+    }
+  }
   if (!fleet.helpers_pending) update();
 }

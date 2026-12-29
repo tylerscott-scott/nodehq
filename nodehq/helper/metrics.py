@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes as ct
+import math
 import os
 import shutil
 import sys
@@ -16,6 +17,43 @@ from queue import Queue
 from typing import Any
 
 from nodehq.helper.gpu import gpu_percent
+
+NETWORK_FIELDS = ("net_rx_bps", "net_tx_bps")
+
+
+def rate(value: Any) -> float | None:
+    if type(value) in (int, float) and 0 <= value <= sys.float_info.max:
+        return float(value)
+    return None
+
+
+class NetworkRates:
+    """One process-local baseline, accessed serially by the network worker."""
+
+    def __init__(self) -> None:
+        self.previous: tuple[float, int, int] | None = None
+
+    def __call__(self) -> tuple[float | None, float | None]:
+        previous, self.previous = self.previous, None
+        try:
+            import psutil  # Optional, including on standalone helpers.
+
+            counters = psutil.net_io_counters(nowrap=False)
+            rx, tx = counters.bytes_recv, counters.bytes_sent
+            now = time.monotonic()
+        except (ImportError, OSError, AttributeError, NotImplementedError):
+            return None, None
+        if (not math.isfinite(now) or type(rx) is not int or type(tx) is not int
+                or not 0 <= rx < 2**64 or not 0 <= tx < 2**64):
+            return None, None
+        self.previous = now, rx, tx
+        if previous is None:
+            return None, None
+        elapsed = now - previous[0]
+        if elapsed <= 0 or not math.isfinite(elapsed):
+            return None, None
+        # A reset invalidates just that direction for one interval.
+        return rate((rx - previous[1]) / elapsed), rate((tx - previous[2]) / elapsed)
 
 
 def _mach_stats(flavor: int) -> list[int]:
@@ -150,14 +188,28 @@ class _Worker:
 
 
 _workers = {name: _Worker() for name in vars(Providers())}
+_network_worker = _Worker()
+_network = NetworkRates()
 
 
-def collect(providers: Providers = Providers(), *, deadline: float = float("inf")) -> dict[str, Any]:
+def collect_network(*, deadline: float = float("inf")) -> dict[str, float | None]:
+    job, expires = _network_worker.submit(_network)
+    try:
+        values = job.result(timeout=max(0, min(deadline, expires) - time.monotonic()))
+    except TimeoutError:
+        values = None
+    return dict(zip(NETWORK_FIELDS, values or (None, None)))
+
+
+def collect(providers: Providers = Providers(), *, deadline: float = float("inf"),
+            network: bool = True) -> dict[str, Any]:
     # Launch together. Concurrent requests share only the in-flight call and
     # its original deadline, never a backlog of stale work or replacement threads.
     jobs = {key: _workers[key].submit(read) for key, read in vars(providers).items()}
     reasons: dict[str, str] = {}
     result: dict[str, Any] = {"version": 1, "reasons": reasons}
+    if network:
+        result.update(collect_network(deadline=deadline))
     for key, (job, expires) in jobs.items():
         try:
             value = job.result(timeout=max(0, min(deadline, expires) - time.monotonic()))

@@ -34,7 +34,7 @@ from nodehq.services.clipboard import ClipNotFound, Kind
 from nodehq.services.files import list_directory, open_asset, open_shared_file, preview_file
 from nodehq.services.fleet import get_fleet_status
 from nodehq.services.local_ai import LocalAITelemetryService
-from nodehq.services.metrics_history import MetricsHistory, WINDOWS, valid_id
+from nodehq.services.metrics_history import MAX_SPARK_POINTS, MetricsHistory, WINDOWS, valid_id
 from nodehq.services.remote_helper import HelperStats
 from nodehq.services.screen import capture_live_screen, get_screen_info, render_demo_snapshot_png
 from nodehq.services.telemetry import collect_host_stats
@@ -402,16 +402,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     discovery_retry = asyncio.Lock()
 
     @app.get("/api/fleet")
-    async def api_fleet(demo: bool | None = Query(default=None)) -> dict[str, Any]:
+    async def api_fleet(demo: bool | None = Query(default=None),
+                        points: int = Query(default=24, ge=1, le=MAX_SPARK_POINTS)) -> dict[str, Any]:
         nonlocal last_fleet_start
         started = time.monotonic_ns()
+        simulated = _is_demo(demo)
         fleet = await asyncio.to_thread(
             get_fleet_status,
-            demo=_is_demo(demo),
+            demo=simulated,
             windows_hostname=app.state.settings.windows_agent_hostname,
             wol_allowlist=cfg.wol_allowlist,
         )
-        if _is_demo(demo):
+        if simulated:
+            history.attach_sparklines(fleet["devices"], points, demo=True)
             return fleet
         # A delayed status lookup must not restore an older fleet after a
         # newer request has suspended or replaced its associations.
@@ -434,6 +437,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             host_id = next((device["id"] for device in fleet["devices"]
                             if device.get("is_self") and device.get("history_available", True)), None)
             history.set_host_id(host_id, resume=not helpers.suspended)
+            if not helpers.suspended:
+                history.attach_sparklines(fleet["devices"], points, demo=False)
         return fleet
 
     async def retry_discovery() -> None:

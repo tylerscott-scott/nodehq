@@ -308,15 +308,22 @@ export async function verifyHelperCards(browser, url, screenshot, checkWidth) {
       viewport: {width, height: width === 390 ? 844 : 900},
       extraHTTPHeaders: {"Tailscale-User-Login": "operator@example.test"},
     });
-    const sample = {state: "live", fresh_ms: 20000, cpu_pct: 23, gpu_pct: 10, ram: {used: 2 ** 30, total: 2 ** 32}, disk: {used: 2 ** 36, total: 2 ** 38}};
+    const sample = {state: "live", fresh_ms: 20000, cpu_pct: 23, gpu_pct: 10, net_rx_bps: 0, net_tx_bps: null,
+      ram: {used: 2 ** 30, total: 2 ** 32}, disk: {used: 2 ** 36, total: 2 ** 38}};
+    // Hold host readings fixed so a new counter cannot change the layout mid-comparison.
+    await page.route("**/api/telemetry/host", route => route.fulfill({json: {
+      ts: 50000, cpu_percent: 24, memory_percent: 50, disk_percent: 60,
+    }}));
     let paired = false;
     await page.route("**/api/fleet?*", async route => {
       const response = await route.fetch();
       const fleet = await response.json();
-      const box = {...fleet.devices[0], tier: "primary"};
+      const box = {...fleet.devices[0], tier: "primary",
+        sparklines: {ts: [49990, 50000], cpu_percent: [18, 24], memory_percent: [48, 50]}};
       const peer = {...box, id: "peer", is_self: false, name: "Peer", hostname: "peer", os: "linux",
         role: "Tailnet Peer", ip: "100.64.10.12", image: "/static/devices/mini-pc.png"};
       // The server says the reading is ten seconds old. The browser is 45s ahead.
+      delete peer.sparklines;
       if (paired) peer.helper = {...sample, timestamp: Date.now() / 1000 - 55};
       await route.fulfill({json: {...fleet, devices: [box, peer]}});
     });
@@ -381,6 +388,10 @@ export async function verifyHelperCards(browser, url, screenshot, checkWidth) {
     assert.equal(await cpu.getAttribute("value"), "23");
     await page.clock.fastForward(5100);
     await page.waitForSelector('meter[aria-label="CPU usage"][value="41"]', {timeout: 2000});
+    const trends = page.locator('[data-device-id="peer"] .card-sparklines');
+    assert.equal(await trends.locator(".rx b").textContent(), "0 B/s");
+    assert.equal(await trends.locator(".tx").count(), 0);
+    assert.match(await trends.locator(".spark-line.rx").getAttribute("d"), /h0$/);
     assert.equal(await page.textContent(".helper-note"), "");
     assert.equal(await page.textContent('.helper-stats [role="status"]'), "Peer. Helper live");
     assert.deepEqual((await measure(false))[0], before[0]);
@@ -389,13 +400,16 @@ export async function verifyHelperCards(browser, url, screenshot, checkWidth) {
     assert.equal(await page.textContent(".helper-note"), "");
     await page.clock.fastForward(2000);
     assert.equal(await page.textContent(".helper-note"), "Stale");
+    assert.equal(await trends.locator("svg").count(), 0);
     await page.locator("#fleet-grid").evaluate(grid => { grid.hidden = false; });
     await page.clock.fastForward(5100);
     assert.equal(await page.textContent(".helper-note"), "Stale", "A repeat extended an expired sample");
+    assert.equal(await trends.locator("svg").count(), 0);
     await page.clock.fastForward(5100);
     await page.clock.fastForward(8000);
     await page.waitForSelector('meter[aria-label="CPU usage"][value="42"]', {timeout: 2000});
     assert.equal(await page.textContent(".helper-note"), "Stale", "Time in transit revived a reading");
+    assert.equal(await trends.locator("svg").count(), 0);
     // A full fleet refresh also carries cached samples. Hold its response
     // until well past expiry and leave the following poll outstanding.
     await page.evaluate(() => {
@@ -417,6 +431,7 @@ export async function verifyHelperCards(browser, url, screenshot, checkWidth) {
     await page.evaluate(() => window.releaseFleet());
     await page.waitForSelector('meter[aria-label="CPU usage"][value="43"]', {timeout: 2000});
     assert.equal(await page.textContent(".helper-note"), "Stale", "Fleet refresh reset the deadline");
+    assert.equal(await trends.locator("svg").count(), 0);
     await verifyOpaqueLiveCards(page);
     await page.close();
     console.log("Mixed cards, timed-out poll, recovery and delayed responses passed at " + width + "px.");

@@ -27,3 +27,11 @@ Mac verification was limited to syntax and whitespace checks. The CC-382 counts 
 Rebased onto `f6254d9` and kept both sets of Live regressions. Confirmed identity and pairing changes clear old readings even when discovery or configuration fails. The server checks discovery at most once every five seconds on behalf of polling tabs. Dashboard retries back off to 30 seconds. History stays open across refreshes for the same host.
 
 Only syntax, Git ancestry and whitespace checks ran on the Mac. Runtime and visual verification remain pending on Linux with `REQUIRE_E2E=1 ./scripts/test.sh`. No push or merge.
+
+## CC-390 · Device card sparklines
+
+Library and Live cards now share compact CPU, RAM and network trends from the fleet response. Host and helper polls update the charts in place. The optional psutil counters use elapsed monotonic time. Demo series are isolated from live history. Compact rows stay unchanged.
+
+Static review covered missing readings, stale helper expiry, pairing changes, narrow labels and the existing mixed-row layout. All changed Python and JavaScript files passed `python3 -m py_compile` and `node --check`. Runtime checks and visual approval remain pending on Linux. Run the Python suite including the privacy and ledger checks, then inspect the 390px and 1440px Library and Live captures, including reduced motion and transparency.
+
+QC used Agent House Rules, Apple Liquid Glass UI, Modern Web Guidance, Gemini Frontend Design, UI Slop Audit, Anti-slop Copy Pass and local Awesome AI Art references for compact chart captions and spacing. Git and source inspection verified the scope and wiring. The Mac was restricted to syntax checks, so the guidance CLI, pytest, Playwright, axe and ast-grep were deferred.
