@@ -4,8 +4,10 @@ import asyncio
 import hashlib
 import math
 import re
+import threading
 import time
 from collections import deque
+from copy import deepcopy
 from pathlib import Path, PurePath
 from typing import Any
 
@@ -204,6 +206,8 @@ class LocalAITelemetryService:
         self.token_store = token_store
         self.demo_token_store = TokenUsageStore(":memory:")
         self._progress = InferenceProgress(job_stall_seconds)
+        self._snapshot_lock = threading.Lock()
+        self._latest_live_snapshot: dict[str, Any] | None = None
         self.cloud_input_usd_per_1m = cloud_input_usd_per_1m
         self.cloud_output_usd_per_1m = cloud_output_usd_per_1m
         self._live_history: deque[dict[str, Any]] = deque(maxlen=history_size)
@@ -425,6 +429,7 @@ class LocalAITelemetryService:
             past = _safe_float(slot.get("n_past"))
             n_past = int(past) if past is not None and past >= 0 else None
             decoded = _decoded_tokens(slot)
+            processed = _safe_float(slot.get("n_prompt_tokens_processed"))
             used = n_past if n_past is not None else decoded
             if used is not None:
                 ctx_used = max(ctx_used or 0, used)
@@ -445,6 +450,7 @@ class LocalAITelemetryService:
                     "tokens_used": used,
                     "n_past": n_past,
                     "n_decoded": decoded,
+                    "n_prompt_tokens_processed": int(processed) if processed is not None and processed >= 0 else None,
                     "gen_tps": _safe_float(timings.get("predicted_per_second")) if is_processing else None,
                     "draft_accept_pct": slot_draft_pct if is_processing else None,
                 }
@@ -471,24 +477,7 @@ class LocalAITelemetryService:
         generating = (active_slots is not None and active_slots > 0) or any(
             s.get("state") == "generating" for s in normalized_slots
         )
-        activity = self._progress.observe(
-            normalized_slots, generating if active_slots is not None or generating else None,
-            model_path if model_name not in _PLACEHOLDER_MODEL_NAMES else None,
-            (prompt_cum, gen_cum), t, started_at=metrics_started_at,
-        )
-        # None means a stale response. An accepted idle or unknown reading
-        # returns an empty dict and can still contribute to history.
-        if activity is not None:
-            self._live_history.append(point)
-            if self.token_store is not None and (prompt_cum is not None or gen_cum is not None):
-                self.token_store.record_cumulative(
-                    "live",
-                    int(prompt_cum) if prompt_cum is not None else None,
-                    int(gen_cum) if gen_cum is not None else None,
-                    ts=t, source=self._counter_source, started_at=metrics_started_at,
-                )
-        snapshot = {
-            **(activity or {}),
+        snapshot: dict[str, Any] = {
             "mode": "live",
             "telemetry_label": "Live",
             "reachable": True,
@@ -513,7 +502,6 @@ class LocalAITelemetryService:
                 "draft_accepted": draft_accepted,
                 "draft_total": draft_total,
             },
-            "token_usage_24h": self.token_summary("live", t),
             "slots": {
                 "active": active_slots,
                 "total": total_slots,
@@ -521,9 +509,32 @@ class LocalAITelemetryService:
                 "items": normalized_slots,
             },
             "hardware": hw,
-            "history": list(self._live_history),
         }
-        return snapshot if activity is None else self._apply_idle_fallback(snapshot, generating)
+        # Publish the complete snapshot together with its progress clocks.
+        # An accepted idle or unknown sample returns {}, only stale ones return None.
+        with self._snapshot_lock:
+            activity = self._progress.observe(
+                normalized_slots, generating if active_slots is not None or generating else None,
+                model_path if model_name not in _PLACEHOLDER_MODEL_NAMES else None,
+                (prompt_cum, gen_cum), t, started_at=metrics_started_at,
+            )
+            if activity is None:
+                if self._latest_live_snapshot is None:
+                    raise RuntimeError("No completed live snapshot")
+                return deepcopy(self._latest_live_snapshot)
+            self._live_history.append(point)
+            if self.token_store is not None and (prompt_cum is not None or gen_cum is not None):
+                self.token_store.record_cumulative(
+                    "live",
+                    int(prompt_cum) if prompt_cum is not None else None,
+                    int(gen_cum) if gen_cum is not None else None,
+                    ts=t, source=self._counter_source, started_at=metrics_started_at,
+                )
+            snapshot.update(activity)
+            snapshot["token_usage_24h"] = self.token_summary("live", t)
+            snapshot["history"] = list(self._live_history)
+            self._latest_live_snapshot = self._apply_idle_fallback(snapshot, generating)
+            return deepcopy(self._latest_live_snapshot)
 
     async def _ollama_snapshot(self, http: httpx.AsyncClient) -> dict[str, Any] | None:
         """Fallback for Ollama endpoints, which have no llama.cpp /health or /metrics."""

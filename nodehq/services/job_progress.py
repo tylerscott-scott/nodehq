@@ -23,6 +23,7 @@ class _SlotProgress:
     last: float
     past: int | None = None
     decoded: int | None = None
+    prompt_processed: int | None = None
 
 
 class InferenceProgress:
@@ -83,16 +84,21 @@ class InferenceProgress:
                     self._last = now
                 if task is not None:
                     sample.task = task
-                # Context use can stay constant while generation advances. Keep
+                # Context use can stay constant during prefill or decoding. Keep
                 # independent baselines so a missing reading never becomes zero.
                 past, decoded = slot["n_past"], slot["n_decoded"]
+                processed = slot.get("n_prompt_tokens_processed")
                 if ((past is not None and sample.past is not None and past > sample.past)
-                        or (decoded is not None and sample.decoded is not None and decoded > sample.decoded)):
+                        or (decoded is not None and sample.decoded is not None and decoded > sample.decoded)
+                        or (processed is not None and sample.prompt_processed is not None
+                            and processed > sample.prompt_processed)):
                     self._last = sample.last = now
                 if past is not None:
                     sample.past = past
                 if decoded is not None:
                     sample.decoded = decoded
+                if processed is not None:
+                    sample.prompt_processed = processed
                 current[key] = sample
                 slot.update(progress(sample.last, now, self.threshold))
             # A metrics-only poll has no information about individual slots.

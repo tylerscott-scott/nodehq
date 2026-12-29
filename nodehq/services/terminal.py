@@ -21,6 +21,7 @@ TMUX_GENERATION = re.compile(r"[0-9]+-[0-9]+-[0-9]+")
 GENERATION_FORMAT = "#{pid}-#{start_time}-#{session_created}"
 IDENTITY_FORMAT = "#{session_id}|" + GENERATION_FORMAT
 TMUX_KEYS = frozenset({"C-c", "C-l", "Escape", "Tab", "Up", "Down"})
+TMUX_INPUT_CHUNK_BYTES = 4096  # Hex triples leave room for the guard in a 16 KiB message.
 TMUX_FALLBACKS = ("/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "/usr/bin/tmux")
 
 
@@ -380,10 +381,14 @@ class TerminalManager:
         if not demo and self.mode == "tmux":
             if pane is None:
                 raise ValueError("Attach to a pane before sending input.")
-            # if-shell parses a tmux command. Encode literal input (including
-            # Enter) as bytes so quotes and separators can never become syntax.
-            keys = (cmd + "\r").encode().hex(" ")
-            pane.run(f"send-keys -t '{pane.pane_id}' -H {keys}", sending=True)
+            # Hex keeps literal input out of tmux syntax. Recheck the pane for
+            # every chunk and only submit the line after all sends succeed.
+            data = cmd.encode()
+            send = f"send-keys -t '{pane.pane_id}' -H "
+            for offset in range(0, len(data), TMUX_INPUT_CHUNK_BYTES):
+                chunk = data[offset:offset + TMUX_INPUT_CHUNK_BYTES]
+                pane.run(send + chunk.hex(" "), sending=True)
+            pane.run(send + "0d", sending=True)
             lines = self.capture_pane(pane)
             changed_at = time.monotonic()
             deadline = changed_at + 1.5

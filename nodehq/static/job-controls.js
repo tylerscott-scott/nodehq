@@ -157,6 +157,12 @@ export function initJobControls({ state, apiFetch, apiUrl, showDeckToast, attach
     if (state.liveTmux || state.demo) return poll.refresh();
   }
 
+  function applyCreation(sessions, revision) {
+    // A GET started during Create can have a higher revision but older rows.
+    poll.invalidate();
+    return replaceSessions(sessions, revision);
+  }
+
   function reconcile() {
     applied = nextRevision();
     poll.invalidate();
@@ -235,5 +241,5 @@ export function initJobControls({ state, apiFetch, apiUrl, showDeckToast, attach
       }
     }
   });
-  return { nextRevision, replaceSessions, acknowledge, reconcile, refresh, clearSelection };
+  return { nextRevision, applyCreation, acknowledge, reconcile, refresh, clearSelection };
 }

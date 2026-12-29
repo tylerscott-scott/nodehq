@@ -17,6 +17,11 @@
 | Slot reuse passed a stalled clock to a new task. | `tests/test_local_ai_and_telemetry.py::test_new_task_resets_only_its_slot_and_aggregate` |
 | Demo summaries used live pricing settings. | `tests/test_job_controls_and_stalled.py::test_demo_progress_and_stop_are_isolated` |
 | The palette check allowed red, pink, green and mint. | `tests/test_job_controls_and_stalled.py::test_dashboard_palette_only_blue_and_neutrals` |
+| The real tmux test used a different HTTP origin for toolbar keys and never reached the synchronized pane check. | `tests/test_terminal_and_screen.py::test_real_tmux_immediate_and_delayed_output` |
+| A poll started during Create could remove the new session before attachment. | `tests/e2e/job-controls.mjs::verifySessionRaces` |
+| Hex expansion pushed long commands past the tmux message limit. | `tests/test_terminal_and_screen.py::test_long_tmux_input_guards_each_chunk_before_enter` |
+| Prefill showed Stalled while the prompt counter advanced and decoding had yet to start. | `tests/test_local_ai_and_telemetry.py::test_prefill_growth_refreshes_only_processing_slot_and_aggregate` |
+| Rejected telemetry responses returned stale counters and dropped both progress badges. | `tests/test_local_ai_and_telemetry.py::test_delayed_slots_cannot_roll_back_newer_reading` |
 
 ### Lessons learned
 

@@ -141,8 +141,8 @@ def test_terminal_limits_and_live_key_allowlist(settings, monkeypatch, tmp_path)
             ws.send_json({"type": "input", "data": "sample private input"})
             assert ws.receive_json() == {"type": "snapshot", "session": "demo", "pane_id": "%3", "lines": ["ready"]}
             sends = [args[-1] for args in argv if " -H " in args[-1]]
-            assert len(sends) == 1 and "send-keys -t '%3'" in sends[0]
-            assert bytes.fromhex(sends[0].split(" -H ")[1]) == b"sample private input\r"
+            assert len(sends) == 2 and all("send-keys -t '%3'" in send for send in sends)
+            assert [bytes.fromhex(send.split(" -H ")[1]) for send in sends] == [b"sample private input", b"\r"]
             pane += "later\n\n"
             assert reader.submit(ws.receive_json).result(timeout=3) == {
                 "type": "snapshot", "session": "demo", "pane_id": "%3", "lines": ["ready", "", "later"],
@@ -166,6 +166,37 @@ def test_terminal_limits_and_live_key_allowlist(settings, monkeypatch, tmp_path)
                and e["result"] == "ok" for e in map(json.loads, content.splitlines()))
 
 
+@pytest.mark.parametrize("reject_second", [False, True])
+def test_long_tmux_input_guards_each_chunk_before_enter(monkeypatch, reject_second):
+    from nodehq.services.terminal import LivePane, TerminalManager
+
+    terminal = TerminalManager("tmux", allowlist_configured=True)
+    pane = LivePane("$1", "42-90-100", "%3")
+    command = "a" * 4095 + "€" + "b" * 1902  # 6,000 bytes, including a split UTF-8 character
+    sends = []
+
+    def tmux(args, **kwargs):
+        assert sum(len(arg.encode()) + 1 for arg in args) < 16 * 1024
+        assert args[1:5] == ["if-shell", "-F", "-t", "$1:.%3"]
+        if "send-keys" in args[-1]:
+            assert "#{pane_synchronized}" in args[-2] and "$1|42-90-100|%3|0" in args[-2]
+            assert "send-keys -t '%3' -H " in args[-1]
+            sends.append(bytes.fromhex(args[-1].split(" -H ")[1]))
+            if reject_second and len(sends) == 2:
+                return subprocess.CompletedProcess(args, 0, stdout="")
+        return subprocess.CompletedProcess(args, 0, stdout="nodehq-ok\n")
+
+    monkeypatch.setattr(subprocess, "run", tmux)
+    if reject_second:
+        with pytest.raises(ValueError, match="Pane unavailable"):
+            terminal.execute_command("build", command, demo=False, pane=pane)
+        assert len(sends) == 2 and b"\r" not in b"".join(sends)
+    else:
+        terminal.execute_command("build", command, demo=False, pane=pane)
+        assert len(sends) >= 3 and sends[-1] == b"\r"
+        assert b"".join(sends[:-1]) == command.encode()
+
+
 @pytest.mark.skipif(not shutil.which("tmux"), reason="tmux is not installed")
 def test_real_tmux_immediate_and_delayed_output(settings, monkeypatch):
     def tmux_only(args, **kwargs):
@@ -182,7 +213,8 @@ def test_real_tmux_immediate_and_delayed_output(settings, monkeypatch):
                        check=True, timeout=5)
         try:
             app = create_app(cfg)
-            with ThreadPoolExecutor(max_workers=1) as reader, TestClient(app, headers=headers) as client:
+            with (ThreadPoolExecutor(max_workers=1) as reader,
+                  TestClient(app, base_url="http://localhost", headers=headers) as client):
                 with client.websocket_connect("ws://localhost/ws/terminal?session=polish") as ws:
                     attached = ws.receive_json()
                     original = attached["pane_id"]
@@ -210,7 +242,8 @@ def test_real_tmux_immediate_and_delayed_output(settings, monkeypatch):
                     subprocess.run(["tmux", "set-window-option", "-t", "polish:", "synchronize-panes", "on"],
                                    check=True, timeout=5)
                     target = {k: attached[k] for k in ("session", "session_id", "generation", "pane_id")}
-                    assert client.post("/api/terminal/key", json={**target, "key": "C-c"}).status_code == 400
+                    rejected = client.post("/api/terminal/key", json={**target, "key": "C-c"})
+                    assert rejected.status_code == 400 and "Pane unavailable" in rejected.json()["detail"]
         finally:
             subprocess.run(["tmux", "kill-server"], timeout=5, check=False)
 

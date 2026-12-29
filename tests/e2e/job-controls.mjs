@@ -336,6 +336,41 @@ async function verifySessionRaces(browser, baseUrl) {
     await page.waitForSelector('.session-btn[data-session="' + name + '"]');
     assert.match(await page.textContent("#deck-toast"), name === "timeout" ? /confirm creation/ : /Session created/);
   }
+
+  // A poll started during Create can still return the pre-creation list
+  // after the new row appears but before the socket acknowledges it.
+  const freshSocket = new Promise(resolve => { onSocket = resolve; });
+  const fresh = { ...one, name: "fresh", session_id: "$9" };
+  await page.evaluate(({ before, session }) => {
+    const fetch = window.fetch.bind(window);
+    window.fetch = (url, options = {}) => {
+      if (new URL(url, location.href).pathname !== "/api/terminal/sessions") return fetch(url, options);
+      // Only hold the first GET during Create, even if another timer fires.
+      if (options.method !== "POST" && (!window.finishCreate || window.finishList)) return fetch(url, options);
+      return new Promise(resolve => {
+        if (options.method === "POST") {
+          window.finishCreate = () => resolve(Response.json({ session, sessions: [...before, session] }));
+        } else {
+          window.listSignal = options.signal;
+          window.finishList = () => resolve(Response.json({ sessions: before }));
+        }
+      });
+    };
+  }, { before: sessions, session: fresh });
+  sessions = [...sessions, fresh];
+  await page.fill("#new-session-name", fresh.name);
+  await page.click("#new-session-form button");
+  await page.click("#tab-btn-terminal");
+  await page.waitForFunction(() => !!window.finishList);
+  await page.evaluate(() => window.finishCreate());
+  await page.waitForSelector('[data-session="fresh"]');
+  const attachFresh = await freshSocket;
+  assert.ok(await page.evaluate(() => window.listSignal.aborted));
+  await page.evaluate(() => window.finishList());
+  assert.equal(await page.textContent("#term-active-label"), "Connecting…");
+  attachFresh();
+  await page.waitForSelector('.session-btn.active[data-session="fresh"]');
+  assert.ok(await page.isEnabled("#term-input"));
   assert.deepEqual(errors, []);
   await page.close();
 }

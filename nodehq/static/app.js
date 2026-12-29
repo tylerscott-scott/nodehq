@@ -1997,7 +1997,7 @@ async function init() {
         return;
       }
       if (inp.value === name) inp.value = "";
-      const listed = jobControls.replaceSessions(data.sessions, listRevision);
+      const listed = jobControls.applyCreation(data.sessions, listRevision);
       if (!listed || !data.sessions.some(s => sameSession(s, data.session))) {
         if (state.liveTmux) detachSession();
         showDeckToast("Session created. Refreshing the list…");
