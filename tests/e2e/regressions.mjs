@@ -516,6 +516,7 @@ export async function verifyLive(browser, url, screenshot, checkWidth) {
     await screenshot(page, "live-files-" + width + ".png");
     await tab("constellation");
     await page.waitForSelector("#constellation-svg .const-node");
+    await verifyConstellationLayout(page, "live-" + width);
     await tab("terminal");
     await page.fill("#term-input", "echo live-check");
     await page.press("#term-input", "Enter");
@@ -673,3 +674,92 @@ export async function verifyHelperCards(browser, url, screenshot, checkWidth) {
     console.log("Mixed cards, timed-out poll, recovery and delayed responses passed at " + width + "px.");
   }
 }
+
+export async function verifyConstellationLayout(page, label) {
+  await page.waitForSelector("#constellation-svg .const-node");
+  const issues = await page.evaluate((ctxLabel) => {
+    const svg = document.getElementById("constellation-svg");
+    const vb = svg.viewBox.baseVal;
+    const box = (el) => {
+      const b = el.getBBox();
+      return { x: b.x, y: b.y, w: b.width, h: b.height };
+    };
+    const overlap = (a, b, pad = 0) =>
+      !(a.x + a.w + pad <= b.x || b.x + b.w + pad <= a.x || a.y + a.h + pad <= b.y || b.y + b.h + pad <= a.y);
+    const circleHit = (c, rc, pad = 0) => {
+      const nx = Math.max(rc.x, Math.min(c.x, rc.x + rc.w));
+      const ny = Math.max(rc.y, Math.min(c.y, rc.y + rc.h));
+      const dx = c.x - nx;
+      const dy = c.y - ny;
+      return dx * dx + dy * dy < (c.r + pad) * (c.r + pad);
+    };
+    const nodes = [...svg.querySelectorAll(".const-node")].map((g) => {
+      const d = g.querySelector(".const-node-disc");
+      return {
+        id: g.dataset.nodeId,
+        circle: { x: +d.getAttribute("cx"), y: +d.getAttribute("cy"), r: +d.getAttribute("r") },
+        title: box(g.querySelector(".const-node-title")),
+        sub: box(g.querySelector(".const-node-sub")),
+      };
+    });
+    const pills = [...svg.querySelectorAll(".const-pill")].map((g) => ({
+      to: g.dataset.linkTo,
+      text: g.querySelector(".const-pill-text").textContent,
+      bg: box(g.querySelector(".const-pill-bg")),
+      txt: box(g.querySelector(".const-pill-text")),
+    }));
+    const found = [];
+    for (const p of pills) {
+      if (p.bg.x < 0 || p.bg.y < 0 || p.bg.x + p.bg.w > vb.width || p.bg.y + p.bg.h > vb.height) {
+        found.push(`${ctxLabel}: pill ${p.to} (${p.text}) clipped outside viewBox`);
+      }
+      if (p.txt.w > p.bg.w - 4) {
+        found.push(`${ctxLabel}: pill ${p.to} (${p.text}) text overflows pill box`);
+      }
+      for (const n of nodes) {
+        if (circleHit(n.circle, p.bg, 2)) found.push(`${ctxLabel}: pill ${p.to} hits circle ${n.id}`);
+        if (overlap(p.bg, n.title, 4)) found.push(`${ctxLabel}: pill ${p.to} hits title ${n.id}`);
+        if (overlap(p.bg, n.sub, 4)) found.push(`${ctxLabel}: pill ${p.to} hits sub ${n.id}`);
+      }
+    }
+    for (let i = 0; i < pills.length; i++) {
+      for (let j = i + 1; j < pills.length; j++) {
+        if (overlap(pills[i].bg, pills[j].bg, 2)) {
+          found.push(`${ctxLabel}: pill ${pills[i].to} hits pill ${pills[j].to}`);
+        }
+      }
+    }
+    for (let i = 0; i < nodes.length; i++) {
+      for (let j = i + 1; j < nodes.length; j++) {
+        const a = nodes[i], b = nodes[j];
+        if (
+          overlap(a.title, b.title, 2) ||
+          overlap(a.title, b.sub, 2) ||
+          overlap(a.sub, b.title, 2) ||
+          overlap(a.sub, b.sub, 2)
+        ) {
+          found.push(`${ctxLabel}: device labels ${a.id} and ${b.id} overlap`);
+        }
+        if (
+          circleHit(a.circle, b.title, 1) ||
+          circleHit(a.circle, b.sub, 1) ||
+          circleHit(b.circle, a.title, 1) ||
+          circleHit(b.circle, a.sub, 1)
+        ) {
+          found.push(`${ctxLabel}: device label hits circle (${a.id}/${b.id})`);
+        }
+      }
+    }
+    const hub = nodes.find((n) => n.id === "workstation");
+    const ipadPill = pills.find((p) => p.to === "ipad");
+    if (hub && ipadPill) {
+      const gap = ipadPill.bg.y - (hub.sub.y + hub.sub.h);
+      if (gap < 16) {
+        found.push(`${ctxLabel}: Direct · 25ms pill only ${gap.toFixed(1)}px below Mac Studio label`);
+      }
+    }
+    return found;
+  }, label);
+  assert.deepEqual(issues, [], issues.join("; "));
+}
+

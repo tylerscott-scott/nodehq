@@ -209,7 +209,10 @@ function switchTab(tabName) {
 
   if (tabName === "connections") { fetchFleet(); fetchLocalAI(); fetchServices(); }
   if (tabName === "local-ai") fetchLocalAI();
-  if (tabName === "constellation") fetchTopology();
+  if (tabName === "constellation") {
+    if (state.lastTopology) renderTopology(state.lastTopology);
+    fetchTopology();
+  }
   if (tabName === "terminal") ensureTerminalWS();
   if (tabName === "files") fetchFiles(state.currentPath);
   syncClipboardVisibility?.();
@@ -1048,35 +1051,130 @@ function constPillText(link) {
   return ms ? "Link · " + ms : "Idle";
 }
 
-/* Lay the hub in the middle and every other device on a wide ellipse. */
+/* Lay the hub in the middle and arrange any number of peers without label overlap. */
 function layoutConstellation(nodes) {
   const hub = nodes.find((n) => n.is_hub) || nodes[0];
   const others = nodes.filter((n) => n !== hub);
-  const cx = CONST_W / 2;
-  const cy = CONST_MOBILE ? 300 : 262;
-  const rx = CONST_MOBILE ? 104 : 345;
-  const ry = CONST_MOBILE ? 196 : 172;
+  const n = others.length;
   const out = [];
-  if (hub) out.push(Object.assign({}, hub, { x: cx, y: cy, r: CONST_MOBILE ? 32 : 36, hub: true }));
-  const n = Math.max(1, others.length);
-  // Phone: fixed slots (top pair, upper sides, bottom pair) so side labels never sit beside the hub label.
-  const slots = [[-128, -196], [128, -196], [-124, -78], [124, -78], [-80, 196], [80, 196]];
-  others.forEach((d, i) => {
-    const ang = -Math.PI / 2 + (2 * Math.PI * i) / n + (n > 1 ? Math.PI / n : 0);
-    if (CONST_MOBILE && n === 6) {
-      out.push(Object.assign({}, d, { x: Math.round(cx + slots[i][0]), y: Math.round(cy + slots[i][1]), r: 25, hub: false }));
-      return;
+
+  let width = CONST_MOBILE ? 360 : 920;
+  let height = CONST_MOBILE ? 600 : 540;
+  let cx = width / 2;
+  let cy = CONST_MOBILE ? 288 : 262;
+  const hubR = CONST_MOBILE ? 30 : n > 8 ? 34 : 36;
+  const peerR = CONST_MOBILE ? (n >= 7 ? 22 : 24) : n > 12 ? 22 : n > 8 ? 24 : 27;
+
+  if (CONST_MOBILE) {
+    if (n === 5) {
+      height = 610;
+      cy = 286;
+      const slots = [[76, -168], [112, 92], [0, 216], [-112, 92], [-76, -168]];
+      if (hub) out.push(Object.assign({}, hub, { x: cx, y: cy, r: hubR, hub: true }));
+      others.forEach((d, i) => {
+        out.push(Object.assign({}, d, {
+          x: Math.round(cx + slots[i][0]),
+          y: Math.round(cy + slots[i][1]),
+          r: peerR,
+          hub: false,
+        }));
+      });
+    } else if (n === 6) {
+      height = 640;
+      cy = 310;
+      const slots = [[-88, -196], [88, -196], [-114, -46], [114, -46], [-88, 198], [88, 198]];
+      if (hub) out.push(Object.assign({}, hub, { x: cx, y: cy, r: hubR, hub: true }));
+      others.forEach((d, i) => {
+        out.push(Object.assign({}, d, {
+          x: Math.round(cx + slots[i][0]),
+          y: Math.round(cy + slots[i][1]),
+          r: peerR,
+          hub: false,
+        }));
+      });
+    } else if (n >= 7) {
+      const topCount = Math.ceil(n / 2);
+      const botCount = n - topCount;
+      const topRows = Math.ceil(topCount / 2);
+      const botRows = Math.ceil(botCount / 2);
+      const rowGap = 114;
+      const hubTopClear = 116;
+      const hubBotClear = 152;
+      const padY = 78;
+      cy = Math.round(padY + Math.max(0, topRows - 1) * rowGap + hubTopClear);
+      height = Math.round(cy + hubBotClear + Math.max(0, botRows - 1) * rowGap + padY);
+      const leftX = 76;
+      const rightX = width - 76;
+      if (hub) out.push(Object.assign({}, hub, { x: cx, y: cy, r: hubR, hub: true }));
+      // Place top half in paired rows moving upward from the hub.
+      let idx = 0;
+      for (let r = 0; r < topRows; r++) {
+        const y = Math.round(cy - hubTopClear - r * rowGap);
+        const remaining = topCount - idx;
+        if (remaining === 1) {
+          out.push(Object.assign({}, others[idx++], { x: cx, y, r: peerR, hub: false }));
+        } else {
+          out.push(Object.assign({}, others[idx++], { x: leftX, y, r: peerR, hub: false }));
+          out.push(Object.assign({}, others[idx++], { x: rightX, y, r: peerR, hub: false }));
+        }
+      }
+      // Place bottom half in paired rows moving downward below the hub label.
+      for (let r = 0; r < botRows; r++) {
+        const y = Math.round(cy + hubBotClear + r * rowGap);
+        const remaining = n - idx;
+        if (remaining === 1) {
+          out.push(Object.assign({}, others[idx++], { x: cx, y, r: peerR, hub: false }));
+        } else {
+          out.push(Object.assign({}, others[idx++], { x: leftX, y, r: peerR, hub: false }));
+          out.push(Object.assign({}, others[idx++], { x: rightX, y, r: peerR, hub: false }));
+        }
+      }
+    } else {
+      height = 580;
+      cy = 285;
+      const rx = 112;
+      const ry = 186;
+      if (hub) out.push(Object.assign({}, hub, { x: cx, y: cy, r: hubR, hub: true }));
+      const count = Math.max(1, n);
+      others.forEach((d, i) => {
+        const ang = -Math.PI / 2 + (2 * Math.PI * i) / count + (count > 1 ? Math.PI / count : 0);
+        out.push(Object.assign({}, d, {
+          x: Math.round(cx + rx * Math.cos(ang)),
+          y: Math.round(cy + ry * Math.sin(ang)),
+          r: peerR,
+          hub: false,
+        }));
+      });
     }
-    out.push(Object.assign({}, d, {
-      x: Math.round(cx + rx * Math.cos(ang)),
-      y: Math.round(cy + ry * Math.sin(ang)),
-      r: CONST_MOBILE ? 25 : 27,
-      hub: false,
-    }));
+  } else {
+    if (n > 8) {
+      height = Math.min(1100, 540 + (n - 8) * 56);
+      cy = Math.round(height / 2);
+    }
+    if (hub) out.push(Object.assign({}, hub, { x: cx, y: cy, r: hubR, hub: true }));
+    const count = Math.max(1, n);
+    const rxBase = n > 8 ? 355 : 345;
+    const ryBase = n > 8 ? Math.round((height - 176) / 2) : 172;
+    others.forEach((d, i) => {
+      const ang = -Math.PI / 2 + (2 * Math.PI * i) / count + (count > 1 ? Math.PI / count : 0);
+      const ringScale = n > 8 ? (i % 2 === 0 ? 1.04 : 0.72) : 1;
+      const px = Math.round(Math.max(82, Math.min(width - 82, cx + rxBase * ringScale * Math.cos(ang))));
+      const py = Math.round(Math.max(82, Math.min(height - 82, cy + ryBase * ringScale * Math.sin(ang))));
+      out.push(Object.assign({}, d, { x: px, y: py, r: peerR, hub: false }));
+    });
+  }
+
+  CONST_W = width;
+  CONST_H = height;
+
+  // Labels for upper-band peers sit above the circle so links toward the hub stay clear.
+  out.forEach((p) => {
+    p.labelAbove = !p.hub && p.y < cy - 30;
+    const titleHalf = (String(p.label || "").length * 13 * 0.6) / 2 + 6;
+    const subHalf = (String(p.sub || "").length * 10.5 * 0.56) / 2 + 6;
+    const half = Math.max(titleHalf, subHalf);
+    p.labelX = Math.round(Math.max(half + 6, Math.min(CONST_W - half - 6, p.x)));
   });
-  // Labels for nodes in the upper band sit above the circle so the link
-  // running down toward the hub never crosses the device name.
-  out.forEach((p) => { p.labelAbove = !p.hub && p.y < cy - 60; });
   return out;
 }
 
@@ -1090,16 +1188,84 @@ function constCircleHitsRect(c, rc, pad) {
   const rr = c.r + pad;
   return dx * dx + dy * dy < rr * rr;
 }
+function constEstimateTextBox(x, y, text, fontSize, fontWeight) {
+  const str = String(text || "");
+  if (!str) return { x, y: y - fontSize, w: 0, h: 0 };
+  const factor = fontWeight >= 700 ? 0.62 : fontWeight >= 600 ? 0.58 : 0.56;
+  const w = Math.max(20, str.length * fontSize * factor + 6);
+  const h = fontSize * 1.2;
+  return { x: x - w / 2, y: y - fontSize * 0.9, w, h };
+}
+function constMergeBoxes(est, measured) {
+  if (!measured || measured.width <= 0 || measured.height <= 0) return est;
+  if (est.w <= 0 || est.h <= 0) return { x: measured.x, y: measured.y, w: measured.width, h: measured.height };
+  const x1 = Math.min(est.x, measured.x);
+  const y1 = Math.min(est.y, measured.y);
+  const x2 = Math.max(est.x + est.w, measured.x + measured.width);
+  const y2 = Math.max(est.y + est.h, measured.y + measured.height);
+  return { x: x1, y: y1, w: x2 - x1, h: y2 - y1 };
+}
+function constRectDist(a, b) {
+  const dx = Math.max(0, b.x - (a.x + a.w), a.x - (b.x + b.w));
+  const dy = Math.max(0, b.y - (a.y + a.h), a.y - (b.y + b.h));
+  return Math.hypot(dx, dy);
+}
+function constCircleRectDist(c, rc) {
+  const nx = Math.max(rc.x, Math.min(c.x, rc.x + rc.w));
+  const ny = Math.max(rc.y, Math.min(c.y, rc.y + rc.h));
+  return Math.hypot(c.x - nx, c.y - ny) - c.r;
+}
+function constMinClearance(rc, obstacles, placedPills) {
+  let minD = Math.min(rc.x, rc.y, CONST_W - (rc.x + rc.w), CONST_H - (rc.y + rc.h));
+  for (const o of obstacles) {
+    const d = o.kind === "circle" ? constCircleRectDist(o, rc) : constRectDist(o, rc);
+    if (d < minD) minD = d;
+  }
+  for (const p of placedPills) {
+    const d = constRectDist(p, rc);
+    if (d < minD) minD = d;
+  }
+  return minD;
+}
+function constLinkClearSpan(a, b, endObstacles, margin) {
+  const dx = b.x - a.x, dy = b.y - a.y;
+  let bestStart = -1, bestEnd = -1, runStart = -1;
+  for (let step = 4; step <= 96; step++) {
+    const t = step / 100;
+    const px = a.x + dx * t, py = a.y + dy * t;
+    const pt = { x: px - 1, y: py - 1, w: 2, h: 2 };
+    let blocked = false;
+    for (const o of endObstacles) {
+      if (o.kind === "circle" ? constCircleHitsRect(o, pt, margin) : constRectsOverlap(o, pt, margin)) {
+        blocked = true;
+        break;
+      }
+    }
+    if (!blocked) {
+      if (runStart < 0) runStart = t;
+      if (t - runStart > bestEnd - bestStart) {
+        bestStart = runStart;
+        bestEnd = t;
+      }
+    } else {
+      runStart = -1;
+    }
+  }
+  if (bestStart >= 0 && bestEnd >= bestStart) {
+    return { tMin: bestStart, tMax: bestEnd, tCenter: (bestStart + bestEnd) / 2 };
+  }
+  // Fallback bias away from the hub's downward label when the link points downward.
+  const tCenter = dy > 20 && !a.labelAbove ? 0.64 : 0.52;
+  return { tMin: Math.max(0.2, tCenter - 0.12), tMax: Math.min(0.8, tCenter + 0.12), tCenter };
+}
 
 function renderTopology(data) {
   state.lastTopology = data;
   const svg = qs("constellation-svg");
   // Phones get a tall, narrow coordinate space so labels render at readable size.
   CONST_MOBILE = window.innerWidth <= 640;
-  CONST_W = CONST_MOBILE ? 340 : 920;
-  CONST_H = CONST_MOBILE ? 600 : 540;
-  svg.setAttribute("viewBox", "0 0 " + CONST_W + " " + CONST_H);
   const placed = layoutConstellation(data.nodes || []);
+  svg.setAttribute("viewBox", "0 0 " + CONST_W + " " + CONST_H);
   const empty = qs("constellation-empty");
   empty.hidden = placed.length > 0;
   empty.textContent = placed.length ? "" : data.notice || "No nodes to map. Check Tailscale on the NodeHQ host.";
@@ -1133,6 +1299,7 @@ function renderTopology(data) {
 
   let defs = "<defs>";
   let nodesSvg = "";
+  const labelMeta = [];
   placed.forEach((n, i) => {
     const dotColor = n.status === "online" ? pal.online : n.status === "idle" ? pal.idle : pal.offline;
     const r = n.r;
@@ -1143,76 +1310,157 @@ function renderTopology(data) {
     defs += '<clipPath id="' + clipId + '"><circle cx="' + n.x + '" cy="' + n.y + '" r="' + (r - 2.5) + '"/></clipPath>';
     const titleY = n.labelAbove ? n.y - r - 22 : n.y + r + 17;
     const subY = n.labelAbove ? n.y - r - 8 : n.y + r + 32;
+    const lx = n.labelX != null ? n.labelX : n.x;
+    labelMeta.push(
+      { nodeId: n.id, est: constEstimateTextBox(lx, titleY, n.label, 13, 700) },
+      { nodeId: n.id, est: constEstimateTextBox(lx, subY, n.sub, 10.5, 400) }
+    );
     nodesSvg +=
       '<g class="const-node" data-node-id="' + escapeHtml(n.id) + '">' +
       '<circle class="const-node-disc" cx="' + n.x + '" cy="' + n.y + '" r="' + r + '" fill="#ffffff" stroke="' + dotColor + '" stroke-width="2.5"/>' +
       '<image class="const-node-img" href="' + escapeHtml(constImageFor(n)) + '" x="' + (n.x - box / 2).toFixed(1) + '" y="' + (n.y - box / 2).toFixed(1) +
       '" width="' + box.toFixed(1) + '" height="' + box.toFixed(1) + '" preserveAspectRatio="' + (wide ? "xMidYMid slice" : "xMidYMid meet") + '" clip-path="url(#' + clipId + ')"/>' +
       '<circle class="const-node-dot" cx="' + (n.x + r * 0.7).toFixed(1) + '" cy="' + (n.y - r * 0.7).toFixed(1) + '" r="5" fill="' + dotColor + '" stroke="#ffffff" stroke-width="1.5"/>' +
-      '<text class="const-node-title" x="' + n.x + '" y="' + titleY + '" text-anchor="middle" fill="' + pal.nodeText + '" font-size="13" font-weight="700">' + escapeHtml(n.label) + "</text>" +
-      '<text class="const-node-sub" x="' + n.x + '" y="' + subY + '" text-anchor="middle" fill="' + pal.nodeSub + '" font-size="10.5">' + escapeHtml(n.sub) + "</text>" +
+      '<text class="const-node-title" x="' + lx + '" y="' + titleY + '" text-anchor="middle" fill="' + pal.nodeText + '" font-size="13" font-weight="700">' + escapeHtml(n.label) + "</text>" +
+      '<text class="const-node-sub" x="' + lx + '" y="' + subY + '" text-anchor="middle" fill="' + pal.nodeSub + '" font-size="10.5">' + escapeHtml(n.sub) + "</text>" +
       "</g>";
   });
   defs += "</defs>";
 
-  svg.innerHTML = defs + linesSvg + nodesSvg;
-
-  // Measure every circle and label, then place each latency pill where it hits nothing.
-  const obstacles = [];
-  placed.forEach((n) => obstacles.push({ kind: "circle", x: n.x, y: n.y, r: n.r + 6 }));
-  svg.querySelectorAll(".const-node-title, .const-node-sub").forEach((t) => {
-    const b = t.getBBox();
-    obstacles.push({ kind: "rect", x: b.x, y: b.y, w: b.width, h: b.height });
+  // Render nodes plus hidden pill probe texts so getBBox() can measure both labels and pills when visible.
+  let probeSvg = "";
+  const pillTexts = links.map((l) => constPillText(l));
+  pillTexts.forEach((text, i) => {
+    probeSvg += '<text class="const-pill-probe" data-idx="' + i + '" x="-9999" y="-9999" font-size="10.5" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, ui-sans-serif, system-ui, sans-serif">' + escapeHtml(text) + "</text>";
   });
+  svg.innerHTML = defs + linesSvg + nodesSvg + probeSvg;
+
+  // Measure every circle and label (combining analytical fallback + live getBBox so hidden renders stay accurate).
+  const obstacles = [];
+  const nodeObstacles = new Map();
+  const addNodeObstacle = (nodeId, obs) => {
+    obstacles.push(obs);
+    if (!nodeObstacles.has(nodeId)) nodeObstacles.set(nodeId, []);
+    nodeObstacles.get(nodeId).push(obs);
+  };
+  placed.forEach((n) => addNodeObstacle(n.id, { kind: "circle", x: n.x, y: n.y, r: n.r + 6 }));
+  const textEls = svg.querySelectorAll(".const-node-title, .const-node-sub");
+  labelMeta.forEach((meta, i) => {
+    let measured = null;
+    try {
+      const el = textEls[i];
+      if (el && typeof el.getBBox === "function") measured = el.getBBox();
+    } catch {}
+    const box = constMergeBoxes(meta.est, measured);
+    if (box.w > 0 && box.h > 0) addNodeObstacle(meta.nodeId, { kind: "rect", x: box.x, y: box.y, w: box.w, h: box.h });
+  });
+  const measuredPillWidths = [];
+  const probeEls = svg.querySelectorAll(".const-pill-probe");
+  for (let i = 0; i < pillTexts.length; i++) {
+    let mw = 0;
+    try {
+      const el = probeEls[i];
+      if (el && typeof el.getBBox === "function") mw = el.getBBox().width || 0;
+    } catch {}
+    measuredPillWidths.push(mw);
+  }
+
   const placedPills = [];
   let pillsSvg = "";
-  const hits = (rc) => {
-    if (rc.x < 4 || rc.y < 4 || rc.x + rc.w > CONST_W - 4 || rc.y + rc.h > CONST_H - 4) return true;
+  const makeHits = (circlePad, labelPad, pillPad) => (rc) => {
+    if (rc.x < 6 || rc.y < 6 || rc.x + rc.w > CONST_W - 6 || rc.y + rc.h > CONST_H - 6) return true;
     for (const o of obstacles) {
-      if (o.kind === "circle" ? constCircleHitsRect(o, rc, 3) : constRectsOverlap(o, rc, 5)) return true;
+      if (o.kind === "circle" ? constCircleHitsRect(o, rc, circlePad) : constRectsOverlap(o, rc, labelPad)) return true;
     }
-    return placedPills.some((p) => constRectsOverlap(p, rc, 6));
+    return placedPills.some((p) => constRectsOverlap(p, rc, pillPad));
   };
-  for (const link of links) {
+
+  const tShifts = [0, 0.04, -0.04, 0.08, -0.08, 0.12, -0.12, 0.16, -0.16, 0.22, -0.22, 0.28, -0.28];
+  const perpOffs = [0, 14, -14, 22, -22, 30, -30, 40, -40, 52, -52, 66, -66, 82, -82];
+
+  links.forEach((link, linkIdx) => {
     const a = nodeMap.get(link.from), b = nodeMap.get(link.to);
     const isDirect = link.transport === "DIRECT";
     const stroke = isDirect ? pal.direct : pal.relay;
-    const text = constPillText(link);
-    const w = Math.max(58, Math.round(text.length * 6.3 + 20)), h = 19;
+    const text = pillTexts[linkIdx];
+    const w = Math.max(60, Math.ceil(Math.max(measuredPillWidths[linkIdx] || 0, text.length * 6.5) + 22));
+    const h = 20;
     const dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy) || 1;
     const px = -dy / len, py = dx / len;
-    let best = null;
-    const ts = [0.5, 0.44, 0.56, 0.38, 0.62, 0.32, 0.68, 0.26, 0.74];
-    const offs = [0, 18, -18, 30, -30, 42, -42, 56, -56, 70, -70, 86, -86];
-    for (const t of ts) {
-      for (const off of offs) {
-        const cxp = a.x + dx * t + px * off, cyp = a.y + dy * t + py * off;
-        const rc = { x: cxp - w / 2, y: cyp - h / 2, w, h };
-        if (hits(rc)) continue;
-        const score = Math.abs(t - 0.5) * 220 + Math.abs(off) * 0.8;
-        if (!best || score < best.score) best = { rc, cxp, cyp, score, t, off };
+    const endObs = [...(nodeObstacles.get(a.id) || []), ...(nodeObstacles.get(b.id) || [])];
+    const span = constLinkClearSpan(a, b, endObs, h / 2 + 8);
+    const tCenter = span.tCenter;
+
+    const searchOnLink = (hits) => {
+      let best = null;
+      for (const dt of tShifts) {
+        const t = Math.max(0.16, Math.min(0.84, tCenter + dt));
+        for (const off of perpOffs) {
+          const cxp = a.x + dx * t + px * off;
+          const cyp = a.y + dy * t + py * off;
+          const rc = { x: cxp - w / 2, y: cyp - h / 2, w, h };
+          if (hits(rc)) continue;
+          const clear = Math.min(24, constMinClearance(rc, obstacles, placedPills));
+          const score = Math.abs(t - tCenter) * 140 + Math.abs(off) * 1.15 - clear * 0.4;
+          if (!best || score < best.score) best = { rc, cxp, cyp, score, t, off };
+        }
       }
-      if (best && best.t === t && Math.abs(best.off) <= 18) break;
+      return best;
+    };
+
+    const searchSpiral = (hits) => {
+      const originX = a.x + dx * tCenter;
+      const originY = a.y + dy * tCenter;
+      for (let rad = 12; rad <= 220; rad += 12) {
+        let best = null;
+        for (let k = 0; k < 16; k++) {
+          const ang = (Math.PI * 2 * k) / 16;
+          const cxp = originX + Math.cos(ang) * rad;
+          const cyp = originY + Math.sin(ang) * rad;
+          const rc = { x: cxp - w / 2, y: cyp - h / 2, w, h };
+          if (hits(rc)) continue;
+          const clear = Math.min(24, constMinClearance(rc, obstacles, placedPills));
+          const score = rad - clear * 0.4;
+          if (!best || score < best.score) best = { rc, cxp, cyp, score, t: tCenter, off: rad };
+        }
+        if (best) return best;
+      }
+      return null;
+    };
+
+    const strictHits = makeHits(4, 10, 8);
+    const mediumHits = makeHits(3, 6, 5);
+    const tightHits = makeHits(2, 4, 3);
+    let best =
+      searchOnLink(strictHits) ||
+      searchOnLink(mediumHits) ||
+      searchSpiral(mediumHits) ||
+      searchSpiral(tightHits);
+    if (!best) {
+      // Grid scan across the canvas so dense graphs still avoid every obstacle.
+      for (let y = 12; y + h <= CONST_H - 12 && !best; y += 14) {
+        for (let x = 10; x + w <= CONST_W - 10 && !best; x += 16) {
+          const rc = { x, y, w, h };
+          if (!tightHits(rc)) best = { rc, cxp: x + w / 2, cyp: y + h / 2, t: tCenter, off: 99 };
+        }
+      }
     }
     if (!best) {
-      // Fallback: push straight up from the midpoint until clear.
-      const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
-      for (let k = 0; k < 30 && !best; k++) {
-        const rc = { x: mx - w / 2, y: my - h / 2 - k * 8, w, h };
-        if (!hits(rc)) best = { rc, cxp: mx, cyp: my - k * 8, t: 0.5, off: 0 };
-      }
-      if (!best) best = { rc: { x: mx - w / 2, y: my - h / 2, w, h }, cxp: mx, cyp: my, t: 0.5, off: 0 };
+      const mx = a.x + dx * tCenter, my = a.y + dy * tCenter;
+      best = { rc: { x: mx - w / 2, y: my - h / 2, w, h }, cxp: mx, cyp: my, t: tCenter, off: 0 };
     }
     placedPills.push(best.rc);
-    const anchorX = a.x + dx * best.t, anchorY = a.y + dy * best.t;
+    const anchorT = Math.max(span.tMin, Math.min(span.tMax, best.t));
+    const anchorX = a.x + dx * anchorT, anchorY = a.y + dy * anchorT;
+    const displaced = Math.hypot(best.cxp - anchorX, best.cyp - anchorY) > 16;
     pillsSvg +=
       '<g class="const-pill" data-link-to="' + escapeHtml(link.to) + '">' +
-      (Math.abs(best.off) > 20 ? '<line x1="' + anchorX.toFixed(1) + '" y1="' + anchorY.toFixed(1) + '" x2="' + best.cxp.toFixed(1) + '" y2="' + best.cyp.toFixed(1) + '" stroke="' + stroke + '" stroke-opacity="0.35" stroke-width="1"/>' : "") +
+      (displaced ? '<line x1="' + anchorX.toFixed(1) + '" y1="' + anchorY.toFixed(1) + '" x2="' + best.cxp.toFixed(1) + '" y2="' + best.cyp.toFixed(1) + '" stroke="' + stroke + '" stroke-opacity="0.35" stroke-width="1"/>' : "") +
       '<circle class="const-pulse" cx="' + anchorX.toFixed(1) + '" cy="' + anchorY.toFixed(1) + '" r="4" fill="' + stroke + '"/>' +
-      '<rect class="const-pill-bg" x="' + best.rc.x.toFixed(1) + '" y="' + best.rc.y.toFixed(1) + '" width="' + w + '" height="' + h + '" rx="9.5" fill="' + pal.labelBg + '" stroke="' + stroke + '" stroke-opacity="0.55"/>' +
+      '<rect class="const-pill-bg" x="' + best.rc.x.toFixed(1) + '" y="' + best.rc.y.toFixed(1) + '" width="' + w + '" height="' + h + '" rx="10" fill="' + pal.labelBg + '" stroke="' + stroke + '" stroke-opacity="0.55"/>' +
       '<text class="const-pill-text" x="' + best.cxp.toFixed(1) + '" y="' + (best.cyp + 3.6).toFixed(1) + '" text-anchor="middle" fill="' + pal.labelText + '" font-size="10.5" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, ui-sans-serif, system-ui, sans-serif">' + escapeHtml(text) + "</text>" +
       "</g>";
-  }
+  });
   // Pills above lines, below node discs so a node always wins visually.
   svg.innerHTML = defs + linesSvg + pillsSvg + nodesSvg;
 
