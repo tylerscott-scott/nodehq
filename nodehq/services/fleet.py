@@ -198,7 +198,7 @@ def _lan_placeholder(lan: dict[str, Any], demo: bool = False) -> dict[str, Any]:
 
 DEMO_LAN_DEVICE = {
     "id": "gaming-pc",
-    "name": "Alienware R7",
+    "name": "Alienware PC",
     "hostname": "alienware-r7",
     "match": ["alienware-r7", "gaming-pc"],
     "subtitle": "Studio LAN",

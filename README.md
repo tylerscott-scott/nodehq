@@ -223,11 +223,14 @@ swift build -c release
 
 `swift run nodehq-notch` also launches it. See [companion/macos-notch/README.md](companion/macos-notch/README.md) for settings and smoke flags.
 
-## Roadmap (Coming in v1.2)
+## Roadmap
 
-1. [Optional live stats helper](#optional-live-stats-from-other-devices) for Macs, Windows PCs and Linux machines on your tailnet. Available from source.
-2. Real service controls and a live log viewer for Docker, systemd, and launchd.
-3. Offline, render, and disk push alerts (Add-to-Home-Screen phone PWA is already shipped in v1.0).
+v1.2.0 adds an [optional live stats helper](#optional-live-stats-from-other-devices) for Macs, Windows PCs and Linux machines on your tailnet.
+
+Coming next:
+
+1. Real service controls and a live log viewer for Docker, systemd, and launchd.
+2. Offline, render, and disk push alerts (Add-to-Home-Screen phone PWA is already shipped in v1.0).
 
 ## Privacy & Disclaimer
 
