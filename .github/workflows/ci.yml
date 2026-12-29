@@ -20,6 +20,9 @@ jobs:
         with:
           node-version: '22'
       - run: python -m pip install -r requirements-dev.txt
+      - name: Ensure the real tmux test runs
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
+        run: command -v tmux || (sudo apt-get update && sudo apt-get install -y tmux)
       - name: Install browser test driver
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
         run: npm install --no-save --package-lock=false playwright-core@1.55.0
@@ -27,13 +30,17 @@ jobs:
         env:
           REQUIRE_E2E: ${{ (matrix.os == 'ubuntu-latest' && matrix.python == '3.12') && '1' || '0' }}
         run: ./scripts/test.sh
+      - name: Test macOS companion
+        if: matrix.os == 'macos-latest' && matrix.python == '3.12'
+        run: swift test --package-path companion/macos-notch
       - name: Build and test installed wheel outside checkout
         run: |
           python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/wheels" .
           python -m venv "$RUNNER_TEMP/wheel-venv"
           smoke_python="$RUNNER_TEMP/wheel-venv/bin/python"
-          "$smoke_python" -m pip install -r requirements.txt
-          "$smoke_python" -m pip install --no-deps "$RUNNER_TEMP"/wheels/nodehq-*.whl
+          # In-tree egg-info can make pip mistake the checkout for an installed wheel.
           cd "$RUNNER_TEMP"
+          "$smoke_python" -I -m pip install -r "$GITHUB_WORKSPACE/requirements.txt"
+          "$smoke_python" -I -m pip install --no-deps "$RUNNER_TEMP"/wheels/nodehq-*.whl
           "$smoke_python" -I -c "import nodehq"
           "$smoke_python" -I "$GITHUB_WORKSPACE/scripts/smoke-wheel.py"
