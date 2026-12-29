@@ -333,7 +333,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         fleet = get_fleet_status(demo=_is_demo(demo), wol_allowlist=cfg.wol_allowlist)
         if fleet["mode"] == "live":
             for device in fleet["devices"]:
-                device["latency_ms"] = app.state.v2.peer_ping(device)["latency_ms"]
+                ping = app.state.v2.peer_ping(device)
+                device["latency_ms"] = ping["latency_ms"]
+                device["latency_updated_at"] = ping["latency_updated_at"]
         return fleet
 
     @app.get("/api/fleet/topology")

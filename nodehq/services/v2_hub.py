@@ -23,7 +23,14 @@ from nodehq.config import Settings, llm_endpoint as _llama_host_port
 from nodehq.security import PathTraversalError
 from nodehq.services.clipboard import Clipboard, Kind, MAX_CLIPBOARD_BYTES as MAX_CLIPBOARD_BYTES
 from nodehq.services.demo_models import DEMO_MODELS
-from nodehq.services.fleet import _demo_fleet, add_host_network, parse_tailscale_status, peer_id, peer_transport
+from nodehq.services.fleet import (
+    DEMO_PEER_TRANSPORTS,
+    _demo_fleet,
+    add_host_network,
+    indexed_peers,
+    parse_tailscale_status,
+    peer_transport,
+)
 from nodehq.services.map_overlays import duration_ms
 from nodehq.services.local_ai import friendly_model_name
 from nodehq.services.v2_services import (
@@ -207,6 +214,8 @@ def apply_macos_pointer_event(event: dict[str, Any]) -> bool:
 
 
 class NodeHQV2Manager:
+    PING_BATCH_LIMIT = 6
+
     def __init__(self, settings: Settings, audit: logging.Logger | None = None) -> None:
         self.settings = settings
         self.llm_base = settings.llama_server_url.partition("?")[0].partition("#")[0].rstrip("/")
@@ -225,6 +234,8 @@ class NodeHQV2Manager:
         self._ping_hist: dict[str, Any] = {}
         self._ping_last: dict[str, float] = {}
         self._ping_targets: dict[str, str] = {}
+        self._active_ping_targets: dict[str, str] = {}
+        self._ping_seq: dict[str, int] = {}
         self._ping_running = False
         self._demo_share: tempfile.TemporaryDirectory | None = None
         self._uploads: dict[bool, ChunkedUploadManager] = {}
@@ -323,7 +334,9 @@ class NodeHQV2Manager:
             "id": device["id"], "label": device["name"], "image": device["image"],
             "sub": device["role"] if device["is_self"] else device["status_label"],
             "x": x, "y": y, "status": device["status"], "is_hub": device["is_self"],
-            **{key: device[key] for key in ("hostname", "ip", "mac_address", "wifi_rssi_dbm", "latency_ms")},
+            **{key: device[key] for key in (
+                "hostname", "ip", "mac_address", "wifi_rssi_dbm", "latency_ms", "latency_updated_at"
+            )},
         }
 
     def get_topology(self, demo: bool = False) -> dict[str, Any]:
@@ -338,11 +351,11 @@ class NodeHQV2Manager:
         links = [
             {
                 "from": "workstation", "to": peer,
-                "transport": "DERP" if peer == "mini-pc" else "DIRECT",
-                "relay": "nyc" if peer == "mini-pc" else None,
-                "latency_ms": None, "sparkline": [],
+                "transport": transport,
+                "relay": relay,
+                "latency_ms": None, "latency_updated_at": None, "sparkline": [],
             }
-            for peer in ("windows-pc", "iphone", "ipad", "mini-pc")
+            for peer, (transport, relay) in DEMO_PEER_TRANSPORTS.items()
         ]
         return {
             "mode": "demo", "telemetry_label": "Demo",
@@ -388,23 +401,42 @@ class NodeHQV2Manager:
     def _schedule_pings(self, targets: dict[str, str]) -> None:
         now = time.time()
         with self._ping_lock:
+            current = dict(targets)
+            self._active_ping_targets = current
+            for stale in set(self._ping_targets) | set(self._ping_last) | set(self._ping_hist) | set(self._ping_seq):
+                if stale not in current:
+                    self._ping_targets.pop(stale, None)
+                    self._ping_last.pop(stale, None)
+                    self._ping_hist.pop(stale, None)
+                    self._ping_seq.pop(stale, None)
+                elif self._ping_targets.get(stale) not in (None, current[stale]):
+                    self._ping_targets.pop(stale, None)
+                    self._ping_last.pop(stale, None)
+                    self._ping_hist.pop(stale, None)
             if self._ping_running:
                 return
-            due = {k: ip for k, ip in targets.items()
-                   if self._ping_targets.get(k) != ip or now - self._ping_last.get(k, 0) >= 5.0}
-            if not due:
+            due_keys = [
+                k for k, ip in current.items()
+                if self._ping_targets.get(k) != ip or now - self._ping_last.get(k, 0.0) >= 5.0
+            ]
+            if not due_keys:
                 return
+            due_keys.sort(key=lambda k: (self._ping_last.get(k, 0.0), self._ping_seq.get(k, 0), k))
+            batch = [(k, current[k]) for k in due_keys[:self.PING_BATCH_LIMIT]]
             self._ping_running = True
 
         def _work() -> None:
             try:
-                for key, ip in due.items():
+                for key, ip in batch:
                     rtt, _ = self._ping_once(ip)
                     with self._ping_lock:
+                        if self._active_ping_targets.get(key) != ip:
+                            continue
                         if self._ping_targets.get(key) != ip:
                             self._ping_hist.pop(key, None)
                         self._ping_targets[key] = ip
                         self._ping_last[key] = time.time()
+                        self._ping_seq[key] = self._ping_seq.get(key, 0) + 1
                         if rtt is not None:
                             self._ping_hist.setdefault(key, deque(maxlen=20)).append(rtt)
                         else:
@@ -417,28 +449,42 @@ class NodeHQV2Manager:
 
     def peer_ping(self, device: dict[str, Any]) -> dict[str, Any]:
         """Share the map's recent measurements with cards without starting new probes."""
+        now = time.time()
         key = device["id"]
+        target_ip = device.get("tailscale_ip") or device.get("ip")
         history, measured_at = [], None
-        if device["status"] == "online" and not device["is_self"] and device["ip"]:
+        if device["status"] == "online" and not device["is_self"] and target_ip:
             with self._ping_lock:
-                if self._ping_targets.get(key) == device["ip"]:
+                if self._ping_targets.get(key) == target_ip:
                     history = list(self._ping_hist.get(key, []))
                     measured_at = self._ping_last.get(key)
         ms = device["latency_ms"]
+        latency_updated_at = device.get("latency_updated_at")
         status = "failed" if measured_at else "no_ping_yet"
         if ms is not None:
             status = "ok"
+            if latency_updated_at is None:
+                latency_updated_at = round(now, 2)
         elif history and measured_at is not None:
-            if 0 <= time.time() - measured_at <= 30:
-                ms, status = history[-1], "ok"
+            if 0 <= now - measured_at <= 30:
+                ms, status, latency_updated_at = history[-1], "ok", round(measured_at, 2)
             else:
-                status = "stale"
-        return {"latency_ms": ms, "ping_status": status, "ping_updated_at": measured_at, "sparkline": history}
+                status, latency_updated_at = "stale", None
+        else:
+            latency_updated_at = None
+        return {
+            "latency_ms": ms,
+            "latency_updated_at": latency_updated_at,
+            "ping_status": status,
+            "ping_updated_at": measured_at,
+            "sparkline": history,
+        }
 
     def _live_topology(self) -> dict[str, Any]:
         t = time.time()
         raw = self._tailscale_status_json()
         if raw is None:
+            self._schedule_pings({})
             return {
                 "mode": "live",
                 "telemetry_label": "Live",
@@ -448,16 +494,17 @@ class NodeHQV2Manager:
                 "links": [],
             }
 
-        fleet = parse_tailscale_status(raw, wol_allowlist=self.settings.wol_allowlist)
+        fleet = parse_tailscale_status(raw, now=t, wol_allowlist=self.settings.wol_allowlist)
         devices = fleet["devices"]
         add_host_network(devices)
         hub = next((d for d in devices if d["is_self"]), None)
         others = [d for d in devices if d is not hub]
-        raw_peers = raw.get("Peer")
-        peers = {peer_id(p): p for p in raw_peers.values() if isinstance(p, dict)} if isinstance(raw_peers, dict) else {}
+        peers = dict(indexed_peers(raw))
         self._schedule_pings({
-            d["id"]: d["ip"] for d in others
-            if d["id"] in peers and d["ip"] and d["status"] == "online"
+            d["id"]: target_ip for d in others
+            if d["id"] in peers and d["status"] == "online"
+            and d["latency_ms"] is None
+            and (target_ip := d.get("tailscale_ip") or d.get("ip"))
         })
 
         nodes = [self._map_node(hub, 400, 205)] if hub else []
@@ -467,6 +514,7 @@ class NodeHQV2Manager:
             angle = -math.pi / 2 + (2 * math.pi * i / n) + (math.pi / n if n > 1 else 0)
             ping = self.peer_ping(d)
             d["latency_ms"] = ping["latency_ms"]
+            d["latency_updated_at"] = ping["latency_updated_at"]
             nodes.append(self._map_node(d, round(400 + 265 * math.cos(angle)), round(215 + 140 * math.sin(angle))))
             if hub and d["id"] in peers and d["status"] != "not_joined":
                 transport, relay = peer_transport(peers[d["id"]])

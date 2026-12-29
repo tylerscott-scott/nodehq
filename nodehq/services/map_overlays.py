@@ -20,11 +20,32 @@ def tailnet_ipv4(addresses: object) -> str | None:
             if not isinstance(address, str):
                 continue
             try:
-                ip = ipaddress.IPv4Address(address)
+                ip = ipaddress.IPv4Address(address.strip())
             except ValueError:
                 continue
             # Shared address space used for Tailscale IPv4 (RFC 6598).
             if ip.packed[0] == 100 and 64 <= ip.packed[1] <= 127:
+                return str(ip)
+    return None
+
+
+def tailnet_connect_ip(addresses: object) -> str | None:
+    """Return a validated Tailscale IPv4 or IPv6 connection address."""
+    ipv4 = tailnet_ipv4(addresses)
+    if ipv4 is not None:
+        return ipv4
+    if isinstance(addresses, list):
+        for address in addresses:
+            if not isinstance(address, str) or "%" in address:
+                continue
+            try:
+                ip = ipaddress.IPv6Address(address.strip())
+            except ValueError:
+                continue
+            if (ip.is_multicast or ip.is_loopback or ip.is_unspecified
+                    or ip.is_link_local or ip.ipv4_mapped is not None):
+                continue
+            if ip.is_private or ip.is_global:
                 return str(ip)
     return None
 
@@ -154,9 +175,19 @@ _lock = threading.Lock()
 _sample: tuple[int | None, str | None] = (None, None)
 _expires = 0.0
 _worker: threading.Thread | None = None
+_generation = 0
 
 
-def _refresh() -> None:
+def reset_local_network_cache() -> None:
+    global _sample, _expires, _worker, _generation
+    with _lock:
+        _generation += 1
+        _sample = (None, None)
+        _expires = 0.0
+        _worker = None
+
+
+def _refresh(generation: int) -> None:
     global _sample, _expires
     result = (None, None)
     if sys.platform == "darwin":
@@ -164,7 +195,8 @@ def _refresh() -> None:
     elif sys.platform.startswith("linux"):
         result = _linux_network()
     with _lock:
-        _sample, _expires = result, time.monotonic() + 30
+        if _generation == generation:
+            _sample, _expires = result, time.monotonic() + 30
 
 
 def local_network() -> tuple[int | None, str | None]:
@@ -173,7 +205,8 @@ def local_network() -> tuple[int | None, str | None]:
         if time.monotonic() < _expires:
             return _sample
         if _worker is None or not _worker.is_alive():
-            _worker = threading.Thread(target=_refresh, name="nodehq-interface", daemon=True)
+            gen = _generation
+            _worker = threading.Thread(target=_refresh, args=(gen,), name="nodehq-interface", daemon=True)
             _worker.start()
         worker = _worker
     worker.join(timeout=0.1)

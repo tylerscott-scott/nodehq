@@ -290,3 +290,177 @@ def test_label_units_and_latency_thresholds(js_labels):
 
 def test_only_known_selections_restore_and_blocked_storage_is_optional(js_labels):
     assert js_labels["storage"] == [["mac", "wifi"], ["host", "wifi"], ["host", "wifi"]]
+
+
+def test_ping_scheduler_skips_status_rtts_and_rotates_bounded_budget(settings, monkeypatch):
+    import threading
+
+    hub = NodeHQV2Manager(settings)
+    monkeypatch.setattr(fleet, "_local_config", lambda: {})
+    monkeypatch.setattr(overlays, "local_network", lambda: (None, None))
+    monkeypatch.setattr(threading.Thread, "start", lambda thread: thread.run())
+
+    # 64 online peers that already report valid status RTTs -> zero background pings.
+    raw_with_rtt = {
+        "Self": {"ID": "self", "HostName": "host", "TailscaleIPs": ["100.64.10.1"], "Online": True},
+        "Peer": {
+            f"p{i}": {"ID": f"p{i}", "HostName": f"peer-{i}", "TailscaleIPs": [f"100.64.10.{i + 1}"],
+                      "Online": True, "LatencyMs": 12.5}
+            for i in range(1, 65)
+        },
+    }
+    monkeypatch.setattr(hub, "_tailscale_status_json", lambda: raw_with_rtt)
+    probed = []
+    monkeypatch.setattr(hub, "_ping_once", lambda ip: (probed.append(ip) or (11.0, "direct")))
+    hub.get_topology()
+    assert probed == []
+
+    # 64 online peers without status RTTs -> bounded rotating batch per cycle.
+    raw_no_rtt = {
+        "Self": {"ID": "self", "HostName": "host", "TailscaleIPs": ["100.64.10.1"], "Online": True},
+        "Peer": {
+            f"p{i:02d}": {"ID": f"p{i:02d}", "HostName": f"peer-{i:02d}", "TailscaleIPs": [f"100.64.10.{i + 1}"],
+                          "Online": True}
+            for i in range(1, 65)
+        },
+    }
+    monkeypatch.setattr(hub, "_tailscale_status_json", lambda: raw_no_rtt)
+    hub.get_topology()
+    first_batch = list(probed)
+    assert 0 < len(first_batch) == hub.PING_BATCH_LIMIT < 64
+    probed.clear()
+    hub.get_topology()
+    second_batch = list(probed)
+    assert len(second_batch) == hub.PING_BATCH_LIMIT
+    assert set(first_batch).isdisjoint(second_batch)
+
+
+def test_ping_caches_prune_departed_peers_and_block_late_probe_restoration(settings, monkeypatch):
+    import threading
+
+    hub = NodeHQV2Manager(settings)
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_ping(ip):
+        if ip == "100.64.10.2":
+            started.set()
+            release.wait(timeout=3)
+        return 14.0, "direct"
+
+    monkeypatch.setattr(hub, "_ping_once", slow_ping)
+    hub._schedule_pings({"a": "100.64.10.2", "b": "100.64.10.3"})
+    assert started.wait(timeout=3)
+    # Remove peer "a" while its probe is in flight.
+    hub._schedule_pings({"b": "100.64.10.3"})
+    release.set()
+    # Wait for the worker thread to finish.
+    deadline = time.monotonic() + 3
+    while hub._ping_running and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not hub._ping_running
+    assert "a" not in hub._ping_targets
+    assert "a" not in hub._ping_last
+    assert "a" not in hub._ping_hist
+    assert "b" in hub._ping_targets
+
+    # Removing "b" prunes all three caches.
+    hub._schedule_pings({})
+    assert hub._ping_targets == {}
+    assert hub._ping_last == {}
+    assert hub._ping_hist == {}
+
+
+def test_latency_timestamps_returned_and_expire_in_js_after_30s(client, monkeypatch):
+    raw = {
+        "Self": {"ID": "self", "HostName": "local", "TailscaleIPs": ["100.64.10.1"]},
+        "Peer": {
+            "p": {"ID": "p", "HostName": "peer", "Online": True, "LatencyMs": 19.5, "TailscaleIPs": ["100.64.10.2"]},
+        },
+    }
+    monkeypatch.setattr(fleet, "_local_config", lambda: {})
+    monkeypatch.setattr(fleet, "read_status", lambda: raw)
+    monkeypatch.setattr(overlays, "local_network", lambda: (None, None))
+    hub = client.app.state.v2
+    monkeypatch.setattr(hub, "_tailscale_status_json", lambda: raw)
+    monkeypatch.setattr(hub, "_schedule_pings", lambda _: None)
+
+    fleet_resp = client.get("/api/fleet").json()
+    topo_resp = client.get("/api/fleet/topology").json()
+    card = next(d for d in fleet_resp["devices"] if d["id"] == "p")
+    node = next(n for n in topo_resp["nodes"] if n["id"] == "p")
+    assert isinstance(card["latency_updated_at"], float)
+    assert isinstance(node["latency_updated_at"], float)
+
+    script = r"""
+    import { stampLatencyAge, freshLatencyMs, mapLabel } from "./nodehq/static/map-overlays.js";
+    const nowMs = 1_700_000_000_000;
+    const items = [{ status: "online", latency_ms: 19.5, latency_updated_at: 995 }];
+    stampLatencyAge(items, 1000, nowMs);
+    console.log(JSON.stringify({
+      at0: freshLatencyMs(items[0], nowMs),
+      at25s: freshLatencyMs(items[0], nowMs + 25000),
+      at26s: freshLatencyMs(items[0], nowMs + 26000),
+      labelFresh: mapLabel(items[0], "latency", nowMs + 20000),
+      labelExpired: mapLabel(items[0], "latency", nowMs + 26000),
+    }));
+    """
+    out = json.loads(subprocess.check_output(
+        ["node", "--input-type=module", "-e", script], cwd=Path(__file__).parents[1], timeout=10
+    ))
+    assert out == {
+        "at0": 19.5,
+        "at25s": 19.5,
+        "at26s": None,
+        "labelFresh": "19.5 ms",
+        "labelExpired": "",
+    }
+
+
+def test_high_latency_uses_blue_palette_and_readme_matches():
+    root = Path(__file__).parents[1]
+    css = (root / "nodehq/static/map-overlays.css").read_text(encoding="utf-8")
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    for forbidden in ("#b01139", "#fff5f7", "#ef8ea7"):
+        assert forbidden not in css.lower()
+    assert 'data-latency="high"' in css
+    assert "#0b2d59" in css and "#d6e7fb" in css and "#0b4a99" in css
+    assert "crimson" not in readme.lower()
+    assert "deep navy blue is above 80 ms" in readme
+
+
+def test_dense_constellation_connectors_avoid_occupied_circles():
+    script = r"""
+    import { layoutConstellation, routeLink, segmentHitsCircle } from "./nodehq/static/map-overlays.js";
+    const failures = [];
+    for (const [mobile, counts] of [[false, [6, 9, 12, 16, 24]], [true, [6, 9, 16, 20]]]) {
+      for (const count of counts) {
+        const nodes = [{ id: "hub", is_hub: true, label: "Hub" }];
+        for (let i = 0; i < count; i++) nodes.push({ id: "p" + i, label: "Peer " + i });
+        const { placed, width, height } = layoutConstellation(nodes, mobile);
+        const hub = placed[0];
+        for (const target of placed.slice(1)) {
+          const route = routeLink(hub, target, placed, { width, height });
+          const obs = placed.filter(n => n !== hub && n !== target);
+          for (const pt of route.points) {
+            if (pt.x < 0 || pt.x > width || pt.y < 0 || pt.y > height) {
+              failures.push({ kind: "bounds", mobile, count, target: target.id });
+            }
+          }
+          for (let i = 0; i < route.points.length - 1; i++) {
+            for (const o of obs) {
+              if (segmentHitsCircle(route.points[i].x, route.points[i].y,
+                  route.points[i + 1].x, route.points[i + 1].y, o, 4)) {
+                failures.push({ kind: "crossing", mobile, count, target: target.id, obs: o.id });
+              }
+            }
+          }
+        }
+      }
+    }
+    console.log(JSON.stringify(failures));
+    """
+    failures = json.loads(subprocess.check_output(
+        ["node", "--input-type=module", "-e", script], cwd=Path(__file__).parents[1], timeout=10
+    ))
+    assert failures == []

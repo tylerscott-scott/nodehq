@@ -1,4 +1,11 @@
-import { initMapOverlays, drawMapLabels, layoutConstellation } from "./map-overlays.js";
+import {
+  initMapOverlays,
+  drawMapLabels,
+  layoutConstellation,
+  routeLink,
+  stampLatencyAge,
+  freshLatencyMs,
+} from "./map-overlays.js";
 import { initClipboard } from "./clipboard.js";
 import { liveDeviceSlug, showDeviceQR } from "./qr.js";
 import { initTransfers } from "./transfers.js";
@@ -227,7 +234,8 @@ function metricBits(d) {
   const cpu = d.cpu_pct != null ? Math.round(d.cpu_pct) + "%" : "—";
   const ram = d.ram_used_gb != null && d.ram_total_gb ? Math.round((d.ram_used_gb / d.ram_total_gb) * 100) + "%" : "—";
   const disk = d.disk_percent != null ? Math.max(0, Math.round(100 - d.disk_percent)) + "% free" : "—";
-  const ping = d.latency_ms != null ? d.latency_ms + " ms" : "—";
+  const latency = freshLatencyMs(d);
+  const ping = latency != null ? latency + " ms" : "—";
   const down = d.net_rx_mbps ?? "—";
   const up = d.net_tx_mbps ?? "—";
   return { cpu, ram, disk, ping, down, up, cpuN: Number(d.cpu_pct) || 0, ramN: d.ram_used_gb && d.ram_total_gb ? (d.ram_used_gb / d.ram_total_gb) * 100 : 0 };
@@ -456,13 +464,25 @@ function renderFleet(data) {
   }
 }
 
+let fleetReqSeq = 0;
+
 async function fetchFleet() {
+  const seq = ++fleetReqSeq;
   try {
     const res = await apiFetch(apiUrl("/api/fleet"));
-    if (res.ok) { renderFleet(await res.json()); return; }
+    if (seq !== fleetReqSeq) return;
+    if (res.ok) {
+      const data = await res.json();
+      if (seq !== fleetReqSeq) return;
+      stampLatencyAge(data.devices, data.updated_at);
+      renderFleet(data);
+      return;
+    }
   } catch {
+    if (seq !== fleetReqSeq) return;
     if (!requestErrors.has("/api/fleet")) setRequestError("/api/fleet", "Invalid fleet response. Reload to reconnect.");
   }
+  if (seq !== fleetReqSeq) return;
   renderFleet({devices: [], notice: "Fleet data unavailable."});
   qs("side-tailnet-meta").textContent = "Disconnected";
 }
@@ -810,14 +830,16 @@ function constImageFor(n) {
 }
 
 function pingText(link) {
-  if (link.latency_ms != null) return link.latency_ms + " ms";
+  const ms = freshLatencyMs(link);
+  if (ms != null) return ms + " ms";
+  if (link.latency_ms != null || link.ping_status === "stale") return "Ping expired";
   if (link.ping_status === "failed") return "Ping failed";
-  if (link.ping_status === "stale") return "Ping expired";
   return "No ping yet";
 }
 
 function constPillText(link) {
-  const ms = link.latency_ms != null ? link.latency_ms + "ms" : "";
+  const fresh = freshLatencyMs(link);
+  const ms = fresh != null ? fresh + "ms" : "";
   if (link.transport === "DIRECT") return ms ? "Direct · " + ms : "Direct";
   if (link.transport === "DERP") return ms ? "Relay · " + ms : "Relay";
   return ms ? "Link · " + ms : "Idle";
@@ -855,25 +877,26 @@ function renderTopology(data) {
 
   let linesSvg = "";
   const links = (data.links || []).filter((l) => nodeMap.has(l.from) && nodeMap.has(l.to));
+  const linkRoutes = new Map();
+  const bounds = { width, height };
   for (const link of links) {
     const a = nodeMap.get(link.from), b = nodeMap.get(link.to);
     const isDirect = link.transport === "DIRECT";
     const stroke = isDirect ? pal.direct : pal.relay;
-    // stop the line at each circle edge
-    const dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy) || 1;
-    const ux = dx / len, uy = dy / len;
+    const route = routeLink(a, b, placed, bounds);
+    linkRoutes.set(link, route);
     linesSvg +=
-      '<line x1="' + (a.x + ux * (a.r + 2)).toFixed(1) + '" y1="' + (a.y + uy * (a.r + 2)).toFixed(1) +
-      '" x2="' + (b.x - ux * (b.r + 2)).toFixed(1) + '" y2="' + (b.y - uy * (b.r + 2)).toFixed(1) +
-      '" stroke="' + stroke + '" stroke-opacity="0.55" stroke-width="2" ' + (isDirect ? "" : 'stroke-dasharray="6 4"') + "/>";
+      '<path class="const-link" data-link-from="' + escapeHtml(link.from) + '" data-link-to="' + escapeHtml(link.to) +
+      '" d="' + route.d + '" fill="none" stroke="' + stroke + '" stroke-opacity="0.55" stroke-width="2"' +
+      (isDirect ? "" : ' stroke-dasharray="6 4"') + "/>";
   }
   const hub = placed.find((p) => p.hub), alien = nodeMap.get("gaming-pc");
   const alienLinked = alien && links.some((l) => l.to === alien.id || l.from === alien.id);
   if (hub && alien && alien !== hub && !alienLinked) {
-    const dx = alien.x - hub.x, dy = alien.y - hub.y, len = Math.hypot(dx, dy) || 1;
-    linesSvg += '<line x1="' + (hub.x + (dx / len) * (hub.r + 2)).toFixed(1) + '" y1="' + (hub.y + (dy / len) * (hub.r + 2)).toFixed(1) +
-      '" x2="' + (alien.x - (dx / len) * (alien.r + 2)).toFixed(1) + '" y2="' + (alien.y - (dy / len) * (alien.r + 2)).toFixed(1) +
-      '" stroke="' + pal.unlinked + '" stroke-dasharray="4 6" stroke-width="1.5"/>';
+    const alienRoute = routeLink(hub, alien, placed, bounds);
+    linesSvg += '<path class="const-link const-link-unlinked" data-link-from="' + escapeHtml(hub.id) +
+      '" data-link-to="' + escapeHtml(alien.id) + '" d="' + alienRoute.d + '" fill="none" stroke="' +
+      pal.unlinked + '" stroke-dasharray="4 6" stroke-width="1.5"/>';
   }
 
   let defs = "<defs>";
@@ -910,37 +933,37 @@ function renderTopology(data) {
     return placedPills.some((p) => constRectsOverlap(p, rc, 6));
   };
   for (const link of state.mapOverlay === "host" ? links : []) {
-    const a = nodeMap.get(link.from), b = nodeMap.get(link.to);
+    const route = linkRoutes.get(link);
     const isDirect = link.transport === "DIRECT";
     const stroke = isDirect ? pal.direct : pal.relay;
     const text = constPillText(link);
     const w = Math.max(58, Math.round(text.length * 6.3 + 20)), h = 19;
-    const dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy) || 1;
-    const px = -dy / len, py = dx / len;
     let best = null;
     const ts = [0.5, 0.44, 0.56, 0.38, 0.62, 0.32, 0.68, 0.26, 0.74];
     const offs = [0, 18, -18, 30, -30, 42, -42, 56, -56, 70, -70, 86, -86];
     for (const t of ts) {
+      const anchor = route.sample(t);
+      const px = -anchor.ty, py = anchor.tx;
       for (const off of offs) {
-        const cxp = a.x + dx * t + px * off, cyp = a.y + dy * t + py * off;
+        const cxp = anchor.x + px * off, cyp = anchor.y + py * off;
         const rc = { x: cxp - w / 2, y: cyp - h / 2, w, h };
         if (hits(rc)) continue;
         const score = Math.abs(t - 0.5) * 220 + Math.abs(off) * 0.8;
-        if (!best || score < best.score) best = { rc, cxp, cyp, score, t, off };
+        if (!best || score < best.score) best = { rc, cxp, cyp, score, t, off, anchor };
       }
       if (best && best.t === t && Math.abs(best.off) <= 18) break;
     }
     if (!best) {
       // Fallback: push straight up from the midpoint until clear.
-      const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+      const anchor = route.sample(0.5);
       for (let k = 0; k < 30 && !best; k++) {
-        const rc = { x: mx - w / 2, y: my - h / 2 - k * 8, w, h };
-        if (!hits(rc)) best = { rc, cxp: mx, cyp: my - k * 8, t: 0.5, off: 0 };
+        const rc = { x: anchor.x - w / 2, y: anchor.y - h / 2 - k * 8, w, h };
+        if (!hits(rc)) best = { rc, cxp: anchor.x, cyp: anchor.y - k * 8, t: 0.5, off: 0, anchor };
       }
       if (!best) continue;
     }
     placedPills.push(best.rc);
-    const anchorX = a.x + dx * best.t, anchorY = a.y + dy * best.t;
+    const anchorX = best.anchor.x, anchorY = best.anchor.y;
     pillsSvg +=
       '<g class="const-pill" data-link-to="' + escapeHtml(link.to) + '">' +
       (Math.abs(best.off) > 20 ? '<line x1="' + anchorX.toFixed(1) + '" y1="' + anchorY.toFixed(1) + '" x2="' + best.cxp.toFixed(1) + '" y2="' + best.cyp.toFixed(1) + '" stroke="' + stroke + '" stroke-opacity="0.35" stroke-width="1"/>' : "") +
@@ -987,11 +1010,83 @@ function renderTopology(data) {
     .join("");
 }
 
+let topologyReqSeq = 0;
+let focusConstellationTimers = [];
+
+function clearTopology(message = "Access denied. Sign in with an authorized account to view the network map.") {
+  state.lastTopology = null;
+  focusConstellationTimers.forEach(clearTimeout);
+  focusConstellationTimers = [];
+  const svg = qs("constellation-svg");
+  if (svg) {
+    svg.replaceChildren();
+    svg.classList.add("hidden");
+    svg.classList.remove("map-dense");
+  }
+  const linksList = qs("constellation-links-list");
+  if (linksList) linksList.replaceChildren();
+  const focusTitle = qs("focus-node-title");
+  if (focusTitle) focusTitle.textContent = "Select a node";
+  const focusSub = qs("focus-node-sub");
+  if (focusSub) focusSub.textContent = "Tap any node in the constellation map to inspect its route and actions.";
+  const focusCard = qs("constellation-focus-card");
+  if (focusCard) focusCard.hidden = true;
+  clearWolToast();
+  const empty = qs("constellation-empty");
+  if (empty) {
+    empty.hidden = false;
+    empty.textContent = message;
+  }
+}
+
+function expireStaleLatencies(nowMs = Date.now()) {
+  let fleetExpired = false;
+  for (const d of lastFleet?.devices || []) {
+    if (d.latency_ms != null && freshLatencyMs(d, nowMs) === null) {
+      d.latency_ms = null;
+      fleetExpired = true;
+    }
+  }
+  if (fleetExpired && lastFleet) renderFleet(lastFleet);
+
+  let topoExpired = false;
+  for (const n of state.lastTopology?.nodes || []) {
+    if (n.latency_ms != null && freshLatencyMs(n, nowMs) === null) {
+      n.latency_ms = null;
+      topoExpired = true;
+    }
+  }
+  for (const l of state.lastTopology?.links || []) {
+    if (l.latency_ms != null && freshLatencyMs(l, nowMs) === null) {
+      l.latency_ms = null;
+      l.ping_status = "stale";
+      topoExpired = true;
+    }
+  }
+  if (topoExpired && state.lastTopology && state.activeTab === "constellation") {
+    renderTopology(state.lastTopology);
+  }
+}
+
 async function fetchTopology() {
+  const seq = ++topologyReqSeq;
   try {
     const res = await apiFetch(apiUrl("/api/fleet/topology"));
-    if (res.ok) renderTopology(await res.json());
+    if (seq !== topologyReqSeq) return;
+    if (res.status === 401 || res.status === 403) {
+      clearTopology();
+      return;
+    }
+    if (res.ok) {
+      const data = await res.json();
+      if (seq !== topologyReqSeq) return;
+      stampLatencyAge(data.nodes, data.updated_at);
+      stampLatencyAge(data.links, data.updated_at);
+      renderTopology(data);
+      return;
+    }
   } catch (e) { console.error(e); }
+  if (seq === topologyReqSeq) expireStaleLatencies();
 }
 
 let wolToastTimer = null;
@@ -1524,7 +1619,10 @@ function toggleStar(id) {
 
 function focusConstellationNode(deviceId) {
   switchTab("constellation");
+  focusConstellationTimers.forEach(clearTimeout);
+  focusConstellationTimers = [];
   const apply = () => {
+    if ((requestErrors.get("/api/fleet/topology") || "").startsWith("Access denied")) return false;
     const topo = state.lastTopology;
     const dev = findFleetDevice(deviceId);
     const n = topo && (topo.nodes || []).find((x) => x.id === deviceId || (dev && x.label === dev.name));
@@ -1543,8 +1641,7 @@ function focusConstellationNode(deviceId) {
     return Boolean(n) || Boolean(qs("focus-node-title"));
   };
   apply();
-  setTimeout(apply, 400);
-  setTimeout(apply, 1200);
+  focusConstellationTimers.push(setTimeout(apply, 400), setTimeout(apply, 1200));
 }
 
 const DEVICE_TAB_INFO = {
@@ -1951,6 +2048,7 @@ async function init() {
   switchTab("connections");
   if (history.state?.tab && qs("panel-" + history.state.tab)) switchTab(history.state.tab);
   setInterval(() => {
+    expireStaleLatencies();
     if (!state.localAIHidden && (state.activeTab === "connections" || state.activeTab === "local-ai")) fetchLocalAI();
     if (state.activeTab === "constellation") fetchTopology();
   }, 2500);

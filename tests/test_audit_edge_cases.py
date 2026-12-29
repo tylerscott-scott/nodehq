@@ -13,10 +13,15 @@ from nodehq.services import tailscale, terminal
 
 
 def _clear_nodehq_env(monkeypatch):
-    for key in list(os.environ):
-        if key.startswith("NODEHQ_") or key in {"DEMO", "PORT", "TERMINAL_MODE"}:
-            monkeypatch.delenv(key, raising=False)
-    monkeypatch.setenv("NODEHQ_TESTING", "1")
+    cleaned = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("NODEHQ_")
+        and key not in {"DEMO", "PORT", "TERMINAL_MODE", "LOCAL_LLM_LABEL", "WINDOWS_AGENT_HOSTNAME"}
+    }
+    cleaned["NODEHQ_TESTING"] = "1"
+    cleaned["NODEHQ_DB_PATH"] = ":memory:"
+    monkeypatch.setattr(os, "environ", cleaned)
 
 
 def test_blank_numeric_env_falls_back_to_default(monkeypatch):
@@ -152,8 +157,7 @@ def test_shell_demo_alias_wins_over_dotenv_default_off(monkeypatch, tmp_path):
 
 
 def test_dotenv_quoted_values_with_trailing_comments(monkeypatch, tmp_path):
-    monkeypatch.delenv("NODEHQ_PORT", raising=False)
-    monkeypatch.delenv("LOCAL_LLM_LABEL", raising=False)
+    _clear_nodehq_env(monkeypatch)
     config = tmp_path / "settings.txt"
     config.write_text(
         '\ufeffexport NODEHQ_PORT="9123" # custom port\n'

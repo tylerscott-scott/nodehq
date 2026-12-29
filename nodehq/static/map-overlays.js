@@ -1,5 +1,6 @@
 const preference = "nodehq.mapOverlay";
 const svgNS = "http://www.w3.org/2000/svg";
+export const LATENCY_TTL_MS = 30000;
 
 export function initMapOverlays(group, redraw) {
   const radios = [...group.querySelectorAll('input[type="radio"]')];
@@ -18,7 +19,42 @@ export function initMapOverlays(group, redraw) {
   return mode;
 }
 
-export function mapLabel(node, mode) {
+export function stampLatencyAge(items, payloadUpdatedAt, receivedAtMs = Date.now()) {
+  const hasServerNow = Number.isFinite(payloadUpdatedAt);
+  for (const item of items || []) {
+    if (!item || !Number.isFinite(item.latency_ms) || item.latency_ms <= 0) {
+      if (item) item._latencyMeasuredAtMs = null;
+      continue;
+    }
+    const updatedAt = item.latency_updated_at ?? item.ping_updated_at;
+    if (Number.isFinite(updatedAt)) {
+      if (hasServerNow) {
+        const ageMs = Math.max(0, (payloadUpdatedAt - updatedAt) * 1000);
+        item._latencyMeasuredAtMs = receivedAtMs - ageMs;
+      } else {
+        item._latencyMeasuredAtMs = updatedAt < 1e12 ? updatedAt * 1000 : updatedAt;
+      }
+    } else {
+      item._latencyMeasuredAtMs = receivedAtMs;
+    }
+  }
+}
+
+export function freshLatencyMs(item, nowMs = Date.now()) {
+  const ms = item?.latency_ms;
+  if (!Number.isFinite(ms) || ms <= 0) return null;
+  if (Number.isFinite(item._latencyMeasuredAtMs)) {
+    const age = nowMs - item._latencyMeasuredAtMs;
+    if (age < 0 || age > LATENCY_TTL_MS) return null;
+  } else if (Number.isFinite(item.latency_updated_at)) {
+    const tsMs = item.latency_updated_at < 1e12 ? item.latency_updated_at * 1000 : item.latency_updated_at;
+    const age = nowMs - tsMs;
+    if (age < 0 || age > LATENCY_TTL_MS) return null;
+  }
+  return ms;
+}
+
+export function mapLabel(node, mode, nowMs = Date.now()) {
   switch (mode) {
     case "host": return node.hostname?.split(".")[0] || "";
     case "ip": return node.ip || "";
@@ -28,8 +64,9 @@ export function mapLabel(node, mode) {
       return Number.isInteger(value) && value < 0 ? value + " dBm" : "";
     }
     case "latency": {
-      const ms = node.latency_ms;
-      if (node.status !== "online" || !Number.isFinite(ms) || ms <= 0) return "";
+      if (node.status !== "online") return "";
+      const ms = freshLatencyMs(node, nowMs);
+      if (ms === null) return "";
       return (ms < 0.01 ? "<0.01" : Number(ms.toFixed(2))) + " ms";
     }
     default: return "";
@@ -52,13 +89,19 @@ export function layoutConstellation(nodes, mobile) {
   const grid = mobile || count > 8;
   const height = grid ? 240 + rows * 110 : 540;
   const cx = width / 2;
-  const cy = grid ? height / 2 : 262;
+  const aboveRows = Math.ceil(rows / 2);
+  const belowRows = rows - aboveRows;
+  const cy = !grid ? 262
+    : rows === 0 ? Math.round(height / 2)
+    : belowRows > 0
+      ? Math.round((88 + (aboveRows - 1) * 110 + (height - 88 - (belowRows - 1) * 110)) / 2)
+      : Math.min(height - 96, 88 + (aboveRows - 1) * 110 + 138);
   const placed = [{ ...hub, x: cx, y: cy, r: mobile ? 32 : 36, hub: true }];
   others.forEach((node, i) => {
     let x, y;
     if (grid) {
       const row = Math.floor(i / columns);
-      const above = row < Math.ceil(rows / 2);
+      const above = row < aboveRows;
       const inRow = Math.min(columns, count - row * columns);
       x = (i % columns + 0.5) * width / inRow;
       y = above ? 88 + row * 110 : height - 88 - (rows - row - 1) * 110;
@@ -73,13 +116,251 @@ export function layoutConstellation(nodes, mobile) {
   return { placed, width, height };
 }
 
+export function segmentHitsCircle(x1, y1, x2, y2, c, pad = 6) {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const len2 = dx * dx + dy * dy;
+  const t = len2 ? Math.max(0, Math.min(1, ((c.x - x1) * dx + (c.y - y1) * dy) / len2)) : 0;
+  const px = x1 + dx * t;
+  const py = y1 + dy * t;
+  const rr = c.r + pad;
+  return (c.x - px) ** 2 + (c.y - py) ** 2 < rr * rr;
+}
+
+function trimEndpoint(from, toward, radius) {
+  const dx = toward.x - from.x;
+  const dy = toward.y - from.y;
+  const len = Math.hypot(dx, dy) || 1;
+  return { x: from.x + (dx / len) * (radius + 2), y: from.y + (dy / len) * (radius + 2) };
+}
+
+function dedupePoints(points) {
+  const out = [];
+  for (const pt of points) {
+    const prev = out[out.length - 1];
+    if (!prev || Math.hypot(pt.x - prev.x, pt.y - prev.y) > 0.5) out.push(pt);
+  }
+  return out;
+}
+
+function polylineClear(points, obstacles, pad, bounds, margin = 6) {
+  if (points.length < 2) return false;
+  for (const pt of points) {
+    if (pt.x < margin || pt.x > bounds.width - margin || pt.y < margin || pt.y > bounds.height - margin) {
+      return false;
+    }
+  }
+  for (let i = 0; i < points.length - 1; i++) {
+    const p1 = points[i];
+    const p2 = points[i + 1];
+    for (const obs of obstacles) {
+      if (segmentHitsCircle(p1.x, p1.y, p2.x, p2.y, obs, pad)) return false;
+    }
+  }
+  return true;
+}
+
+function polylineLength(points) {
+  let total = 0;
+  for (let i = 0; i < points.length - 1; i++) {
+    total += Math.hypot(points[i + 1].x - points[i].x, points[i + 1].y - points[i].y);
+  }
+  return total;
+}
+
+function makeSampler(points) {
+  const lengths = [0];
+  for (let i = 0; i < points.length - 1; i++) {
+    lengths.push(lengths[i] + Math.hypot(points[i + 1].x - points[i].x, points[i + 1].y - points[i].y));
+  }
+  const total = lengths[lengths.length - 1] || 1;
+  return t => {
+    const target = Math.max(0, Math.min(1, t)) * total;
+    let idx = 0;
+    while (idx < lengths.length - 2 && lengths[idx + 1] < target) idx++;
+    const segLen = (lengths[idx + 1] - lengths[idx]) || 1;
+    const local = (target - lengths[idx]) / segLen;
+    const p1 = points[idx];
+    const p2 = points[idx + 1] || p1;
+    const dx = p2.x - p1.x;
+    const dy = p2.y - p1.y;
+    const len = Math.hypot(dx, dy) || 1;
+    return { x: p1.x + dx * local, y: p1.y + dy * local, tx: dx / len, ty: dy / len };
+  };
+}
+
+function quadPoints(p0, ctrl, p2, steps = 36) {
+  const pts = [];
+  for (let i = 0; i <= steps; i++) {
+    const u = i / steps;
+    const m = 1 - u;
+    pts.push({
+      x: m * m * p0.x + 2 * m * u * ctrl.x + u * u * p2.x,
+      y: m * m * p0.y + 2 * m * u * ctrl.y + u * u * p2.y,
+    });
+  }
+  return pts;
+}
+
+function roundedPath(points, radius = 12) {
+  if (points.length === 2) {
+    return {
+      d: `M ${points[0].x.toFixed(1)} ${points[0].y.toFixed(1)} L ${points[1].x.toFixed(1)} ${points[1].y.toFixed(1)}`,
+      points,
+    };
+  }
+  const cmds = [`M ${points[0].x.toFixed(1)} ${points[0].y.toFixed(1)}`];
+  const sampled = [points[0]];
+  for (let i = 1; i < points.length - 1; i++) {
+    const prev = points[i - 1];
+    const curr = points[i];
+    const next = points[i + 1];
+    const d1 = Math.hypot(curr.x - prev.x, curr.y - prev.y);
+    const d2 = Math.hypot(next.x - curr.x, next.y - curr.y);
+    const r = Math.min(radius, d1 / 2.5, d2 / 2.5);
+    if (r < 2) {
+      cmds.push(`L ${curr.x.toFixed(1)} ${curr.y.toFixed(1)}`);
+      sampled.push(curr);
+      continue;
+    }
+    const start = { x: curr.x - ((curr.x - prev.x) / d1) * r, y: curr.y - ((curr.y - prev.y) / d1) * r };
+    const end = { x: curr.x + ((next.x - curr.x) / d2) * r, y: curr.y + ((next.y - curr.y) / d2) * r };
+    cmds.push(`L ${start.x.toFixed(1)} ${start.y.toFixed(1)} Q ${curr.x.toFixed(1)} ${curr.y.toFixed(1)} ${end.x.toFixed(1)} ${end.y.toFixed(1)}`);
+    for (const pt of quadPoints(start, curr, end, 6)) sampled.push(pt);
+  }
+  const last = points[points.length - 1];
+  cmds.push(`L ${last.x.toFixed(1)} ${last.y.toFixed(1)}`);
+  sampled.push(last);
+  return { d: cmds.join(" "), points: dedupePoints(sampled) };
+}
+
+function uniqueSorted(values) {
+  return [...new Set(values.map(v => Math.round(v)))].sort((a, b) => a - b);
+}
+
+// Route connectors around unrelated node circles on dense desktop and mobile grids.
+export function routeLink(a, b, placed, bounds, pad = 6) {
+  const obstacles = placed.filter(node => node !== a && node !== b && node.id !== a.id && node.id !== b.id);
+  const directStart = trimEndpoint(a, b, a.r);
+  const directEnd = trimEndpoint(b, a, b.r);
+  const directPts = [directStart, directEnd];
+  if (polylineClear(directPts, obstacles, pad, bounds)) {
+    return {
+      d: `M ${directStart.x.toFixed(1)} ${directStart.y.toFixed(1)} L ${directEnd.x.toFixed(1)} ${directEnd.y.toFixed(1)}`,
+      points: directPts,
+      sample: makeSampler(directPts),
+    };
+  }
+
+  const xs = uniqueSorted(placed.map(n => n.x));
+  const ys = uniqueSorted(placed.map(n => n.y));
+  const lanesX = [a.x, b.x, 12, bounds.width - 12, 22, bounds.width - 22];
+  for (let i = 0; i < xs.length - 1; i++) lanesX.push((xs[i] + xs[i + 1]) / 2);
+  const corridorsY = [a.y, b.y, 12, bounds.height - 12];
+  for (let i = 0; i < ys.length - 1; i++) corridorsY.push((ys[i] + ys[i + 1]) / 2);
+
+  // 1. Prefer a smooth single-arc quadratic Bezier that clears all unrelated circles.
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const len = Math.hypot(dx, dy) || 1;
+  const px = -dy / len;
+  const py = dx / len;
+  const mx = (a.x + b.x) / 2;
+  const my = (a.y + b.y) / 2;
+  const controls = [{ x: a.x, y: b.y }, { x: b.x, y: a.y }];
+  for (const off of [40, -40, 76, -76, 116, -116, 160, -160, 210, -210]) {
+    controls.push({ x: mx + px * off, y: my + py * off });
+  }
+  for (const lx of uniqueSorted(lanesX)) {
+    controls.push({ x: lx, y: b.y }, { x: lx, y: my }, { x: lx, y: a.y });
+  }
+
+  let bestCurve = null;
+  for (const ctrl of controls) {
+    const p0 = trimEndpoint(a, ctrl, a.r);
+    const p2 = trimEndpoint(b, ctrl, b.r);
+    const pts = quadPoints(p0, ctrl, p2, 36);
+    if (!polylineClear(pts, obstacles, pad, bounds)) continue;
+    const cost = polylineLength(pts);
+    if (!bestCurve || cost < bestCurve.cost) {
+      bestCurve = {
+        cost,
+        d: `M ${p0.x.toFixed(1)} ${p0.y.toFixed(1)} Q ${ctrl.x.toFixed(1)} ${ctrl.y.toFixed(1)} ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`,
+        points: pts,
+      };
+    }
+  }
+  if (bestCurve) {
+    return { d: bestCurve.d, points: bestCurve.points, sample: makeSampler(bestCurve.points) };
+  }
+
+  // 2. Fallback to a guaranteed clear orthogonal corridor route for arbitrary grid density.
+  const uniqLanes = uniqueSorted(lanesX).filter(x => x >= 8 && x <= bounds.width - 8);
+  const uniqCorridors = uniqueSorted(corridorsY).filter(y => y >= 8 && y <= bounds.height - 8);
+  const nearA = uniqCorridors
+    .filter(y => Math.abs(y - a.y) <= 95 && y !== a.y)
+    .sort((u, v) => Math.abs(u - b.y) - Math.abs(v - b.y));
+  const nearB = uniqCorridors
+    .filter(y => Math.abs(y - b.y) <= 95 && y !== b.y)
+    .sort((u, v) => Math.abs(u - a.y) - Math.abs(v - a.y));
+
+  const candidates = [
+    [a, { x: a.x, y: b.y }, b],
+    [a, { x: b.x, y: a.y }, b],
+  ];
+  for (const lx of uniqLanes) {
+    candidates.push([a, { x: lx, y: a.y }, { x: lx, y: b.y }, b]);
+  }
+  for (const cy of uniqCorridors) {
+    candidates.push([a, { x: a.x, y: cy }, { x: b.x, y: cy }, b]);
+  }
+  for (const cy1 of [a.y, ...nearA.slice(0, 2)]) {
+    for (const cy2 of [b.y, ...nearB.slice(0, 2)]) {
+      for (const lx of uniqLanes) {
+        candidates.push([a, { x: a.x, y: cy1 }, { x: lx, y: cy1 }, { x: lx, y: cy2 }, { x: b.x, y: cy2 }, b]);
+      }
+    }
+  }
+
+  let bestPoly = null;
+  for (const raw of candidates) {
+    const clean = dedupePoints(raw);
+    if (clean.length < 2) continue;
+    const trimmed = [
+      trimEndpoint(a, clean[1], a.r),
+      ...clean.slice(1, -1),
+      trimEndpoint(b, clean[clean.length - 2], b.r),
+    ];
+    if (!polylineClear(trimmed, obstacles, pad, bounds)) continue;
+    const rounded = roundedPath(trimmed, 12);
+    const useRounded = polylineClear(rounded.points, obstacles, Math.max(4, pad - 1), bounds);
+    const pts = useRounded ? rounded.points : trimmed;
+    const d = useRounded
+      ? rounded.d
+      : "M " + trimmed.map(p => `${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(" L ");
+    const cost = polylineLength(pts) + (trimmed.length - 2) * 18;
+    if (!bestPoly || cost < bestPoly.cost) {
+      bestPoly = { cost, d, points: pts };
+    }
+  }
+  if (bestPoly) {
+    return { d: bestPoly.d, points: bestPoly.points, sample: makeSampler(bestPoly.points) };
+  }
+  return {
+    d: `M ${directStart.x.toFixed(1)} ${directStart.y.toFixed(1)} L ${directEnd.x.toFixed(1)} ${directEnd.y.toFixed(1)}`,
+    points: directPts,
+    sample: makeSampler(directPts),
+  };
+}
+
 // Read widths together before writing backgrounds. The link layout reserves
 // the whole pill, including padding, even when the label is close to an edge.
 export function drawMapLabels(svg, nodeMap, mode, width) {
+  const nowMs = Date.now();
   const labels = [];
   for (const group of svg.querySelectorAll(".const-node")) {
     const node = nodeMap.get(group.dataset.nodeId);
-    const value = mapLabel(node, mode);
+    const value = mapLabel(node, mode, nowMs);
     const description = [node.label, value].filter(Boolean).join(", ");
     group.setAttribute("aria-label", description);
     const title = document.createElementNS(svgNS, "title");
@@ -104,7 +385,7 @@ export function drawMapLabels(svg, nodeMap, mode, width) {
     for (const [key, val] of Object.entries({ x, y, width: w, height: 26, rx: 13 })) {
       rect.setAttribute(key, val);
     }
-    if (mode === "latency") text.parentNode.dataset.latency = latencyBand(node.latency_ms);
+    if (mode === "latency") text.parentNode.dataset.latency = latencyBand(freshLatencyMs(node, nowMs));
     text.before(rect);
     text.setAttribute("x", x + w / 2);
     text.setAttribute("y", y + 17);

@@ -10,11 +10,15 @@ os.environ["NODEHQ_TESTING"] = "1"
 os.environ["NODEHQ_DB_PATH"] = ":memory:"
 
 from nodehq.config import Settings
+from nodehq.devices import _read_devices
 from nodehq.main import create_app
+from nodehq.services.map_overlays import reset_local_network_cache
 
 
 @pytest.fixture(autouse=True)
 def isolate_host_adapters(monkeypatch, tmp_path):
+    _read_devices.cache_clear()
+    reset_local_network_cache()
     monkeypatch.setenv("FILE_BROWSER_ROOT", str(tmp_path / "shared"))
     monkeypatch.setenv("NODEHQ_AUDIT_LOG", str(tmp_path / "audit.jsonl"))
 
@@ -28,6 +32,9 @@ def isolate_host_adapters(monkeypatch, tmp_path):
     monkeypatch.setattr("nodehq.services.v2_hub._load_coregraphics", unexpected)
     monkeypatch.setattr("nodehq.main.capture_live_screen", unexpected)
     monkeypatch.setattr("nodehq.services.v2_services._default_udp_sender", unexpected)
+    yield
+    _read_devices.cache_clear()
+    reset_local_network_cache()
 
 
 @pytest.fixture

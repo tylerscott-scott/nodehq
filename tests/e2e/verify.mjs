@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { createServer } from "node:net";
 import { once } from "node:events";
 import path from "node:path";
-import { verifyLive, verifyReadOnly, verifyFeedback, verifyIdle } from "./regressions.mjs";
+import { verifyLive, verifyReadOnly, verifyFeedback, verifyIdle, verifyMapOverlayHardening } from "./regressions.mjs";
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const PROOF_DIR = path.resolve(process.env.NODEHQ_PROOF_DIR || path.join(ROOT, "proof"));
@@ -638,6 +638,8 @@ async function verifyDemo(BASE_URL) {
   }
   assert.equal(mErrors.length, 0, `Mobile page errors: ${mErrors.join("; ")}`);
   await mobileCtx.close();
+
+  await verifyMapOverlayHardening(browser, BASE_URL, assertNoHorizontalOverflow);
 
   console.log("NodeHQ desktop and mobile browser checks passed.");
 }
