@@ -1,5 +1,13 @@
 # Bug ledger
 
+## 2026-12-29 · CC-382 · Live stats CI on Python 3.11 and 3.12
+
+Fixes for draft PR #30 on `cc7-nodehq-live-stats-helper`.
+
+| Symptom | Cause and fix | Regression |
+| --- | --- | --- |
+| Folder listings on Python 3.11 and 3.12 still checked the private configuration for every file | The cached identity avoided explicit stats, but each file still resolved the configuration path, which calls stat on those Python versions. Resolve the configuration once per listing and verify the resolved path before returning. | `tests/test_files.py::test_directory_listing_resolves_config_once`, `tests/test_files.py::test_directory_listing_retries_when_config_symlink_changes` |
+
 ## 2026-12-29 · CC-382 · Live stats final review
 
 Fixes for draft PR #30 on `cc7-nodehq-live-stats-helper`.
@@ -146,6 +154,8 @@ Local fixes on `cc7-nodehq-live-stats-helper`. No pull request opened.
 | Config reads could stall the dashboard | Move filesystem work to worker threads and apply results on the event loop. | `tests/test_remote_helper.py::test_config_checks_off_event_loop` |
 
 ## Lessons learned
+
+- Cache both a file's metadata and its resolved path, and check the count on every supported Python version.
 
 - Verify recovery while the old worker is still blocked. Check that releasing it cannot overwrite the newer result.
 - Count reads and warnings across the whole request. A cache hit may still perform filesystem work.

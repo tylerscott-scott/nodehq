@@ -525,4 +525,60 @@ def test_directory_listing_reads_config_identity_once(tmp_path: Path, monkeypatc
     names = [entry["name"] for entry in listing["entries"]]
     assert "alias.txt" not in names
     assert "note-0.txt" in names
-    assert calls <= 3
+    assert calls <= 4
+
+
+def test_directory_listing_resolves_config_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from nodehq.services.files import list_directory
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    for i in range(30):
+        (shared / f"note-{i}.txt").write_text("ok")
+    target = shared / "inventory.json"
+    target.write_text("{}")
+    config = tmp_path / "pairings.json"
+    config.symlink_to(target)
+    monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(config))
+    calls = []
+    original = Path.resolve
+
+    def counted(self: Path, *args: object, **kwargs: object) -> Path:
+        if self == config:
+            calls.append(self)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", counted)
+    names = {entry["name"] for entry in list_directory(shared)["entries"]}
+    assert "inventory.json" not in names
+    assert len(names) == 30
+    assert len(calls) <= 2
+
+
+def test_directory_listing_retries_when_config_symlink_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from nodehq import security
+    from nodehq.services.files import list_directory
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "note.txt").write_text("ok")
+    config = tmp_path / "pairings.json"
+    config.symlink_to(shared / "first.json")
+    monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(config))
+    original = security.config_identity_changed
+    observations = []
+
+    def change_before_check() -> bool:
+        if not observations:
+            config.unlink()
+            config.symlink_to(shared / "second.json")
+        result = original()
+        observations.append(result)
+        return result
+
+    monkeypatch.setattr("nodehq.services.files.config_identity_changed", change_before_check)
+    names = {entry["name"] for entry in list_directory(shared)["entries"]}
+    assert observations == [True, False]
+    assert names == {"note.txt"}

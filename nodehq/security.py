@@ -43,6 +43,8 @@ class ConfigInspectionError(PathTraversalError):
 
 _listing_config: ContextVar[tuple[Path, os.stat_result | None] | None] = ContextVar(
     "listing_config", default=None)
+_listing_resolved: ContextVar[dict[Path, Path] | None] = ContextVar(
+    "listing_resolved", default=None)
 
 
 def _config_identity() -> tuple[Path, os.stat_result | None]:
@@ -57,9 +59,11 @@ def _config_identity() -> tuple[Path, os.stat_result | None]:
 def cached_config_checks():
     """Reuse one configuration identity for every file in a directory listing."""
     token = _listing_config.set(_config_identity())
+    resolved_token = _listing_resolved.set({})
     try:
         yield
     finally:
+        _listing_resolved.reset(resolved_token)
         _listing_config.reset(token)
 
 
@@ -72,7 +76,15 @@ def config_identity_changed() -> bool:
         return True
     if (info is None) != (cached[1] is None):
         return True
-    return info is not None and cached[1] is not None and not os.path.samestat(info, cached[1])
+    if info is not None and cached[1] is not None and not os.path.samestat(info, cached[1]):
+        return True
+    resolved = _listing_resolved.get()
+    if resolved and config in resolved:
+        try:
+            return config.resolve() != resolved[config]
+        except (OSError, RuntimeError):
+            return True
+    return False
 
 
 def is_denied_path_segment(name: str) -> bool:
@@ -90,7 +102,14 @@ def check_device_config(target: Path, info: os.stat_result | None = None) -> Non
     cached = _listing_config.get()
     config = cached[0] if cached is not None else devices_path()
     try:
-        actual, private = target.resolve(), config.resolve()
+        actual = target.resolve()
+        resolved = _listing_resolved.get() if cached is not None else None
+        if resolved is not None and config in resolved:
+            private = resolved[config]
+        else:
+            private = config.resolve()
+            if resolved is not None:
+                resolved[config] = private
         # Also reserve a not-yet-created upload destination, including a
         # dangling config symlink and case variants on common Mac volumes.
         if (actual == private or (sys.platform == "darwin"
