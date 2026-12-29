@@ -327,7 +327,9 @@ body.theme-slate .wallpaper-layer {
   position: relative;
 }
 
-.hw-card:hover {
+.hw-card[data-retained] { cursor: default; }
+
+.hw-card:not([data-retained]):hover {
   border-color: var(--glass-border-hover);
   transform: translateY(-2px);
 }

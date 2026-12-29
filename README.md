@@ -146,6 +146,60 @@ Uploads accept up to **256 MiB per file** and up to 4 MiB per chunk. Each share 
 
 Edit the wizard’s `devices.local.json`, or copy `devices.local.example.json` for manual setup, to customize names, icons, and the primary device group. Add a LAN device under `lan_devices` with a stable `id`, exact hostname matches (case-insensitive), and its MAC address to allow Wake-on-LAN for that device. You can also supply a device-ID-to-MAC map in `WOL_ALLOWLIST_JSON` or `WOL_DEVICES_JSON`. The server loads these targets at startup. Clients request a wake by ID. The server looks up the destination in its own allowlist. Replace the example’s documentation-only address and placeholder MAC with the device’s actual LAN settings. Keep the local device file private. [Example device file](devices.local.example.json)
 
+### Optional live stats from other devices
+
+Open **Connections → Live** to see CPU, GPU, RAM and main disk use on paired devices. `nodehq-helper serve` is read-only. It requires an existing token and serves one authenticated endpoint, `GET /metrics`. It runs without admin rights, never runs commands and only returns readings on request. Both demos use simulated data only.
+
+**On each monitored machine**, use Python 3.11+ in a dedicated virtual environment. From a clone of this repo the helper-only install is `python -m pip install --no-deps .`. The helper uses only the standard library. For a full dashboard install, `python -m pip install .` already includes the helper.
+
+On macOS or Linux, run the following from the repo directory. On Windows, create the environment with `py -3 -m venv .venv` and activate it in PowerShell with `.\.venv\Scripts\Activate.ps1`, then start at the install command.
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install --no-deps .
+nodehq-helper pair
+nodehq-helper serve --dry-run
+nodehq-helper serve
+```
+
+This starts on `127.0.0.1:8841` for a same-machine check. For a remote device, stop it with Ctrl+C and run `nodehq-helper serve --bind 100.64.10.12`, substituting that device’s Tailscale IP. Use `--port` on a busy port. Keep the helper running and allow only the dashboard host to reach it in your tailnet policy. HTTP relies on Tailscale for transport privacy.
+
+Direct remote binds require a running Tailscale kernel tunnel (`TUN: true`) and the address on the daemon’s current, unexpired local device. The helper reads status over the system Unix socket on Linux or macOS, or the [administrator-protected named pipe](https://github.com/tailscale/tailscale/blob/main/paths/paths.go) on Windows. The old `--allow-public` bypass is disabled. Restart the helper if you change tailnets.
+
+**Without a verifiable daemon socket or pipe**, leave the helper on loopback. For example, [macOS app installs](https://github.com/tailscale/tailscale/blob/main/safesocket/safesocket_darwin.go) can advertise a stale TCP port or need a process lookup to find a private credential. The helper won't trust an unidentified listener or search for app credentials. On that machine, run this [Tailscale Serve TCP forwarder](https://tailscale.com/docs/reference/tailscale-cli/serve#use-a-tcp-forwarder) separately.
+
+```sh
+tailscale serve --bg --tcp=8841 tcp://127.0.0.1:8841
+tailscale serve status
+```
+
+Use the machine’s numeric Tailscale IP and the forwarded port in the dashboard. Keep token authentication enabled and restrict tailnet access to the dashboard host. Forwarded connections share a loopback source. Never use Funnel. To stop forwarding, run `tailscale serve --tcp=8841 off`.
+
+Only the explicit `nodehq-helper pair` command creates a key or displays the token. It reuses an existing key or creates `nodehq/helper.key` under your config directory (mode 0600 on POSIX). On POSIX, use a directory owned by you or root, preferably mode 0700. Group or other write access requires the sticky bit. On Windows the key must be a regular file owned by your account with a protected, user-only access list. The helper rejects reparse points and old keys with inherited permissions. If an existing key fails this check, move it out of the way privately, run `nodehq-helper pair` again and update the dashboard pairing. Alternatively set `NODEHQ_HELPER_TOKEN` to a unique random secret of 32–256 printable ASCII characters without spaces. Keep the token out of URLs, shell history and screenshots.
+
+**On the dashboard host**, add a top-level `helpers` object to the existing gitignored `devices.local.json`. For a remote helper, copy the device’s stable `ID` exactly (including case) from `tailscale status --json` as the key. Update any existing remote hostname keys. Unique hostnames and LAN aliases work only for loopback URLs. Replace both placeholders below and keep the file outside the shared folder and the public static directory.
+
+- **Native macOS or Linux** — As the user running NodeHQ, run `chmod 600 devices.local.json`.
+- **Linux Docker** — Keep the Compose mount read-only (`./devices.local.json:/app/devices.local.json:ro`). For a new owner-only file on a host with POSIX ACLs, run `chmod 600 devices.local.json` followed by `setfacl -m u:10001:r-- devices.local.json`. This grants the container user read access. For rootless Docker or user namespaces, substitute the host UID mapped to container UID 10001. Verify with `docker compose exec nodehq test -r /app/devices.local.json`. Recheck the ACL after replacing the file or changing its mode.
+
+```json
+{
+  "helpers": {
+    "<stable device ID>": {
+      "url": "http://100.64.10.12:8841",
+      "token": "<paste the pairing token here>"
+    }
+  }
+}
+```
+
+NodeHQ accepts loopback or a numeric address currently listed for the paired device by the dashboard’s local `tailscale status --json`. Use brackets for IPv6. Remote polling requires `TUN: true` on the dashboard host, current unexpired network-map identities for both devices, a valid local Tailscale address and a single device claiming the destination IP. NodeHQ checks the pairing, configuration file version, tunnel and address ownership immediately before connecting and again before sending credentials. The socket must use one of this host’s Tailscale addresses and reach the exact paired address and port. Missing or mismatched data leaves the helper offline. The stock Docker image lacks the Tailscale CLI, so remote helpers stay offline there even if the host runs Tailscale Serve. Use a native dashboard with working Tailscale status for remote monitoring. Check for conflicting VPN routes if the socket uses a different local address. NodeHQ refuses redirects. The browser gets readings, status and a temporary series ID so it can distinguish a new pairing without seeing the helper URL or token.
+
+Refresh Connections, select **Live** and expand **Other Tailnet Nodes** if needed. The visible view polls again five seconds after each attempt. After 2.5 seconds the dashboard returns available readings while slower helpers finish in the background. A dash marks an unavailable counter, including a provider that takes longer than 650 ms or whole-system CPU on Windows machines with multiple processor groups. **Stale** means the sample time differs from the dashboard server clock by at least 30 seconds. The browser counts request time and time asleep and keeps the earliest expiry when the same reading arrives again. **Helper offline** covers verification failures, failed authentication and timeouts. Both keep the last good readings. Check the device clocks, Tailscale status, bind address and token. To unpair, remove the entry, refresh Connections and stop the helper.
+
+If discovery fails, Live keeps the last readings for unchanged pairings and marks them offline. While remote cards are polling, the dashboard retries discovery at most once every five seconds. An incomplete device list triggers a browser refresh after 5, 10, 20 and then 30 seconds between attempts. A fleet request times out after 12 seconds, including the response body. Removing or replacing a pairing clears its old readings.
+
 ### Host and model telemetry
 
 Live host telemetry, including the Windows telemetry endpoint, samples the machine running NodeHQ. Install the optional `psutil` extra with `.venv/bin/python -m pip install '.[telemetry]'` for host metrics such as CPU, memory, and disk usage. A peer card shows a dash when a measurement is unavailable.
@@ -171,7 +225,7 @@ swift build -c release
 
 ## Roadmap (Coming in v1.2)
 
-1. An optional lightweight telemetry helper for live CPU, RAM, GPU, and disk readings from other Macs, Windows PCs, and Linux machines on your tailnet.
+1. [Optional live stats helper](#optional-live-stats-from-other-devices) for Macs, Windows PCs and Linux machines on your tailnet. Available from source.
 2. Real service controls and a live log viewer for Docker, systemd, and launchd.
 3. Offline, render, and disk push alerts (Add-to-Home-Screen phone PWA is already shipped in v1.0).
 

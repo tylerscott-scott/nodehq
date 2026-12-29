@@ -1,16 +1,63 @@
 from __future__ import annotations
 
 import json
+import secrets
+from unittest.mock import Mock
 
 from fastapi.testclient import TestClient
 
 from nodehq.services.fleet import parse_tailscale_status
+from nodehq import devices
+from nodehq.services import fleet, remote_helper
 
 
 def _write_devices(tmp_path, monkeypatch, data: dict) -> None:
     path = tmp_path / "devices.local.json"
     path.write_text(json.dumps(data), encoding="utf-8")
     monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(path))
+
+
+def _linux_fleet(count):
+    return {"Peer": {str(i): {"ID": f"id-{i}", "HostName": f"box-{i}", "OS": "Linux"}
+                     for i in range(count)}}
+
+
+def test_one_config_snapshot_for_entire_fleet(client, tmp_path, monkeypatch):
+    token = secrets.token_urlsafe(32)
+    _write_devices(tmp_path, monkeypatch, {
+        "aliases": {"box-0": "Build station"}, "icons": {"box-0": "ai"}, "primary": ["box-0"],
+        "helpers": {"id-0": {"url": "http://127.0.0.1:8841", "token": token}},
+    })
+    monkeypatch.setattr(fleet, "read_status", lambda: _linux_fleet(15))
+    metadata = Mock(wraps=devices.device_generation)
+    read = Mock(wraps=devices.read_devices)
+    monkeypatch.setattr(devices, "device_generation", metadata)
+    monkeypatch.setattr(devices, "read_devices", read)
+    monkeypatch.setattr(remote_helper, "read_devices", read)
+    response = client.get("/api/fleet")
+    assert token not in response.text
+    cards = response.json()["devices"]
+    assert len(cards) == 15 and cards[0]["name"] == "Build station"
+    assert cards[0]["tier"] == "primary" and cards[0]["image"].endswith("ai-node.svg")
+    assert cards[0]["helper"]["state"] == "pending"
+    assert metadata.call_count == read.call_count == 1
+
+
+def test_unreadable_config_warns_once_per_request(client, tmp_path, monkeypatch, caplog):
+    _write_devices(tmp_path, monkeypatch, {"primary": ["box-0"]})
+    monkeypatch.setattr(fleet, "read_status", lambda: _linux_fleet(31))
+    read = Mock(side_effect=TimeoutError)
+    monkeypatch.setattr(devices, "read_devices", read)
+    for attempt in (1, 2):
+        response = client.get("/api/fleet").json()
+        assert response["helpers_pending"] and len(response["devices"]) == 31
+        warnings = [event for event in caplog.records if event.name == "nodehq.devices"]
+        assert read.call_count == len(warnings) == attempt
+    read.side_effect = None
+    read.return_value = {"primary": ["box-0"]}
+    recovered = client.get("/api/fleet").json()
+    assert not recovered.get("helpers_pending") and recovered["devices"][0]["tier"] == "primary"
+    assert read.call_count == 3
 
 
 LAN = {
