@@ -54,6 +54,35 @@ export function freshLatencyMs(item, nowMs = Date.now()) {
   return ms;
 }
 
+export function nextLatencyExpiryMs(items, nowMs = Date.now()) {
+  let earliest = Infinity;
+  for (const item of items || []) {
+    if (!item || !Number.isFinite(item.latency_ms) || item.latency_ms <= 0) continue;
+    let measuredAt = null;
+    if (Number.isFinite(item._latencyMeasuredAtMs)) {
+      measuredAt = item._latencyMeasuredAtMs;
+    } else if (Number.isFinite(item.latency_updated_at)) {
+      measuredAt = item.latency_updated_at < 1e12 ? item.latency_updated_at * 1000 : item.latency_updated_at;
+    }
+    if (measuredAt === null) continue;
+    const age = nowMs - measuredAt;
+    const delay = age < 0 ? 0 : Math.max(0, LATENCY_TTL_MS + 1 - age);
+    if (delay < earliest) earliest = delay;
+  }
+  return Number.isFinite(earliest) ? earliest : null;
+}
+
+export function resolveTopologyNode(nodes, deviceId, deviceName = "") {
+  const list = Array.isArray(nodes) ? nodes : [];
+  if (deviceId != null && deviceId !== "") {
+    const exact = list.find(n => n && n.id === deviceId);
+    if (exact) return exact;
+  }
+  if (!deviceName) return null;
+  const labelMatches = list.filter(n => n && n.label === deviceName);
+  return labelMatches.length === 1 ? labelMatches[0] : null;
+}
+
 export function mapLabel(node, mode, nowMs = Date.now()) {
   switch (mode) {
     case "host": return node.hostname?.split(".")[0] || "";

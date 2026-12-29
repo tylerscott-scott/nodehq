@@ -5,6 +5,8 @@ import {
   routeLink,
   stampLatencyAge,
   freshLatencyMs,
+  nextLatencyExpiryMs,
+  resolveTopologyNode,
 } from "./map-overlays.js";
 import { initClipboard } from "./clipboard.js";
 import { liveDeviceSlug, showDeviceQR } from "./qr.js";
@@ -62,11 +64,12 @@ function setRequestError(path, message) {
   syncDemoUI();
 }
 
-async function apiFetch(url, options) {
+async function apiFetch(url, options, { isStale } = {}) {
   const path = url.split("?")[0];
   const core = path === "/api/meta" || path === "/api/fleet";
   try {
     const res = await fetch(url, options);
+    if (isStale?.()) return res;
     if ((path === "/api/screen/snapshot" || path === "/api/screen/input") &&
         res.status === 403 && res.headers.get("X-Screen-Status") === "disabled") {
       setScreenEnabled(false);
@@ -76,6 +79,7 @@ async function apiFetch(url, options) {
       setRequestError(path, "");
     } else if (!res.ok && (core || res.status === 401 || res.status === 403 || res.status >= 500)) {
       const body = await res.clone().json().catch(() => ({}));
+      if (isStale?.()) return res;
       const auth = res.status === 401 || res.status === 403;
       const setup = res.status === 503 && body.detail === "No authentication credentials configured";
       const hint = setup ? "Run nodehq init on the host to configure access, or start the preview with NODEHQ_DEMO=1 NODEHQ_ALLOW_NO_AUTH=1 python -m nodehq."
@@ -88,7 +92,9 @@ async function apiFetch(url, options) {
     }
     return res;
   } catch (error) {
-    setRequestError(path, "Connection failed. Check that NodeHQ is running and your device is connected, then reload.");
+    if (!isStale?.()) {
+      setRequestError(path, "Connection failed. Check that NodeHQ is running and your device is connected, then reload.");
+    }
     throw error;
   }
 }
@@ -192,7 +198,13 @@ function switchTab(tabName) {
 
   if (tabName === "connections") { fetchFleet(); fetchLocalAI(); fetchServices(); }
   if (tabName === "local-ai") fetchLocalAI();
-  if (tabName === "constellation") fetchTopology();
+  if (tabName === "constellation") {
+    if (state.lastTopology) {
+      expireStaleLatencies(Date.now(), { deferTopologyRender: true });
+      renderTopology(state.lastTopology);
+    }
+    fetchTopology();
+  }
   if (tabName === "terminal") ensureTerminalWS();
   if (tabName === "files") fetchFiles(state.currentPath);
   syncClipboardVisibility?.();
@@ -465,26 +477,92 @@ function renderFleet(data) {
 }
 
 let fleetReqSeq = 0;
+let fleetAppliedSeq = 0;
+
+function isAuthDenied() {
+  return [...requestErrors.values()].some((message) => message.startsWith("Access denied"));
+}
+
+function clearDeviceDetails() {
+  closeCmdPalette();
+  cmdState.deviceId = null;
+  cmdState.filtered = [];
+  setDeviceMenuHeader(null);
+  for (const id of ["cmd-device-name", "cmd-device-sub", "cmd-device-meta"]) {
+    const el = qs(id);
+    if (el) el.replaceChildren();
+  }
+  const cmdList = qs("cmd-list");
+  if (cmdList) cmdList.replaceChildren();
+  document.querySelectorAll(".qr-sheet").forEach((dlg) => {
+    if (dlg.open) dlg.close();
+    dlg.remove();
+  });
+  clearTimeout(deckToastTimer);
+  const deckToast = qs("deck-toast");
+  if (deckToast) {
+    deckToast.textContent = "";
+    deckToast.classList.add("hidden");
+  }
+}
+
+function clearFleet(message = "Access denied. Sign in with an authorized account to view fleet devices.") {
+  lastFleet = null;
+  lastFocusedDeviceHash = null;
+  const grid = qs("fleet-grid");
+  if (grid) {
+    grid.innerHTML = '<p class="glass-card empty-state">' + escapeHtml(message) + "</p>";
+  }
+  const wolBtn = qs("wol-device-btn");
+  if (wolBtn) {
+    wolBtn.classList.add("hidden");
+    delete wolBtn.dataset.wolId;
+    wolBtn.textContent = "Wake device (WoL)";
+  }
+  const meta = qs("side-tailnet-meta");
+  if (meta) meta.textContent = "Disconnected";
+}
+
+function handleFleetAuthDenied() {
+  fleetAppliedSeq = Math.max(fleetAppliedSeq, ++fleetReqSeq);
+  topologyAppliedSeq = Math.max(topologyAppliedSeq, ++topologyReqSeq);
+  clearLatencyExpiryTimer();
+  clearFleet();
+  clearTopology();
+  clearDeviceDetails();
+  syncDemoUI();
+}
 
 async function fetchFleet() {
   const seq = ++fleetReqSeq;
   try {
-    const res = await apiFetch(apiUrl("/api/fleet"));
-    if (seq !== fleetReqSeq) return;
+    const res = await apiFetch(apiUrl("/api/fleet"), undefined, {
+      isStale: () => seq < fleetAppliedSeq,
+    });
+    if (seq < fleetAppliedSeq) return;
+    if (res.status === 401 || res.status === 403) {
+      handleFleetAuthDenied();
+      return;
+    }
     if (res.ok) {
       const data = await res.json();
-      if (seq !== fleetReqSeq) return;
+      if (seq < fleetAppliedSeq) return;
+      fleetAppliedSeq = seq;
+      setRequestError("/api/fleet", "");
       stampLatencyAge(data.devices, data.updated_at);
       renderFleet(data);
+      scheduleLatencyExpiry();
       return;
     }
   } catch {
-    if (seq !== fleetReqSeq) return;
+    if (seq < fleetAppliedSeq) return;
     if (!requestErrors.has("/api/fleet")) setRequestError("/api/fleet", "Invalid fleet response. Reload to reconnect.");
   }
-  if (seq !== fleetReqSeq) return;
-  renderFleet({devices: [], notice: "Fleet data unavailable."});
+  if (seq < fleetAppliedSeq) return;
+  fleetAppliedSeq = seq;
+  renderFleet({ devices: [], notice: "Fleet data unavailable." });
   qs("side-tailnet-meta").textContent = "Disconnected";
+  scheduleLatencyExpiry();
 }
 
 /* ---------- LOCAL AI DASHBOARD + RIGHT PANEL SPARKLINE + MODEL SWITCHER + THROUGHPUT TEST ---------- */
@@ -1011,7 +1089,30 @@ function renderTopology(data) {
 }
 
 let topologyReqSeq = 0;
+let topologyAppliedSeq = 0;
+let topologyInFlight = 0;
 let focusConstellationTimers = [];
+let latencyExpiryTimer = null;
+
+function clearLatencyExpiryTimer() {
+  clearTimeout(latencyExpiryTimer);
+  latencyExpiryTimer = null;
+}
+
+function scheduleLatencyExpiry(nowMs = Date.now()) {
+  clearLatencyExpiryTimer();
+  const items = [
+    ...(lastFleet?.devices || []),
+    ...(state.lastTopology?.nodes || []),
+    ...(state.lastTopology?.links || []),
+  ];
+  const delay = nextLatencyExpiryMs(items, nowMs);
+  if (delay === null) return;
+  latencyExpiryTimer = setTimeout(() => {
+    latencyExpiryTimer = null;
+    expireStaleLatencies();
+  }, delay);
+}
 
 function clearTopology(message = "Access denied. Sign in with an authorized account to view the network map.") {
   state.lastTopology = null;
@@ -1039,7 +1140,7 @@ function clearTopology(message = "Access denied. Sign in with an authorized acco
   }
 }
 
-function expireStaleLatencies(nowMs = Date.now()) {
+function expireStaleLatencies(nowMs = Date.now(), { deferTopologyRender = false } = {}) {
   let fleetExpired = false;
   for (const d of lastFleet?.devices || []) {
     if (d.latency_ms != null && freshLatencyMs(d, nowMs) === null) {
@@ -1063,30 +1164,42 @@ function expireStaleLatencies(nowMs = Date.now()) {
       topoExpired = true;
     }
   }
-  if (topoExpired && state.lastTopology && state.activeTab === "constellation") {
+  if (!deferTopologyRender && topoExpired && state.lastTopology && state.activeTab === "constellation") {
     renderTopology(state.lastTopology);
   }
+  scheduleLatencyExpiry(nowMs);
 }
 
 async function fetchTopology() {
   const seq = ++topologyReqSeq;
+  topologyInFlight += 1;
   try {
-    const res = await apiFetch(apiUrl("/api/fleet/topology"));
-    if (seq !== topologyReqSeq) return;
+    const res = await apiFetch(apiUrl("/api/fleet/topology"), undefined, {
+      isStale: () => seq < topologyAppliedSeq,
+    });
+    if (seq < topologyAppliedSeq) return;
     if (res.status === 401 || res.status === 403) {
-      clearTopology();
+      handleFleetAuthDenied();
       return;
     }
     if (res.ok) {
       const data = await res.json();
-      if (seq !== topologyReqSeq) return;
+      if (seq < topologyAppliedSeq) return;
+      topologyAppliedSeq = seq;
+      setRequestError("/api/fleet/topology", "");
       stampLatencyAge(data.nodes, data.updated_at);
       stampLatencyAge(data.links, data.updated_at);
       renderTopology(data);
+      scheduleLatencyExpiry();
       return;
     }
   } catch (e) { console.error(e); }
-  if (seq === topologyReqSeq) expireStaleLatencies();
+  finally {
+    topologyInFlight = Math.max(0, topologyInFlight - 1);
+  }
+  if (seq < topologyAppliedSeq) return;
+  topologyAppliedSeq = seq;
+  expireStaleLatencies();
 }
 
 let wolToastTimer = null;
@@ -1622,18 +1735,17 @@ function focusConstellationNode(deviceId) {
   focusConstellationTimers.forEach(clearTimeout);
   focusConstellationTimers = [];
   const apply = () => {
-    if ((requestErrors.get("/api/fleet/topology") || "").startsWith("Access denied")) return false;
+    if (isAuthDenied()) return false;
     const topo = state.lastTopology;
     const dev = findFleetDevice(deviceId);
-    const n = topo && (topo.nodes || []).find((x) => x.id === deviceId || (dev && x.label === dev.name));
-    const d = findFleetDevice(deviceId);
+    const n = topo ? resolveTopologyNode(topo.nodes, deviceId, dev?.name) : null;
     if (n) {
       qs("focus-node-title").textContent = n.label;
       qs("focus-node-sub").textContent = n.sub + " · Status: " + statusLabel(n.status);
-    } else if (d) {
-      qs("focus-node-title").textContent = d.name;
-      const label = d.status === "not_joined" ? statusLabel(d.status) : d.status_label || statusLabel(d.status);
-      qs("focus-node-sub").textContent = (d.role || d.os || "") + " · Status: " + label;
+    } else if (dev) {
+      qs("focus-node-title").textContent = dev.name;
+      const label = dev.status === "not_joined" ? statusLabel(dev.status) : dev.status_label || statusLabel(dev.status);
+      qs("focus-node-sub").textContent = (dev.role || dev.os || "") + " · Status: " + label;
     }
     document.querySelectorAll("#constellation-svg .const-node").forEach((g) => {
       g.classList.toggle("const-node-focus", Boolean(n) && g.dataset.nodeId === n.id);
@@ -2047,11 +2159,30 @@ async function init() {
   document.body.classList.add("dashboard-ready");
   switchTab("connections");
   if (history.state?.tab && qs("panel-" + history.state.tab)) switchTab(history.state.tab);
-  setInterval(() => {
-    expireStaleLatencies();
-    if (!state.localAIHidden && (state.activeTab === "connections" || state.activeTab === "local-ai")) fetchLocalAI();
-    if (state.activeTab === "constellation") fetchTopology();
-  }, 2500);
+  const scheduleLocalAIPoll = () => {
+    setTimeout(async () => {
+      try {
+        if (!state.localAIHidden && (state.activeTab === "connections" || state.activeTab === "local-ai")) {
+          await fetchLocalAI();
+        }
+      } finally {
+        scheduleLocalAIPoll();
+      }
+    }, 2500);
+  };
+  const scheduleTopologyPoll = () => {
+    setTimeout(async () => {
+      try {
+        if (state.activeTab === "constellation" && topologyInFlight === 0) {
+          await fetchTopology();
+        }
+      } finally {
+        scheduleTopologyPoll();
+      }
+    }, 2500);
+  };
+  scheduleLocalAIPoll();
+  scheduleTopologyPoll();
 }
 
 window.addEventListener("hashchange", () => { lastFocusedDeviceHash = null; focusDeviceFromHash(); });

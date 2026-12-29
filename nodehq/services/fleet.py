@@ -201,9 +201,26 @@ def _apply_live_wol(devices: list[dict[str, Any]], allowlist: tuple[tuple[str, s
         d["wol_id"] = match
 
 
-def _lan_placeholder(lan: dict[str, Any], demo: bool = False) -> dict[str, Any]:
+def _allocate_placeholder_id(lan_id: str, used_ids: set[str]) -> str:
+    if lan_id not in used_ids and lan_id.lower() not in used_ids:
+        used_ids.add(lan_id)
+        used_ids.add(lan_id.lower())
+        return lan_id
+    base = f"lan-{lan_id}"
+    candidate = base
+    suffix = 2
+    while candidate in used_ids or candidate.lower() in used_ids:
+        candidate = f"{base}-{suffix}"
+        suffix += 1
+    used_ids.add(candidate)
+    used_ids.add(candidate.lower())
+    return candidate
+
+
+def _lan_placeholder(lan: dict[str, Any], demo: bool = False, *, device_id: str | None = None) -> dict[str, Any]:
     return {
-        "id": lan["id"],
+        "id": device_id or lan["id"],
+        "lan_id": lan["id"],
         "name": lan["name"],
         "hostname": lan["hostname"] or None,
         "ip": None,
@@ -601,9 +618,14 @@ def parse_tailscale_status(
     for idx, (dev_id, node, is_self) in enumerate(raw_nodes):
         devices.append(_entry_to_device(dev_id, node, is_self, matched_lan.get(idx)))
 
+    used_ids: set[str] = set()
+    for dev in devices:
+        used_ids.add(dev["id"])
+        used_ids.add(dev["id"].lower())
     for lan in lan_devices:
         if lan["id"] not in linked_lan:
-            devices.append(_lan_placeholder(lan, demo=False))
+            placeholder_id = _allocate_placeholder_id(lan["id"], used_ids)
+            devices.append(_lan_placeholder(lan, demo=False, device_id=placeholder_id))
 
     _apply_live_wol(devices, wol_allowlist)
     assign_tiers(devices, demo=False, primary_markers=primary_markers)
@@ -654,7 +676,11 @@ def get_fleet_status(
     raw_config = _local_config()
     lan_devices = _normalize_lan_devices(raw_config)
     primary_markers = _normalize_primary_markers(raw_config)
-    devices = [_lan_placeholder(lan, demo=False) for lan in lan_devices]
+    used_ids: set[str] = set()
+    devices = [
+        _lan_placeholder(lan, demo=False, device_id=_allocate_placeholder_id(lan["id"], used_ids))
+        for lan in lan_devices
+    ]
     _apply_live_wol(devices, wol_allowlist)
     assign_tiers(devices, demo=False, primary_markers=primary_markers)
     return {

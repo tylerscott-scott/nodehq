@@ -313,3 +313,42 @@ def test_demo_mini_pc_transport_is_consistent_between_fleet_and_topology(client:
     assert mini_link["relay"] == "nyc"
     assert mini_card["status_label"] == "DERP nyc"
     assert mini_node["sub"] == "DERP nyc"
+
+
+def test_unmatched_lan_placeholder_allocates_unique_id_and_keeps_wol_id(monkeypatch, settings) -> None:
+    from dataclasses import replace
+    from nodehq.services import fleet
+    from nodehq.services.v2_hub import NodeHQV2Manager
+
+    monkeypatch.setattr(fleet, "_local_config", lambda: {
+        "lan_devices": [{"id": "worker", "name": "LAN Worker", "hostname": "worker", "mac": "02:00:00:00:00:47"}],
+    })
+    monkeypatch.setattr("nodehq.services.map_overlays.local_network", lambda: (None, None))
+    raw = {
+        "Self": {"HostName": "worker", "TailscaleIPs": ["100.64.10.1"], "OS": "macOS", "Online": True},
+        "Peer": {
+            "p2": {"ID": "p2", "HostName": "worker", "TailscaleIPs": ["100.64.10.2"], "OS": "linux", "Online": True},
+        },
+    }
+    allowlist = (("worker", "02:00:00:00:00:47"),)
+    parsed = parse_tailscale_status(raw, wol_allowlist=allowlist)
+    devices = parsed["devices"]
+    ids = [d["id"] for d in devices]
+    assert len(ids) == len(set(ids)) == 3
+    hub = next(d for d in devices if d["is_self"])
+    placeholder = next(d for d in devices if d["status"] == "not_joined")
+    assert hub["id"] == "worker"
+    assert placeholder["id"] != "worker"
+    assert placeholder["lan_id"] == "worker"
+    assert placeholder["wol_eligible"] is True
+    assert placeholder["wol_id"] == "worker"
+
+    cfg = replace(settings, wol_allowlist=allowlist)
+    hub_mgr = NodeHQV2Manager(cfg)
+    monkeypatch.setattr(hub_mgr, "_tailscale_status_json", lambda: raw)
+    monkeypatch.setattr(hub_mgr, "_schedule_pings", lambda _: None)
+    topo = hub_mgr.get_topology()
+    node_ids = [n["id"] for n in topo["nodes"]]
+    assert len(node_ids) == len(set(node_ids)) == 3
+    assert any(n["is_hub"] and n["id"] == "worker" for n in topo["nodes"])
+    assert any(n["id"] == placeholder["id"] and not n["is_hub"] for n in topo["nodes"])

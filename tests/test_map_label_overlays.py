@@ -371,65 +371,50 @@ def test_ping_caches_prune_departed_peers_and_block_late_probe_restoration(setti
     assert hub._ping_hist == {}
 
 
-def test_latency_timestamps_returned_and_expire_in_js_after_30s(client, monkeypatch):
-    raw = {
-        "Self": {"ID": "self", "HostName": "local", "TailscaleIPs": ["100.64.10.1"]},
-        "Peer": {
-            "p": {"ID": "p", "HostName": "peer", "Online": True, "LatencyMs": 19.5, "TailscaleIPs": ["100.64.10.2"]},
-        },
-    }
-    monkeypatch.setattr(fleet, "_local_config", lambda: {})
-    monkeypatch.setattr(fleet, "read_status", lambda: raw)
-    monkeypatch.setattr(overlays, "local_network", lambda: (None, None))
-    hub = client.app.state.v2
-    monkeypatch.setattr(hub, "_tailscale_status_json", lambda: raw)
-    monkeypatch.setattr(hub, "_schedule_pings", lambda _: None)
-
-    fleet_resp = client.get("/api/fleet").json()
-    topo_resp = client.get("/api/fleet/topology").json()
-    card = next(d for d in fleet_resp["devices"] if d["id"] == "p")
-    node = next(n for n in topo_resp["nodes"] if n["id"] == "p")
-    assert isinstance(card["latency_updated_at"], float)
-    assert isinstance(node["latency_updated_at"], float)
-
+@pytest.fixture(scope="module")
+def js_latency_expiry():
     script = r"""
-    import { stampLatencyAge, freshLatencyMs, mapLabel } from "./nodehq/static/map-overlays.js";
+    import {
+      stampLatencyAge,
+      freshLatencyMs,
+      nextLatencyExpiryMs,
+      mapLabel,
+      resolveTopologyNode,
+    } from "./nodehq/static/map-overlays.js";
     const nowMs = 1_700_000_000_000;
     const items = [{ status: "online", latency_ms: 19.5, latency_updated_at: 995 }];
     stampLatencyAge(items, 1000, nowMs);
+    const second = { status: "online", latency_ms: 11.0, latency_updated_at: 1000 };
+    stampLatencyAge([second], 1000, nowMs);
+    const future = { status: "online", latency_ms: 9.0, _latencyMeasuredAtMs: nowMs + 5000 };
+    const dupNodes = [
+      { id: "nodekey:aaa", label: "worker", sub: "Direct" },
+      { id: "nodekey:bbb", label: "worker", sub: "DERP nyc" },
+      { id: "unique-id", label: "Mac Studio", sub: "Local" },
+    ];
     console.log(JSON.stringify({
       at0: freshLatencyMs(items[0], nowMs),
       at25s: freshLatencyMs(items[0], nowMs + 25000),
       at26s: freshLatencyMs(items[0], nowMs + 26000),
       labelFresh: mapLabel(items[0], "latency", nowMs + 20000),
       labelExpired: mapLabel(items[0], "latency", nowMs + 26000),
+      nextEarliest: nextLatencyExpiryMs([second, items[0]], nowMs),
+      nextAfterFirstExpires: nextLatencyExpiryMs([second, { ...items[0], latency_ms: null }], nowMs + 25001),
+      nextFutureSkew: nextLatencyExpiryMs([future], nowMs),
+      nextNone: nextLatencyExpiryMs([{ status: "online", latency_ms: null }], nowMs),
+      resolveSecondDup: resolveTopologyNode(dupNodes, "nodekey:bbb", "worker")?.id ?? null,
+      resolveFirstDup: resolveTopologyNode(dupNodes, "nodekey:aaa", "worker")?.id ?? null,
+      resolveAmbiguousFallback: resolveTopologyNode(dupNodes, "missing", "worker")?.id ?? null,
+      resolveUniqueFallback: resolveTopologyNode(dupNodes, "old-id", "Mac Studio")?.id ?? null,
     }));
     """
-    out = json.loads(subprocess.check_output(
+    return json.loads(subprocess.check_output(
         ["node", "--input-type=module", "-e", script], cwd=Path(__file__).parents[1], timeout=10
     ))
-    assert out == {
-        "at0": 19.5,
-        "at25s": 19.5,
-        "at26s": None,
-        "labelFresh": "19.5 ms",
-        "labelExpired": "",
-    }
 
 
-def test_high_latency_uses_blue_palette_and_readme_matches():
-    root = Path(__file__).parents[1]
-    css = (root / "nodehq/static/map-overlays.css").read_text(encoding="utf-8")
-    readme = (root / "README.md").read_text(encoding="utf-8")
-    for forbidden in ("#b01139", "#fff5f7", "#ef8ea7"):
-        assert forbidden not in css.lower()
-    assert 'data-latency="high"' in css
-    assert "#0b2d59" in css and "#d6e7fb" in css and "#0b4a99" in css
-    assert "crimson" not in readme.lower()
-    assert "deep navy blue is above 80 ms" in readme
-
-
-def test_dense_constellation_connectors_avoid_occupied_circles():
+@pytest.fixture(scope="module")
+def js_constellation_routing():
     script = r"""
     import { layoutConstellation, routeLink, segmentHitsCircle } from "./nodehq/static/map-overlays.js";
     const failures = [];
@@ -460,7 +445,93 @@ def test_dense_constellation_connectors_avoid_occupied_circles():
     }
     console.log(JSON.stringify(failures));
     """
-    failures = json.loads(subprocess.check_output(
+    return json.loads(subprocess.check_output(
         ["node", "--input-type=module", "-e", script], cwd=Path(__file__).parents[1], timeout=10
     ))
-    assert failures == []
+
+
+def test_queued_ping_skips_probe_when_removed_or_status_rtt_arrives(settings, monkeypatch):
+    import threading
+
+    hub = NodeHQV2Manager(settings)
+    started = threading.Event()
+    release = threading.Event()
+    probed = []
+
+    def controlled_ping(ip):
+        probed.append(ip)
+        if ip == "100.64.10.2":
+            started.set()
+            release.wait(timeout=3)
+        return 14.0, "direct"
+
+    monkeypatch.setattr(hub, "_ping_once", controlled_ping)
+    hub._schedule_pings({
+        "a": "100.64.10.2",
+        "b": "100.64.10.3",
+        "c": "100.64.10.4",
+    })
+    assert started.wait(timeout=3)
+    # Remove "b" (departed/offline) and "c" (now covered by status RTT) before their probes run.
+    hub._schedule_pings({"a": "100.64.10.2"})
+    release.set()
+    deadline = time.monotonic() + 3
+    while hub._ping_running and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert not hub._ping_running
+    assert probed == ["100.64.10.2"]
+    assert set(hub._ping_targets) == {"a"}
+
+
+def test_latency_timestamps_returned_and_expire_in_js_after_30s(client, monkeypatch, js_latency_expiry):
+    raw = {
+        "Self": {"ID": "self", "HostName": "local", "TailscaleIPs": ["100.64.10.1"]},
+        "Peer": {
+            "p": {"ID": "p", "HostName": "peer", "Online": True, "LatencyMs": 19.5, "TailscaleIPs": ["100.64.10.2"]},
+        },
+    }
+    monkeypatch.setattr(fleet, "_local_config", lambda: {})
+    monkeypatch.setattr(fleet, "read_status", lambda: raw)
+    monkeypatch.setattr(overlays, "local_network", lambda: (None, None))
+    hub = client.app.state.v2
+    monkeypatch.setattr(hub, "_tailscale_status_json", lambda: raw)
+    monkeypatch.setattr(hub, "_schedule_pings", lambda _: None)
+
+    fleet_resp = client.get("/api/fleet").json()
+    topo_resp = client.get("/api/fleet/topology").json()
+    card = next(d for d in fleet_resp["devices"] if d["id"] == "p")
+    node = next(n for n in topo_resp["nodes"] if n["id"] == "p")
+    assert isinstance(card["latency_updated_at"], float)
+    assert isinstance(node["latency_updated_at"], float)
+
+    assert js_latency_expiry == {
+        "at0": 19.5,
+        "at25s": 19.5,
+        "at26s": None,
+        "labelFresh": "19.5 ms",
+        "labelExpired": "",
+        "nextEarliest": 25001,
+        "nextAfterFirstExpires": 5000,
+        "nextFutureSkew": 0,
+        "nextNone": None,
+        "resolveSecondDup": "nodekey:bbb",
+        "resolveFirstDup": "nodekey:aaa",
+        "resolveAmbiguousFallback": None,
+        "resolveUniqueFallback": "unique-id",
+    }
+
+
+def test_high_latency_uses_blue_palette_and_readme_matches():
+    root = Path(__file__).parents[1]
+    css = (root / "nodehq/static/map-overlays.css").read_text(encoding="utf-8")
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    for forbidden in ("#b01139", "#fff5f7", "#ef8ea7"):
+        assert forbidden not in css.lower()
+    assert 'data-latency="high"' in css
+    assert "#0b2d59" in css and "#d6e7fb" in css and "#0b4a99" in css
+    assert "crimson" not in readme.lower()
+    assert "deep navy blue is above 80 ms" in readme
+
+
+def test_dense_constellation_connectors_avoid_occupied_circles(js_constellation_routing):
+    assert js_constellation_routing == []

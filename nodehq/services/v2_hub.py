@@ -428,6 +428,9 @@ class NodeHQV2Manager:
         def _work() -> None:
             try:
                 for key, ip in batch:
+                    with self._ping_lock:
+                        if self._active_ping_targets.get(key) != ip:
+                            continue
                     rtt, _ = self._ping_once(ip)
                     with self._ping_lock:
                         if self._active_ping_targets.get(key) != ip:
