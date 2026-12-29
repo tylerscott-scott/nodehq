@@ -310,17 +310,61 @@ export async function verifyIdle(page) {
 }
 
 export async function verifyReadOnly(browser, url) {
-  const page = await browser.newPage();
-  await page.goto(url);
-  await visibleText(page, "#mode-label", "Read-only demo");
-  await page.click("#tab-btn-files");
-  for (const id of ["quick-upload-btn", "nodehq-upload-btn", "clipboard-push-btn", "clipboard-pull-btn",
-    "run-speedtest-btn", "side-speedtest-btn", "wol-device-btn", "clipboard-paste", "transfer-pick-btn"]) {
-    assert.ok(await page.isDisabled("#" + id), id);
-    assert.match(await page.getAttribute("#" + id, "title") || "", /read-only demo/i, id);
+  for (const [label, viewport, mobile] of [
+    ["1440x900", {width: 1440, height: 900}, false],
+    ["390x844", {width: 390, height: 844}, true],
+  ]) {
+    const context = await browser.newContext({
+      viewport,
+      deviceScaleFactor: 2,
+      hasTouch: mobile,
+      isMobile: mobile,
+    });
+    const page = await context.newPage();
+    const consoleErrors = [];
+    const pageErrors = [];
+    const failedRequests = [];
+    const badResponses = [];
+    const webSockets = [];
+    page.on("console", msg => { if (msg.type() === "error") consoleErrors.push(msg.text()); });
+    page.on("pageerror", err => pageErrors.push(String(err)));
+    page.on("requestfailed", req => failedRequests.push(req.url() + " " + (req.failure()?.errorText || "")));
+    page.on("response", res => { if (res.status() >= 400) badResponses.push(res.status() + " " + res.url()); });
+    page.on("websocket", ws => webSockets.push(ws.url()));
+
+    await page.goto(url, {waitUntil: "networkidle"});
+    await visibleText(page, "#mode-label", "Read-only demo");
+    const tabSel = name => mobile ? `.mobile-bottom-nav [data-tab="${name}"]` : `#tab-btn-${name}`;
+
+    for (const tab of ["connections", "local-ai", "constellation", "terminal", "files", "screen", "services"]) {
+      await page.click(tabSel(tab));
+      await page.waitForSelector(`#panel-${tab}.active`);
+      if (tab === "terminal") {
+        await visibleText(page, "#term-demo-notice", /Terminal is turned off in the read-only demo/);
+        assert.ok(await page.locator("#term-live-layout").isHidden(), `Live terminal layout should be hidden (${label})`);
+        assert.ok(await page.locator("#term-input").isHidden(), `Terminal input should be hidden (${label})`);
+        const href = await page.getAttribute("#term-demo-install-link", "href");
+        assert.equal(href, "https://github.com/tylerscott-scott/nodehq#quick-start-30-seconds");
+        const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1);
+        assert.equal(overflow, false, `Horizontal overflow on read-only terminal (${label})`);
+      }
+      if (tab === "files" && !mobile) {
+        for (const id of ["quick-upload-btn", "nodehq-upload-btn", "clipboard-push-btn", "clipboard-pull-btn",
+          "run-speedtest-btn", "side-speedtest-btn", "wol-device-btn", "clipboard-paste", "transfer-pick-btn"]) {
+          assert.ok(await page.isDisabled("#" + id), id);
+          assert.match(await page.getAttribute("#" + id, "title") || "", /read-only demo/i, id);
+        }
+      }
+    }
+
+    assert.deepEqual(webSockets, [], `Unexpected WebSockets in read-only demo (${label}): ${webSockets.join(", ")}`);
+    assert.deepEqual(consoleErrors, [], `Console errors in read-only demo (${label}): ${consoleErrors.join("; ")}`);
+    assert.deepEqual(pageErrors, [], `Page errors in read-only demo (${label}): ${pageErrors.join("; ")}`);
+    assert.deepEqual(failedRequests, [], `Failed requests in read-only demo (${label}): ${failedRequests.join("; ")}`);
+    assert.deepEqual(badResponses, [], `HTTP error responses in read-only demo (${label}): ${badResponses.join("; ")}`);
+    await context.close();
   }
-  await page.close();
-  console.log("Hosted read-only controls passed.");
+  console.log("Hosted read-only controls and clean demo tabs passed.");
 }
 
 async function verifyClipboard(page, completed) {
@@ -518,6 +562,15 @@ export async function verifyLive(browser, url, screenshot, checkWidth) {
     await page.waitForSelector("#constellation-svg .const-node");
     await verifyConstellationLayout(page, "live-" + width);
     await tab("terminal");
+    assert.ok(await page.locator("#term-demo-notice").isHidden(), "Demo notice must stay hidden in live mode");
+    assert.ok(await page.locator("#term-live-layout").isVisible(), "Live terminal must be visible in live mode");
+    if (mobile) {
+      await page.waitForSelector("#term-mod-bar .mod-btn");
+      const input = await page.locator("#term-input").boundingBox();
+      const nav = await page.locator(".mobile-bottom-nav").boundingBox();
+      assert.ok(input.height >= 44 && input.y >= 0 && input.y + input.height <= nav.y,
+        "Live terminal input must be fully visible above the navigation on entry");
+    }
     await page.fill("#term-input", "echo live-check");
     await page.press("#term-input", "Enter");
     await visibleText(page, "#term-output > div", /^live-check$/);

@@ -213,7 +213,10 @@ function switchTab(tabName) {
     if (state.lastTopology) renderTopology(state.lastTopology);
     fetchTopology();
   }
-  if (tabName === "terminal") ensureTerminalWS();
+  if (tabName === "terminal") {
+    syncTerminalMode();
+    ensureTerminalWS();
+  }
   if (tabName === "files") fetchFiles(state.currentPath);
   syncClipboardVisibility?.();
   syncTransfersMode?.();
@@ -1674,10 +1677,34 @@ async function sendTmuxKey(key) {
 
 const termHistory = { items: [], idx: 0 };
 
+// Demo mode never opens a terminal WebSocket or shows a fake shell.
+function isDemoTerminalDisabled() {
+  return state.demo === null || Boolean(state.demo || state.serverDemo || state.readOnly);
+}
+
+function syncTerminalMode() {
+  const disabled = isDemoTerminalDisabled();
+  const notice = qs("term-demo-notice");
+  const layout = qs("term-live-layout");
+  const badges = qs("term-live-badges");
+  const sub = qs("term-hero-sub");
+  if (notice) notice.hidden = !disabled;
+  if (layout) layout.hidden = disabled;
+  if (badges) badges.hidden = disabled;
+  if (sub) {
+    sub.textContent = disabled
+      ? "Host shell access is disabled in the read-only demo."
+      : "Run commands on the NodeHQ host.";
+  }
+  if (disabled && state.ws) closeTerminal();
+}
+
 let pendingTerminal = [];
 
 function sendTerminal(message) {
+  if (isDemoTerminalDisabled()) return;
   ensureTerminalWS();
+  if (!state.ws) return;
   const data = JSON.stringify(message);
   if (state.ws.readyState === WebSocket.OPEN) state.ws.send(data);
   else pendingTerminal.push(data);
@@ -1696,6 +1723,10 @@ function closeTerminal() {
 }
 
 function ensureTerminalWS() {
+  if (isDemoTerminalDisabled()) {
+    syncTerminalMode();
+    return;
+  }
   if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) return;
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
   const ws = new WebSocket(proto + "//" + window.location.host + "/ws/terminal?session=" + encodeURIComponent(state.activeSession) + "&demo=" + (state.demo ? "1" : "0"));
@@ -2262,7 +2293,7 @@ function getQuickActions() {
       run: () => { switchTab("constellation"); triggerWoL(d.wol_id || d.id); },
     })),
     { title: "Jump to Files & Clipboard", sub: "SHA-256 chunked upload & clipboard sync", category: "Files", run: () => switchTab("files") },
-    { title: "Jump to Terminal & tmux", sub: "WebSocket session with touch modifier bar", category: "View", run: () => switchTab("terminal") },
+    { title: "Jump to Terminal & tmux", sub: isDemoTerminalDisabled() ? "Turned off in the read-only demo" : "WebSocket session with touch modifier bar", category: "View", run: () => switchTab("terminal") },
     { title: "Jump to Services", sub: "Local service health and controls", category: "View", run: () => switchTab("services") },
     { title: "Switch Theme", sub: "Cycle Glacier, Slate and Dusk", category: "View", run: cycleTheme },
     { title: "Refresh", sub: "Reload the Connections overview", category: "View", run: () => switchTab("connections") },
@@ -2353,6 +2384,7 @@ async function init() {
     });
     applyLocalAIVisibility({ configured: config.local_ai_configured === true, label: config.local_llm_label });
     updateTerminalKeys(false);
+    syncTerminalMode();
   } catch {
     if (!requestErrors.has("/api/meta")) setRequestError("/api/meta", "Invalid server metadata. Check the NodeHQ service and reload.");
     qs("side-tailnet-meta").textContent = "Disconnected";
@@ -2403,7 +2435,13 @@ async function init() {
   const mobScreenRefresh = qs("mob-screen-refresh-btn");
   if (mobScreenRefresh) mobScreenRefresh.addEventListener("click", refreshScreenFrame);
   const mobScreenKeys = qs("mob-screen-keyboard-btn");
-  if (mobScreenKeys) mobScreenKeys.addEventListener("click", () => { switchTab("terminal"); const t = qs("term-input"); if (t) t.focus(); });
+  if (mobScreenKeys) mobScreenKeys.addEventListener("click", () => {
+    switchTab("terminal");
+    if (!isDemoTerminalDisabled()) {
+      const t = qs("term-input");
+      if (t) t.focus();
+    }
+  });
   closeCmdPalette();
   window.addEventListener("pageshow", () => { if (!cmdState.open) closeCmdPalette(); });
   let constResizeTimer = null;
@@ -2438,7 +2476,7 @@ async function init() {
     if (!cmd) return;
     if (termHistory.items[termHistory.items.length - 1] !== cmd) termHistory.items.push(cmd);
     termHistory.idx = termHistory.items.length;
-    if (state.readOnly) {
+    if (isDemoTerminalDisabled()) {
       showDeckToast("Read-only demo");
       return;
     }
@@ -2451,7 +2489,7 @@ async function init() {
   qs("new-session-form").addEventListener("submit", (e) => {
     e.preventDefault();
     const inp = qs("new-session-name");
-    if (state.readOnly) {
+    if (isDemoTerminalDisabled()) {
       showDeckToast("Read-only demo");
       return;
     }
@@ -2460,7 +2498,7 @@ async function init() {
   });
   document.querySelectorAll(".chip-btn").forEach((b) => {
     b.addEventListener("click", () => {
-      if (state.readOnly) {
+      if (isDemoTerminalDisabled()) {
         showDeckToast("Read-only demo");
         return;
       }
