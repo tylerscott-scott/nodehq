@@ -8,7 +8,7 @@ import re
 import stat
 import sys
 from collections.abc import Mapping
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from starlette.requests import HTTPConnection
@@ -34,11 +34,15 @@ class PathTraversalError(ValueError):
     """Raised when a requested path escapes root or hits the secret/dotfile deny-list."""
 
 
+class ConfigInspectionError(PathTraversalError):
+    """The config identity is unknown, so only verified package bytes are safe."""
+
+
 def is_denied_path_segment(name: str) -> bool:
     """Block dotfiles/dotdirs and sensitive secret/database filenames."""
     if not name:
         return False
-    if name.startswith("."):
+    if name.startswith(".") or winfiles.reserved(name):
         return True
     low = name.lower()
     return any(fnmatch.fnmatch(low, pat) for pat in DENIED_FILE_PATTERNS)
@@ -54,12 +58,24 @@ def check_device_config(target: Path, info: os.stat_result | None = None) -> Non
         if (actual == private or (sys.platform == "darwin"
                                   and str(actual).casefold() == str(private).casefold())):
             raise PathTraversalError("Device configuration is private")
-        if os.path.samestat(info if info is not None else target.stat(), config.stat()):
+        if os.path.samestat(config.stat(), info if info is not None else target.stat()):
             raise PathTraversalError("Device configuration is private")
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
         return  # No existing identity to compare.
     except (OSError, RuntimeError) as exc:
-        raise PathTraversalError("Cannot verify device configuration") from exc
+        raise ConfigInspectionError("Cannot verify device configuration") from exc
+
+
+def check_upload_destination(root: Path, destination: Path) -> None:
+    """Recheck the actual collision name immediately before exclusive publication."""
+    if destination.parent != root or is_denied_path_segment(destination.name):
+        raise PathTraversalError("Invalid upload destination")
+    try:
+        if destination.resolve().parent != root.resolve():
+            raise PathTraversalError("Invalid upload destination")
+    except (OSError, RuntimeError) as exc:
+        raise PathTraversalError("Cannot verify upload destination") from exc
+    check_device_config(destination)
 
 
 def resolve_safe_path(root: Path, rel_path: str = "", *, packaged: bool = False) -> Path:
@@ -71,8 +87,8 @@ def resolve_safe_path(root: Path, rel_path: str = "", *, packaged: bool = False)
     if "\x00" in rel_path:
         raise PathTraversalError("Null byte in path")
 
-    cleaned = rel_path.strip()
-    if cleaned.startswith(("/", "\\")) or PureWindowsPath(cleaned).drive:
+    cleaned = rel_path if winfiles.WINDOWS else rel_path.strip()
+    if cleaned.startswith(("/", "\\")):
         raise PathTraversalError("Absolute paths are not permitted")
 
     if cleaned:
@@ -82,8 +98,6 @@ def resolve_safe_path(root: Path, rel_path: str = "", *, packaged: bool = False)
                 continue
             if part == "..":
                 raise PathTraversalError("Parent traversal is not permitted")
-            if winfiles.reserved(part):
-                raise PathTraversalError("Reserved path component")
             if is_denied_path_segment(part):
                 raise PathTraversalError(f"Access to restricted file or dotfile '{part}' is denied")
 
@@ -105,7 +119,8 @@ def resolve_safe_path(root: Path, rel_path: str = "", *, packaged: bool = False)
         not stat.S_ISREG(info.st_mode) or (not packaged and info.st_nlink != 1)
     ):
         raise PathTraversalError("Restricted file type or link count")
-    if stat.S_ISREG(info.st_mode):
+    # Package files are checked on the opened handle, including RECORD fallback.
+    if not packaged and stat.S_ISREG(info.st_mode):
         check_device_config(candidate, info)
     return candidate
 

@@ -1,5 +1,22 @@
 # Bug ledger
 
+## 2026-12-28 · CC-382 · Live stats review round 4
+
+Local fixes on `cc7-nodehq-live-stats-helper`. No pull request opened.
+
+| Symptom | Cause and fix | Regression |
+| --- | --- | --- |
+| A slow connection outlived authorization | Connection setup followed the last check. Recheck the pairing, file generation, owner and tunnel on the connected socket before the first write. | `tests/test_remote_helper.py::test_recheck_after_delayed_connect`, `tests/test_remote_helper.py::test_chunked_response_size_limit` |
+| A conflicting route could receive credentials | Daemon status alone did not identify the connection. Require the local Tailscale address and the exact paired peer and port. | `tests/test_remote_helper.py::test_connected_route_must_match_self_and_peer` |
+| Windows upload names could leave the share or select a stream | Both upload flows accepted reserved names. Validate before joining, recheck stored names and verify the final collision destination. | `tests/test_files.py::test_windows_upload_names_rejected_before_join`, `tests/test_files.py::test_transfer_rechecks_manifest_before_windows_publication`, `tests/test_files.py::test_upload_publication_stays_inside_share` |
+| Delayed responses revived stale readings | A new response object restarted the countdown. Time both fleet requests and helper polls from their monotonic start and retain the earliest deadline per device and timestamp. | `tests/e2e/regressions.mjs::verifyHelperCards` |
+| Some successful POSIX uploads disappeared | Read paths applied Windows rules everywhere. Use the same platform-aware restrictions for uploads, listing, preview and download. | `tests/test_files.py::test_posix_upload_names_round_trip` |
+| A malformed optional config path disabled unrelated files | Treat a non-directory parent as missing. If the identity is uncertain, permit only assets matching the installed wheel digest. | `tests/test_files.py::test_non_directory_config_parent_is_absent`, `tests/test_files.py::test_ambiguous_config_requires_verified_asset` |
+| A FIFO could stall the fleet before helper attachment | The shared config reader used a blocking open. Open nonblocking on POSIX and check the descriptor type before parsing. | `tests/test_remote_helper.py::test_fleet_ignores_fifo_config` |
+| Unauthenticated headers could consume megabytes per handler | The parser limited individual lines only by size and count. Limit their combined size to 16 KiB and return 431 on overflow. | `tests/test_helper.py::test_header_budget_before_auth` |
+| A writable config directory allowed key replacement | Creating an existing directory left its permissions unchecked. Check ownership and write permissions on the directory descriptor used to open the key. | `tests/test_helper.py::test_token_directory_permissions` |
+| Extra key file data could be ignored | Reading a fixed prefix and stripping whitespace hid trailing data. Read one byte beyond the maximum key with CRLF and validate the entire result. | `tests/test_helper.py::test_token_rejects_truncated_prefix` |
+
 ## 2026-12-28 · CC-382 · Live stats review round 3
 
 Local fixes on `cc7-nodehq-live-stats-helper`. No pull request opened.
@@ -37,7 +54,8 @@ Local fixes on `cc7-nodehq-live-stats-helper`. No pull request opened.
 
 ## Lessons learned
 
-- Recheck authorization after waiting for work to start.
+- Recheck authorization after connection setup, on the socket that will carry the credentials.
+- Apply one filename policy when accepting, publishing and reading files on each platform.
 - Test every route to a private file, including aliases and collision names.
 - Compare mixed rows with different action counts against the original unpaired layout.
 - Bound the operation holding a slot as well as the socket using it.

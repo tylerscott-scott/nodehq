@@ -58,25 +58,29 @@ function preserveLiveRows(grid, signal) {
   measure();
 }
 
-// Preserve the original expiry across view switches and re-renders.
-const expires = new WeakMap();
-function remaining(sample) {
-  if (!expires.has(sample)) expires.set(sample, performance.now() + (sample.fresh_ms ?? 0));
-  return Math.max(0, expires.get(sample) - performance.now());
+// Count time in flight, including body parsing. A cached sample can arrive
+// as a new object on either endpoint, but it cannot gain more time.
+const expires = new Map();
+function rememberExpiry({id, helper}, started) {
+  if (helper?.state !== "live") return;
+  const previous = expires.get(id);
+  const {timestamp, fresh_ms = 0} = helper;
+  let until = started + fresh_ms;
+  if (previous && previous.timestamp === timestamp) until = Math.min(until, previous.until);
+  expires.set(id, {timestamp, until});
 }
 
 let activePoll;
-export function watchHelpers(grid, fleet, reloadFleet) {
+export function watchHelpers(grid, fleet, reloadFleet, started = performance.now()) {
   activePoll?.abort();
-  for (const device of fleet.devices || []) {
-    if (device.helper?.state === "live") remaining(device.helper);
-  }
+  const devices = new Map((fleet.devices || []).map(d => [d.id, d]));
+  for (const id of expires.keys()) if (!devices.has(id)) expires.delete(id);
+  for (const device of devices.values()) rememberExpiry(device, started);
   if (!grid.querySelector(".helper-stats")) return;
   activePoll = new AbortController();
   const {signal} = activePoll;
   preserveLiveRows(grid, signal);
   if (fleet.mode !== "live") return;
-  const devices = new Map(fleet.devices.map(d => [d.id, d]));
 
   const cards = [...grid.querySelectorAll(".helper-stats")].map(block => ({
     block, device: devices.get(block.closest("[data-device-id]").dataset.deviceId),
@@ -90,7 +94,7 @@ export function watchHelpers(grid, fleet, reloadFleet) {
     const text = notes[state] || "";
     if (note.textContent !== text) note.textContent = text;
     if (state === "live") {
-      const ms = remaining(card.device.helper);
+      const ms = expires.get(card.device.id).until - performance.now();
       if (ms > 0) {
         card.expiry = setTimeout(() => showStatus(card), Math.ceil(ms));
       } else {
@@ -112,6 +116,7 @@ export function watchHelpers(grid, fleet, reloadFleet) {
     try {
       if (document.hidden || !grid.getClientRects().length) return;
       request = new AbortController();
+      const started = performance.now();
       const deadline = setTimeout(() => request.abort(), 9000);
       let samples;
       try {
@@ -129,6 +134,7 @@ export function watchHelpers(grid, fleet, reloadFleet) {
         const {block, device} = card;
         if (samples && !Object.hasOwn(samples, device.id)) return reloadFleet();
         device.helper = samples?.[device.id] ?? {...device.helper, state: "offline"};
+        rememberExpiry(device, started);
         block.querySelector(".helper-values").innerHTML = rows(device.helper);
         showStatus(card);
       }

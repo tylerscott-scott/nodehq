@@ -324,6 +324,7 @@ export async function verifyHelperCards(browser, url, screenshot, checkWidth) {
     await page.evaluate(sample => {
       const fetch = window.fetch;
       let polls = 0;
+      const stamp = Date.now() / 1000 + 35;
       window.fetch = async (url, options) => {
         if (url !== "/api/fleet/helpers") return fetch(url, options);
         if (++polls === 1) {
@@ -332,7 +333,14 @@ export async function verifyHelperCards(browser, url, screenshot, checkWidth) {
             options.signal.addEventListener("abort", () => reject(options.signal.reason), {once: true}))};
         }
         // Now the browser is 45s behind the server.
-        return Response.json({peer: {...sample, cpu_pct: 41, timestamp: Date.now() / 1000 + 35}});
+        if (polls === 3) {
+          return Response.json({peer: {...sample, cpu_pct: 41, timestamp: stamp, fresh_ms: 30000}});
+        }
+        if (polls === 4) {
+          await new Promise(resolve => setTimeout(resolve, 8000));
+          return Response.json({peer: {...sample, cpu_pct: 42, timestamp: stamp + 1, fresh_ms: 500}});
+        }
+        return Response.json({peer: {...sample, cpu_pct: 41, timestamp: stamp}});
       };
     }, sample);
     paired = true;
@@ -357,7 +365,34 @@ export async function verifyHelperCards(browser, url, screenshot, checkWidth) {
     assert.equal(await page.textContent(".helper-note"), "");
     await page.clock.fastForward(2000);
     assert.equal(await page.textContent(".helper-note"), "Stale");
+    await page.locator("#fleet-grid").evaluate(grid => { grid.hidden = false; });
+    await page.clock.fastForward(5100);
+    assert.equal(await page.textContent(".helper-note"), "Stale", "A repeat extended an expired sample");
+    await page.clock.fastForward(5100);
+    await page.clock.fastForward(8000);
+    await page.waitForSelector('meter[aria-label="CPU usage"][value="42"]', {timeout: 2000});
+    assert.equal(await page.textContent(".helper-note"), "Stale", "Time in transit revived a reading");
+    // A full fleet refresh also carries cached samples. Hold its response
+    // until well past expiry and leave the following poll outstanding.
+    await page.evaluate(() => {
+      const fetch = window.fetch;
+      window.fetch = async (path, options) => {
+        if (path === "/api/fleet/helpers") return new Promise(() => {});
+        const response = await fetch(path, options);
+        if (!String(path).startsWith("/api/fleet?")) return response;
+        const fleet = await response.json();
+        Object.assign(fleet.devices[1].helper, {fresh_ms: 500, cpu_pct: 43});
+        await new Promise(resolve => { window.releaseFleet = resolve; });
+        return Response.json(fleet);
+      };
+    });
+    await page.click("#refresh-btn");
+    await page.waitForFunction(() => !!window.releaseFleet);
+    await page.clock.fastForward(1000);
+    await page.evaluate(() => window.releaseFleet());
+    await page.waitForSelector('meter[aria-label="CPU usage"][value="43"]', {timeout: 2000});
+    assert.equal(await page.textContent(".helper-note"), "Stale", "Fleet refresh reset the deadline");
     await page.close();
-    console.log("Mixed cards, timed-out poll and recovery passed at " + width + "px.");
+    console.log("Mixed cards, timed-out poll, recovery and delayed responses passed at " + width + "px.");
   }
 }

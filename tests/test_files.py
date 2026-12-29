@@ -228,10 +228,12 @@ def test_hardlinked_package_keeps_dashboard_and_protects_config(settings, tmp_pa
             assert anonymous.head("/static/" + name).status_code == 404
 
 
-def test_windows_component_syntax_denied_before_join(client, tmp_root):
+def test_windows_component_syntax_denied_before_join(client, tmp_root, monkeypatch):
     import pytest
+    from nodehq import winfiles
     from nodehq.security import PathTraversalError, resolve_safe_path
 
+    monkeypatch.setattr(winfiles, "WINDOWS", True)
     for path in ("sub/C:notes.txt", "sub/D:/notes.txt", "sub\\Z:notes.txt", "notes.txt:stream",
                  "notes.txt::$DATA", "sub/.. /notes.txt", "sub/NUL.txt"):
         with pytest.raises(PathTraversalError):
@@ -336,3 +338,100 @@ def test_hardlinked_asset_must_match_wheel_record(settings, tmp_path, monkeypatc
         assert browser.get("/static/app.js").content == b"void 0"
         source.write_bytes(b"void 1")
         assert browser.get("/static/app.js").status_code == 404
+
+
+def test_windows_upload_names_rejected_before_join(client, monkeypatch):
+    from nodehq import winfiles
+
+    monkeypatch.setattr(winfiles, "WINDOWS", True)
+    for name in ("D:outside.txt", "file.txt:stream", "notes.txt::$DATA", "NUL.txt",
+                 "COM1", "untitled.", "trailing ", "bad?.txt"):
+        legacy = client.post("/api/files/upload/init", json={"filename": name, "total_size": 0})
+        transfer = client.post("/api/transfers", json={"name": name, "size": 0})
+        assert legacy.status_code in (400, 403) and transfer.status_code in (400, 403), name
+
+
+def test_upload_publication_stays_inside_share(client, tmp_path, monkeypatch):
+    import hashlib
+    from nodehq.services import v2_services, transfers
+
+    outside = tmp_path / "outside.txt"
+    uid = client.post("/api/files/upload/init", json={"filename": "x.txt", "total_size": 0}).json()["upload_id"]
+    tid = client.post("/api/transfers", json={"name": "x.txt", "size": 0}).json()["id"]
+    monkeypatch.setattr(v2_services, "_unique_destination", lambda *args: str(outside))
+    monkeypatch.setattr(transfers.TransferStore, "_unique_destination", lambda *args: outside)
+    digest = hashlib.sha256(b"").hexdigest()
+    assert client.post("/api/files/upload/complete", json={"upload_id": uid, "sha256": digest}).status_code == 403
+    assert client.post(f"/api/transfers/{tid}/complete", json={"sha256": digest}).status_code == 403
+    assert not outside.exists()
+
+
+def test_posix_upload_names_round_trip(client):
+    import hashlib
+    import pytest
+
+    if os.name != "posix":
+        pytest.skip("POSIX filenames")
+    digest = hashlib.sha256(b"").hexdigest()
+    for name in ("my log 12:30.txt", "NUL.txt", "untitled.", "x:report.txt"):
+        uid = client.post("/api/files/upload/init", json={"filename": name, "total_size": 0}).json()["upload_id"]
+        first = client.post("/api/files/upload/complete", json={"upload_id": uid, "sha256": digest})
+        tid = client.post("/api/transfers", json={"name": name, "size": 0}).json()["id"]
+        second = client.post(f"/api/transfers/{tid}/complete", json={"sha256": digest})
+        names = {item["name"] for item in client.get("/api/files/list").json()["entries"]}
+        assert first.json()["path"] == name and second.json()["path"] != name
+        for response in (first, second):
+            path = response.json()["path"]
+            assert path in names
+            for verb in ("preview", "download"):
+                assert client.get(f"/api/files/{verb}", params={"path": path}).status_code == 200
+
+
+def test_non_directory_config_parent_is_absent(client, tmp_path, monkeypatch):
+    parent = tmp_path / "file"
+    parent.touch()
+    monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(parent / "devices.json"))
+    for url in ("/", "/static/app.js", "/static/styles.css", "/favicon.ico", "/og.jpg",
+                "/api/files/preview?path=notes.txt", "/api/files/download?path=notes.txt"):
+        assert client.get(url).status_code == 200, url
+
+
+def test_ambiguous_config_requires_verified_asset(client, tmp_path, monkeypatch):
+    import base64
+    import hashlib
+    from nodehq import main
+    from nodehq.services import files
+
+    config = tmp_path / "devices.json"
+    monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(config))
+    original = Path.stat
+
+    def denied(self, *args, **kwargs):
+        if self == config:
+            raise PermissionError
+        return original(self, *args, **kwargs)
+
+    asset = main.STATIC_DIR / "app.js"
+    digest = base64.urlsafe_b64encode(hashlib.sha256(asset.read_bytes()).digest()).decode().rstrip("=")
+    monkeypatch.setattr(Path, "stat", denied)
+    monkeypatch.setattr(files, "_wheel_hashes", lambda root: {asset: digest})
+    assert client.get("/static/app.js").status_code == 200
+    assert client.get("/static/styles.css").status_code == 404
+    assert client.get("/api/files/download?path=notes.txt").status_code == 403
+    monkeypatch.setattr(files, "_wheel_hashes", lambda root: {asset: "mismatch"})
+    assert client.get("/static/app.js").status_code == 404
+
+
+def test_transfer_rechecks_manifest_before_windows_publication(client, monkeypatch):
+    import hashlib
+    import json
+    from nodehq import winfiles
+
+    store = client.app.state.transfers
+    tid = client.post("/api/transfers", json={"name": "file.txt", "size": 0}).json()["id"]
+    path = store.spool / tid / "manifest.json"
+    manifest = json.loads(path.read_text())
+    path.write_text(json.dumps({**manifest, "name": "NUL.txt"}))
+    monkeypatch.setattr(winfiles, "WINDOWS", True)
+    digest = hashlib.sha256(b"").hexdigest()
+    assert client.post(f"/api/transfers/{tid}/complete", json={"sha256": digest}).status_code == 400

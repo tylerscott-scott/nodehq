@@ -4,17 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
+import socket
 import time
 from collections import Counter, defaultdict
-from contextvars import ContextVar
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from ipaddress import IPv4Address, IPv6Address
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-import httpx
+import h11
 
 from nodehq.devices import devices_path, read_devices
 from nodehq.helper import address, allowed, current_id, listed_ips, valid_token
@@ -31,20 +31,6 @@ MAX_DISPATCH_DELAY = 0.05
 CONCURRENCY = 16
 METRICS = ("cpu_pct", "ram", "gpu_pct", "disk")
 AddressOwners = dict[IPv4Address | IPv6Address, dict[str, Any]]
-
-
-# httpcore traces can include a peer's entire response header block, including
-# echoed credentials. Filter at the emitting logger, before handlers receive a
-# record, and only in the task performing a private request.
-_private_request = ContextVar("private_helper_request", default=False)
-
-
-def _public_log(record: logging.LogRecord) -> bool:
-    return not _private_request.get()
-
-
-for _name in ("httpx", "httpcore", "httpcore.http11", "httpcore.connection", "httpcore.connection_pool"):
-    logging.getLogger(_name).addFilter(_public_log)
 
 
 @dataclass(frozen=True)
@@ -105,6 +91,7 @@ def _current_addresses() -> Ownership | None:
     """Match the same stable IDs as fleet parsing, never LAN placeholder IPs."""
     try:
         status = tailscale.read_status()
+        checked_at = time.monotonic()
     except (OSError, ValueError, RecursionError):
         return None
     if (not isinstance(status, dict) or status.get("BackendState") != "Running"
@@ -132,7 +119,7 @@ def _current_addresses() -> Ownership | None:
         return None
     unique = {ip: node for ip, node in owners.items()
               if node and isinstance(node.get("ID"), str) and ids[node["ID"].lower()] == 1}
-    return Ownership(local, unique, time.monotonic())
+    return Ownership(local, unique, checked_at)
 
 
 Generation = tuple[Path, int, int, int, int, int]
@@ -143,33 +130,57 @@ def _generation() -> Generation:
     path = devices_path()
     try:
         info = path.stat()
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
         return path, 0, 0, 0, 0, 0
     return path, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-async def read_snapshot(transport: httpx.AsyncHTTPTransport, pair: Pair) -> dict[str, Any]:
-    # A single raw request: no redirect handling, proxy environment, cookies or
-    # client-level logging of remote status text. Bound the entire exchange.
-    request = httpx.Request("GET", pair.url, headers={
-        "Authorization": f"Bearer {pair.token}", "Accept-Encoding": "identity",
-    })
-    async with asyncio.timeout(TIMEOUT):
-        response = await transport.handle_async_request(request)
-        try:
-            media = response.headers.get("content-type", "").split(";")[0].strip().lower()
-            if (response.status_code != 200 or media != "application/json"
-                    or response.headers.get("content-encoding", "identity") != "identity"
-                    or int(response.headers.get("content-length", "0")) > MAX_BYTES):
+Verification = tuple[Generation | None, Ownership | None]
+
+
+def _check_route(writer: asyncio.StreamWriter, pair: Pair, port: int,
+                 before: Ownership, after: Ownership) -> None:
+    local = listed_ips(after.local)
+    if (not after.permits(pair) or current_id(before.local) != current_id(after.local)
+            or listed_ips(before.local) != local):
+        raise ValueError
+    # Inspect the established connection, not the configured destination or
+    # a bound source that could mask the OS choosing a conflicting route.
+    sock = writer.get_extra_info("socket")
+    if sock is None:
+        raise ValueError
+    source, peer = sock.getsockname(), sock.getpeername()
+    if not source or not peer or len(peer) < 2:
+        raise ValueError
+    source_ip = address(source[0])
+    if (source_ip.version != pair.ip.version or source_ip not in local
+            or address(peer[0]) != pair.ip or peer[1] != port):
+        raise ValueError
+
+
+async def read_snapshot(reader: asyncio.StreamReader, protocol: h11.Connection) -> dict[str, Any]:
+    """Accept one uncompressed JSON response, including chunked HTTP/1.1."""
+    body = bytearray()
+    while True:
+        event = protocol.next_event()
+        if event is h11.NEED_DATA:
+            protocol.receive_data(await reader.read(MAX_BYTES + 1))
+        elif isinstance(event, h11.Response):
+            headers = dict(event.headers)
+            media = headers.get(b"content-type", b"").split(b";")[0].strip().lower()
+            if (event.status_code != 200 or media != b"application/json"
+                    or len(headers) != len(event.headers)
+                    or headers.get(b"content-encoding", b"identity") != b"identity"
+                    or int(headers.get(b"content-length", b"0")) > MAX_BYTES):
                 raise ValueError
-            body = bytearray()
-            async for chunk in response.aiter_raw():
-                if len(body) + len(chunk) > MAX_BYTES:
-                    raise ValueError
-                body.extend(chunk)
+        elif isinstance(event, h11.Data):
+            if len(body) + len(event.data) > MAX_BYTES:
+                raise ValueError
+            body.extend(event.data)
+        elif isinstance(event, h11.EndOfMessage):
             return validate(json.loads(body.decode("utf-8")))
-        finally:
-            await response.aclose()
+        else:
+            raise ValueError
 
 
 class HelperStats:
@@ -277,29 +288,19 @@ class HelperStats:
             self._apply(entries)
             return generation
 
-    async def _authorize(self) -> Ownership | None:
-        # Check both sides of the potentially slow pairing read. A final
-        # metadata check must be fast and cannot extend the dispatch window.
+    async def _verify(self, remote: bool, connected: bool) -> Verification:
+        # Bracket the connect and config reads with independent daemon snapshots.
+        if not remote:
+            return await self._refresh(), None
+        generation = await self._refresh() if connected else None
         try:
             async with asyncio.timeout(AUTH_TIMEOUT):
-                before = await asyncio.to_thread(_current_addresses)
-            targets = self.targets
-            generation = await self._refresh()
-            if before is None or generation is None or self.targets is not targets:
-                return None
-            async with asyncio.timeout(AUTH_TIMEOUT):
-                after = await asyncio.to_thread(_current_addresses)
-                if (after is None or current_id(before.local) != current_id(after.local)
-                        or listed_ips(before.local) != listed_ips(after.local)
-                        or generation != await asyncio.to_thread(_generation)):
-                    return None
-            # Both observations must agree on the paired device.
-            return Ownership(after.local, {
-                ip: node for ip, node in after.owners.items()
-                if current_id(node) == current_id(before.owners.get(ip, {}))
-            }, after.checked_at)
+                ownership = await asyncio.to_thread(_current_addresses)
+                if connected and generation != await asyncio.to_thread(_generation):
+                    return None, None
         except (TimeoutError, OSError, RuntimeError):
-            return None
+            return None, None
+        return (generation if connected else await self._refresh()), ownership
 
     def _apply(self, entries: dict[str, Pair | None]) -> None:
         targets = {}
@@ -328,31 +329,45 @@ class HelperStats:
             return {**sample, "fresh_ms": int((MAX_AGE - max(0, age)) * 1000)}
         return sample
 
-    async def _update(self, transport: httpx.AsyncHTTPTransport, key: str, pair: Pair | None,
-                      ownership: Ownership | None) -> None:
-        previous = self.samples.get(key, {})
-        try:
-            if pair is None:
-                raise ValueError
-            if not pair.ip.is_loopback and (
-                ownership is None or not ownership.permits(pair)
-                or time.monotonic() - ownership.checked_at > MAX_DISPATCH_DELAY
-            ):
-                raise ValueError
-            private = _private_request.set(True)
+    async def _request(self, key: str, pair: Pair,
+                       verify: Callable[[bool, bool], Awaitable[Verification]]) -> dict[str, Any]:
+        remote = not pair.ip.is_loopback
+        generation, before = await verify(remote, False)
+        if (generation is None or self.targets.get(key) != pair
+                or (remote and (before is None or not before.permits(pair)))):
+            raise ValueError
+
+        # One numeric connection per request. No redirects, proxies, connection
+        # reuse or trace logging of potentially reflected response headers.
+        url = urlsplit(pair.url)
+        port = url.port or 80
+        protocol = h11.Connection(h11.CLIENT)
+        request = protocol.send(h11.Request(method="GET", target="/metrics", headers=[
+            ("Host", url.netloc), ("Accept-Encoding", "identity"), ("Connection", "close"),
+            ("Authorization", f"Bearer {pair.token}"),
+        ]))
+        protocol.send(h11.EndOfMessage())
+        async with asyncio.timeout(TIMEOUT):
+            reader, writer = await asyncio.open_connection(
+                str(pair.ip), port, family=socket.AF_INET6 if pair.ip.version == 6 else socket.AF_INET,
+                flags=socket.AI_NUMERICHOST,
+            )
             try:
-                sample = await read_snapshot(transport, pair)
+                current, after = await verify(remote, True)
+                if current != generation or self.targets.get(key) != pair:
+                    raise ValueError
+                if remote:
+                    if before is None or after is None:
+                        raise ValueError
+                    _check_route(writer, pair, port, before, after)
+                    if time.monotonic() - after.checked_at > MAX_DISPATCH_DELAY:
+                        raise ValueError
+                # No yield or reconnect between authorization and the first write.
+                writer.write(request)
+                await writer.drain()
+                return await read_snapshot(reader, protocol)
             finally:
-                _private_request.reset(private)
-            if abs(time.time() - sample["timestamp"]) >= MAX_AGE:
-                sample = {**previous, "state": "stale"}
-            else:
-                sample["state"] = "live"
-        except (httpx.HTTPError, OSError, TimeoutError, ValueError, RecursionError):
-            sample = {**previous, "state": "offline"}
-        # A config change while this request was in flight invalidates its result.
-        if key in self.targets and self.targets[key] == pair:
-            self.samples[key] = sample
+                writer.close()
 
     async def _poll_once(self) -> None:
         await self._refresh()
@@ -360,33 +375,38 @@ class HelperStats:
             return
 
         slots = asyncio.Semaphore(CONCURRENCY)
-        limits = httpx.Limits(max_connections=CONCURRENCY)
-        async with httpx.AsyncHTTPTransport(trust_env=False, limits=limits) as transport:
-            pending: dict[bool, asyncio.Task[Ownership | None]] = {}
+        pending: dict[tuple[bool, bool], asyncio.Task[Verification]] = {}
 
-            async def revalidate(remote: bool) -> Ownership | None:
-                # Only coalesce callers queued before verification began.
-                del pending[remote]
-                if remote:
-                    return await self._authorize()
-                await self._refresh()
-                return None
+        async def check(remote: bool, connected: bool) -> Verification:
+            # Only share work with callers waiting before this check started.
+            del pending[remote, connected]
+            return await self._verify(remote, connected)
 
-            async def update(key: str, pair: Pair | None) -> None:
-                async with slots:
-                    ownership = None
-                    if pair:
-                        remote = not pair.ip.is_loopback
-                        if remote not in pending:
-                            pending[remote] = asyncio.create_task(revalidate(remote))
-                        ownership = await pending[remote]
-                    if key in self.targets and self.targets[key] == pair:
-                        await self._update(transport, key, pair, ownership)
+        async def verify(remote: bool, connected: bool) -> Verification:
+            if (remote, connected) not in pending:
+                pending[remote, connected] = group.create_task(check(remote, connected))
+            return await asyncio.shield(pending[remote, connected])
 
-            initial = self.targets
-            async with asyncio.TaskGroup() as group:
-                for key, pair in initial.items():
-                    group.create_task(update(key, pair))
+        async def update(key: str, pair: Pair | None) -> None:
+            async with slots:
+                previous = self.samples.get(key, {})
+                try:
+                    if pair is None:
+                        raise ValueError
+                    sample = await self._request(key, pair, verify)
+                    if abs(time.time() - sample["timestamp"]) >= MAX_AGE:
+                        sample = {**previous, "state": "stale"}
+                    else:
+                        sample["state"] = "live"
+                except (h11.ProtocolError, OSError, TimeoutError, ValueError, RecursionError):
+                    sample = {**previous, "state": "offline"}
+                if key in self.targets and self.targets[key] == pair:
+                    self.samples[key] = sample
+
+        initial = self.targets
+        async with asyncio.TaskGroup() as group:
+            for key, pair in initial.items():
+                group.create_task(update(key, pair))
         if initial == self.targets:
             self.next_poll = time.monotonic() + 2
         await self._refresh()

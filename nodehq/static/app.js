@@ -387,7 +387,7 @@ function focusDeviceFromHash() {
   lastFocusedDeviceHash = location.hash;
 }
 
-function renderFleet(data) {
+function renderFleet(data, started = performance.now()) {
   lastFleet = data;
   syncDemoUI();
   const grid = qs("fleet-grid");
@@ -437,7 +437,7 @@ function renderFleet(data) {
     html = '<p class="glass-card empty-state">' + escapeHtml(data.notice || "No devices found. Check Tailscale on this host.") + "</p>" + html;
   }
   grid.innerHTML = html;
-  watchHelpers(grid, data, fetchFleet);
+  watchHelpers(grid, data, fetchFleet, started);
   grid.querySelectorAll("[data-copy-ssh]").forEach((btn) => {
     btn.addEventListener("click", () => copySSH(findFleetDevice(btn.dataset.copySsh)));
   });
@@ -484,9 +484,10 @@ function renderFleet(data) {
 }
 
 async function fetchFleet() {
+  const started = performance.now();
   try {
     const res = await apiFetch(apiUrl("/api/fleet"));
-    if (res.ok) { renderFleet(await res.json()); return; }
+    if (res.ok) { renderFleet(await res.json(), started); return; }
   } catch {
     if (!requestErrors.has("/api/fleet")) setRequestError("/api/fleet", "Invalid fleet response. Reload to reconnect.");
   }

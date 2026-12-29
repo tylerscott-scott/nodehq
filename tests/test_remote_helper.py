@@ -5,13 +5,13 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 import json
+import os
 import secrets
 from threading import Thread
 import time
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 from fastapi.testclient import TestClient
-import httpx
 import pytest
 
 from nodehq.helper.__main__ import MetricsServer
@@ -88,7 +88,7 @@ def test_real_token_poll_and_unpaired_card(client, paired, monkeypatch, caplog):
 ])
 def test_invalid_pair_never_contacts_network(client, paired, monkeypatch, url):
     send = AsyncMock()
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    monkeypatch.setattr(asyncio, "open_connection", send)
     paired(url)
     assert client.get("/api/fleet").status_code == 200
     assert client.get("/api/fleet/helpers").json() == {"peer": {"state": "offline"}}
@@ -106,7 +106,7 @@ def test_canonical_url(host):
 def test_demo_never_polls(monkeypatch, settings, paired, mode):
     token = paired()
     send = AsyncMock()
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    monkeypatch.setattr(asyncio, "open_connection", send)
     cfg = replace(settings, demo_mode=mode != "query", hosted_demo=mode == "hosted")
     with TestClient(create_app(cfg), base_url="http://localhost", headers={"X-API-Token": cfg.api_token}) as client:
         if mode == "query":
@@ -119,13 +119,44 @@ def test_demo_never_polls(monkeypatch, settings, paired, mode):
         send.assert_not_called()
 
 
-class Body(httpx.AsyncByteStream):
-    def __init__(self, data):
-        self.data = data
+def reply(body=None, headers=None, status=200):
+    if body is None:
+        body = json.dumps(sample()).encode()
+    fields = {"Content-Type": "application/json", **(headers or {})}
+    lines = [f"HTTP/1.1 {status} Test", *(f"{k}: {v}" for k, v in fields.items())]
+    return ("\r\n".join(lines) + "\r\n\r\n").encode() + body
 
-    async def __aiter__(self):
-        yield self.data[:10]
-        yield self.data[10:]
+
+def network(monkeypatch, respond=None, *, connected=None, source=None, peer=None):
+    """Exercise the real HTTP framing and record the first socket write separately."""
+    writes = []
+
+    async def connect(host, port, **kwargs):
+        if connected:
+            await connected()
+        reader = asyncio.StreamReader()
+        writer = Mock()
+        sock = writer.get_extra_info.return_value
+        local = "fd7a:115c:a1e0::2" if ":" in host else "100.64.10.11"
+        sock.getsockname.return_value = source if source is not None else (local, 49152)
+        sock.getpeername.return_value = peer if peer is not None else (host, port)
+        writer.write.side_effect = lambda data: writes.append(host)
+
+        async def drain():
+            data = writer.write.call_args.args[0]
+            assert data.startswith(b"GET /metrics HTTP/1.1\r\n")
+            reader.feed_data(await respond(host, data) if respond else reply())
+            reader.feed_eof()
+
+        writer.drain = drain
+        return reader, writer
+
+    monkeypatch.setattr(asyncio, "open_connection", connect)
+    return writes
+
+
+def authorized(data, token):
+    return f"Authorization: Bearer {token}".encode() in data.split(b"\r\n")
 
 
 @pytest.mark.parametrize("failure", [
@@ -138,10 +169,9 @@ def test_preserve_previous_and_recover(client, paired, monkeypatch, failure):
     calls = []
     bad = False
 
-    async def send(self, request):
-        calls.append(request.method)
-        assert request.method == "GET" and request.url.path == "/metrics"
-        assert request.headers["Authorization"] == f"Bearer {token}"
+    async def send(host, request):
+        calls.append(host)
+        assert authorized(request, token)
         headers = {"Content-Type": "application/json; charset=utf-8"}
         data = sample()
         if bad:
@@ -150,23 +180,23 @@ def test_preserve_previous_and_recover(client, paired, monkeypatch, failure):
             elif failure == "future":
                 data["timestamp"] += 300
             elif failure == "unauthorized":
-                return httpx.Response(401, stream=Body(token.encode()))
+                return reply(token.encode(), status=401)
             elif failure == "timeout":
                 await asyncio.sleep(1)
             elif failure == "offline":
-                raise httpx.ConnectError("offline")
+                raise ConnectionError("offline")
             elif failure == "redirect":
-                return httpx.Response(302, headers={"Location": "http://192.0.2.2"}, stream=Body(b""))
+                return reply(b"", {"Location": "http://192.0.2.2"}, 302)
             elif failure == "media":
                 headers["Content-Type"] = "text/html"
             elif failure == "size":
-                return httpx.Response(200, headers=headers, stream=Body(json.dumps(data).encode() + b" " * 4096))
+                return reply(json.dumps(data).encode() + b" " * 4096, headers)
             elif failure == "length":
                 headers["Content-Length"] = "99999"
             elif failure == "compression":
                 headers["Content-Encoding"] = "gzip"
             elif failure == "invalid-json":
-                return httpx.Response(200, headers=headers, stream=Body(b"{"))
+                return reply(b"{", headers)
             elif failure == "leaked-field":
                 data["extra"] = token
             elif failure == "out-of-range":
@@ -183,9 +213,9 @@ def test_preserve_previous_and_recover(client, paired, monkeypatch, failure):
                 data["version"] = True
             elif failure == "missing":
                 data.pop("gpu_pct")
-        return httpx.Response(200, headers=headers, stream=Body(json.dumps(data).encode()))
+        return reply(json.dumps(data).encode(), headers)
 
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    network(monkeypatch, send)
     monkeypatch.setattr(remote, "TIMEOUT", 0.05)
     # Expire the poll throttle without changing asyncio's monotonic clock.
     clock = type("Clock", (), {"monotonic": lambda: 3 * len(calls), "time": time.time})
@@ -265,17 +295,17 @@ async def test_only_current_device_addresses_receive_auth(monkeypatch, device_id
 
     config = _config(monkeypatch, [device_id], host)
     status = network_status()
+    status["Self"]["TailscaleIPs"].append("fd7a:115c:a1e0::2")
     status["Peer"]["p"]["TailscaleIPs"].append("fd7a:115c:a1e0:0::3")
     monkeypatch.setattr(tailscale, "read_status", lambda: status)
     requests = []
 
-    async def send(self, request):
-        requests.append(request.url.host)
-        assert request.headers["Authorization"] == "Bearer " + config[device_id]["token"]
-        return httpx.Response(200, headers={"Content-Type": "application/json"},
-                              stream=Body(json.dumps(sample()).encode()))
+    async def send(host, request):
+        requests.append(host)
+        assert authorized(request, config[device_id]["token"])
+        return reply()
 
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    network(monkeypatch, send)
     stats = remote.HelperStats()
     await stats.attach([{"id": device_id, "hostname": "box"}])
     previous = (await stats.poll())[device_id]
@@ -305,8 +335,8 @@ def test_lan_placeholder_never_contacts_unlisted_ip(client, paired, monkeypatch,
     path.write_text(json.dumps(config))
     monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: None)
     monkeypatch.setattr(tailscale, "read_status", lambda: None)
-    send = AsyncMock(return_value=httpx.Response(401))
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    send = AsyncMock()
+    monkeypatch.setattr(asyncio, "open_connection", send)
     assert client.get("/api/fleet").json()["devices"][0]["status"] == "not_joined"
     assert client.get("/api/fleet/helpers").json() == {"linux-box": {"state": "offline"}}
     send.assert_not_called()
@@ -321,21 +351,20 @@ async def test_queued_helper_gets_full_timeout(monkeypatch):
     pool = asyncio.Semaphore(16)
     peak = active = 0
 
-    async def send(self, request):
+    async def send(host, request):
         nonlocal peak, active
         active += 1
         peak = max(active, peak)
         try:
             async with pool:
-                if request.headers["Authorization"] != "Bearer " + config[keys[-1]]["token"]:
+                if not authorized(request, config[keys[-1]]["token"]):
                     await asyncio.Event().wait()
                 await asyncio.sleep(0.01)
-                return httpx.Response(200, headers={"Content-Type": "application/json"},
-                                      stream=Body(json.dumps(sample()).encode()))
+                return reply()
         finally:
             active -= 1
 
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    network(monkeypatch, send)
     monkeypatch.setattr(remote, "TIMEOUT", 0.1)
     samples = await stats.poll()
     assert samples[keys[-1]]["state"] == "live"
@@ -375,7 +404,7 @@ def test_config_resolving_inside_share_cannot_pair(client, paired, monkeypatch, 
     target = config.rename(tmp_root / "inventory.json")
     config.symlink_to(target)
     send = AsyncMock()
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    monkeypatch.setattr(asyncio, "open_connection", send)
     assert "helper" not in client.get("/api/fleet").json()["devices"][1]
     assert client.get("/api/fleet/helpers").json() == {}
     send.assert_not_called()
@@ -425,8 +454,8 @@ async def test_reject_unverified_remote_identity(monkeypatch, case):
         del peer["InNetworkMap"]
     _config(monkeypatch, ["box" if case == "hostname-pair" else "peer"], "100.64.10.12")
     monkeypatch.setattr(remote.tailscale, "read_status", lambda: status)
-    send = AsyncMock(return_value=httpx.Response(401))
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    send = AsyncMock()
+    monkeypatch.setattr(asyncio, "open_connection", send)
     stats = remote.HelperStats()
     await stats.attach([{"id": "peer", "hostname": "box"}])
     await stats.poll()
@@ -455,14 +484,14 @@ async def test_pair_change_prevents_dispatch(monkeypatch, rotate, when):
             change()
         return network_status()
 
-    async def send(self, request):
-        sent.append(request.url.host)
-        if request.url.host == "127.0.0.1":
+    async def send(host, request):
+        sent.append(host)
+        if host == "127.0.0.1":
             change()
-        return httpx.Response(401)
+        return reply(b"", status=401)
 
     monkeypatch.setattr(remote.tailscale, "read_status", lookup)
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    network(monkeypatch, send)
     stats = remote.HelperStats()
     await stats.attach([{"id": key, "hostname": key} for key in keys])
     result = await stats.poll()
@@ -481,15 +510,14 @@ async def test_mixed_fleet_deadline_and_single_flight(monkeypatch):
     release = asyncio.Event()
     calls = 0
 
-    async def send(self, request):
+    async def send(host, request):
         nonlocal calls
         calls += 1
-        if request.headers["Authorization"] != "Bearer " + config[keys[0]]["token"]:
+        if not authorized(request, config[keys[0]]["token"]):
             await release.wait()
-        return httpx.Response(200, headers={"Content-Type": "application/json"},
-                              stream=Body(json.dumps(sample()).encode()))
+        return reply()
 
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    network(monkeypatch, send)
     monkeypatch.setattr(remote, "POLL_DEADLINE", 0.15, raising=False)
     assert remote.TIMEOUT * ((len(keys) - 1) // remote.CONCURRENCY) >= 9
     try:
@@ -525,7 +553,7 @@ def test_config_checks_off_event_loop(client, monkeypatch, paired):
         return original(self)
 
     monkeypatch.setattr(remote.HelperStats, "_config", checked)
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", AsyncMock(return_value=httpx.Response(401)))
+    network(monkeypatch)
     assert client.get("/api/fleet").status_code == 200
     assert client.get("/api/fleet/helpers").status_code == 200
     assert len(checks) >= 2 and set(checks) == {"worker"}
@@ -533,7 +561,6 @@ def test_config_checks_off_event_loop(client, monkeypatch, paired):
 
 @pytest.mark.anyio
 async def test_same_size_rotation_during_lookup(monkeypatch, tmp_path):
-    import os
 
     path = tmp_path / "devices.local.json"
     monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(path))
@@ -551,8 +578,8 @@ async def test_same_size_rotation_during_lookup(monkeypatch, tmp_path):
         return network_status()
 
     monkeypatch.setattr(remote.tailscale, "read_status", lookup)
-    send = AsyncMock(return_value=httpx.Response(401))
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    send = AsyncMock()
+    monkeypatch.setattr(asyncio, "open_connection", send)
     stats = remote.HelperStats()
     await stats.attach([{"id": "peer", "hostname": "box"}])
     assert (await stats.poll()) == {"peer": {"state": "pending"}}
@@ -591,12 +618,11 @@ async def test_exact_stable_id_with_lowercase_card(monkeypatch):
     status["Peer"]["p"].update(ID="TestPeer", KeyExpiry="2100-01-01T00:00:00Z")
     monkeypatch.setattr(remote.tailscale, "read_status", lambda: status)
     _config(monkeypatch, ["TestPeer"], "100.64.10.12")
-    send = AsyncMock(return_value=sample())
-    monkeypatch.setattr(remote, "read_snapshot", send)
+    writes = network(monkeypatch)
     stats = remote.HelperStats()
     await stats.attach([{"id": "testpeer", "hostname": "box"}])
     assert (await stats.poll())["testpeer"]["state"] == "live"
-    send.assert_awaited_once()
+    assert writes == ["100.64.10.12"]
 
 
 @pytest.mark.anyio
@@ -645,8 +671,8 @@ async def test_change_while_resolving_share(monkeypatch, tmp_path, tmp_root, cha
         monkeypatch.setattr(helper, "datetime", Clock)
     monkeypatch.setattr(Path, "resolve", resolve)
     monkeypatch.setattr(remote.tailscale, "read_status", lookup)
-    send = AsyncMock(return_value=httpx.Response(401))
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    send = AsyncMock()
+    monkeypatch.setattr(asyncio, "open_connection", send)
     stats = remote.HelperStats(tmp_root)
     await stats.attach([{"id": "peer", "hostname": "box"}])
     result = await stats.poll()
@@ -687,11 +713,10 @@ async def test_tunnel_change_during_final_config_read(monkeypatch, change):
 
     monkeypatch.setattr(stats, "_config", revalidate)
     monkeypatch.setattr(remote.tailscale, "read_status", lookup)
-    send = AsyncMock(return_value=sample())
-    monkeypatch.setattr(remote, "read_snapshot", send)
+    writes = network(monkeypatch)
     result = await stats.poll()
     assert changed and result["peer"]["state"] == "offline"
-    send.assert_not_called()
+    assert not writes
 
 
 @pytest.mark.anyio
@@ -715,14 +740,13 @@ async def test_final_status_is_bounded_and_checks_config_generation(monkeypatch,
 
     monkeypatch.setattr(remote, "AUTH_TIMEOUT", 0.08, raising=False)
     monkeypatch.setattr(remote.tailscale, "read_status", lookup)
-    send = AsyncMock(return_value=sample())
-    monkeypatch.setattr(remote, "read_snapshot", send)
+    writes = network(monkeypatch)
     stats = remote.HelperStats()
     await stats.attach([{"id": "peer", "hostname": "box"}])
     async with asyncio.timeout(0.3):
         result = await stats.poll()
     assert calls == 2 and result.get("peer", {}).get("state") != "live"
-    send.assert_not_called()
+    assert not writes
 
 
 @pytest.mark.anyio
@@ -735,12 +759,11 @@ async def test_remote_poll_requires_current_self(monkeypatch, fields):
     status["Self"] = {**status["Self"], **fields} if fields else {}
     _config(monkeypatch, ["peer"], "100.64.10.12")
     monkeypatch.setattr(remote.tailscale, "read_status", lambda: status)
-    send = AsyncMock(return_value=sample())
-    monkeypatch.setattr(remote, "read_snapshot", send)
+    writes = network(monkeypatch)
     stats = remote.HelperStats()
     await stats.attach([{"id": "peer", "hostname": "box"}])
     assert (await stats.poll())["peer"]["state"] == "offline"
-    send.assert_not_called()
+    assert not writes
 
 
 @pytest.mark.anyio
@@ -826,13 +849,12 @@ async def test_slow_final_metadata_check_discards_ownership(monkeypatch):
     monkeypatch.setattr(remote, "time", clock)
     monkeypatch.setattr(remote, "_generation", metadata)
     monkeypatch.setattr(remote.tailscale, "read_status", lookup)
-    send = AsyncMock(return_value=sample())
-    monkeypatch.setattr(remote, "read_snapshot", send)
+    writes = network(monkeypatch)
     stats = remote.HelperStats()
     await stats.attach([{"id": "peer", "hostname": "box"}])
     assert (await stats.poll())["peer"]["state"] == "offline"
     assert calls == 2
-    send.assert_not_called()
+    assert not writes
 
 
 @pytest.mark.anyio
@@ -845,3 +867,102 @@ async def test_attachment_skips_non_file_config(monkeypatch, tmp_path, tmp_root)
     stats = remote.HelperStats(tmp_root)
     await stats.attach([{"id": "peer", "hostname": "box"}])
     read.assert_not_called()
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX named pipes")
+def test_fleet_ignores_fifo_config(client, paired, tmp_path, monkeypatch):
+    from threading import Timer
+
+    path = tmp_path / "devices.fifo"
+    os.mkfifo(path)
+    monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(path))
+    # Release a regressed blocking reader so the test cannot hang the suite.
+    unblocked = []
+
+    def rescue():
+        with os.fdopen(os.open(path, os.O_RDWR | os.O_NONBLOCK), "wb"):
+            unblocked.append(True)
+
+    guard = Timer(1, rescue)
+    guard.start()
+    try:
+        response = client.get("/api/fleet")
+        assert response.status_code == 200 and response.json()["devices"]
+        assert not unblocked
+        assert all("helper" not in d for d in response.json()["devices"])
+    finally:
+        guard.cancel()
+        guard.join()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("change", ["unpaired", "rotation", "replacement", "tunnel", "owner", "self", "unchanged"])
+async def test_recheck_after_delayed_connect(tmp_path, monkeypatch, change):
+    path = tmp_path / "devices.json"
+    monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(path))
+    pairing = {"url": "http://100.64.10.12:8841", "token": secrets.token_urlsafe(32)}
+    path.write_text(json.dumps({"helpers": {"peer": pairing}}))
+    status = network_status()
+    monkeypatch.setattr(remote.tailscale, "read_status", lambda: status)
+    stats = remote.HelperStats()
+    await stats.attach([{"id": "peer", "hostname": "box"}])
+    connected = False
+
+    async def delayed():
+        nonlocal connected, status
+        await asyncio.sleep(0.08)
+        connected = True
+        status = network_status()
+        if change == "unpaired":
+            path.write_text("{}")
+        elif change == "rotation":
+            pairing["token"] = secrets.token_urlsafe(32)
+            path.write_text(json.dumps({"helpers": {"peer": pairing}}))
+        elif change == "replacement":
+            # Even an identical pairing on a new inode invalidates this attempt.
+            new = tmp_path / "new.json"
+            new.write_bytes(path.read_bytes())
+            new.replace(path)
+        elif change == "tunnel":
+            status["TUN"] = False
+        elif change == "owner":
+            status["Peer"]["p"]["ID"] = "different"
+        elif change == "self":
+            status["Self"]["ID"] = "different"
+
+    writes = network(monkeypatch, connected=delayed)
+    result = await stats.poll()
+    assert connected
+    assert writes == (["100.64.10.12"] if change == "unchanged" else [])
+    assert (result.get("peer", {}).get("state") == "live") == (change == "unchanged")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("source", "peer"), [
+    (("192.0.2.5", 49152), None), (("100.64.10.13", 49152), None),
+    (None, ("100.64.10.13", 8841)), (None, ("100.64.10.12", 8842)),
+    ((), None), (None, ()),
+])
+async def test_connected_route_must_match_self_and_peer(monkeypatch, source, peer):
+    _config(monkeypatch, ["peer"], "100.64.10.12")
+    monkeypatch.setattr(remote.tailscale, "read_status", network_status)
+    writes = network(monkeypatch, source=source, peer=peer)
+    stats = remote.HelperStats()
+    await stats.attach([{"id": "peer", "hostname": "box"}])
+    assert (await stats.poll())["peer"]["state"] == "offline"
+    assert not writes
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("padding", [0, 4096])
+async def test_chunked_response_size_limit(monkeypatch, padding):
+    async def send(host, request):
+        body = json.dumps(sample()).encode() + b" " * padding
+        chunks = b"".join(b"%x\r\n" % len(chunk) + chunk + b"\r\n" for chunk in (body[:10], body[10:]))
+        return reply(chunks + b"0\r\n\r\n", {"Transfer-Encoding": "chunked"})
+
+    _config(monkeypatch, ["peer"])
+    network(monkeypatch, send)
+    stats = remote.HelperStats()
+    await stats.attach([{"id": "peer", "hostname": "box"}])
+    assert (await stats.poll())["peer"]["state"] == ("offline" if padding else "live")

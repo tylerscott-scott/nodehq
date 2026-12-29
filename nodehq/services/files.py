@@ -13,7 +13,9 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from nodehq import winfiles
-from nodehq.security import PathTraversalError, check_device_config, is_denied_path_segment, resolve_safe_path
+from nodehq.security import (
+    ConfigInspectionError, PathTraversalError, check_device_config, is_denied_path_segment, resolve_safe_path,
+)
 
 MAX_PREVIEW_BYTES = 128 * 1024
 MAX_LIST_ENTRIES = 500
@@ -132,19 +134,28 @@ def _wheel_hashes(root: Path) -> dict[Path, str] | None:
 
 
 def open_asset(root: Path, rel_path: str) -> BinaryIO:
-    handle = _open_verified(root, rel_path, packaged=True)
+    return _open_verified(root, rel_path, packaged=True)
+
+
+def _check_asset(root: Path, target: Path, handle: BinaryIO, info: os.stat_result) -> None:
     try:
-        if os.fstat(handle.fileno()).st_nlink > 1:
-            hashes = _wheel_hashes(root)
-            if hashes is not None:
-                digest = hashlib.file_digest(handle, "sha256").digest()
-                if hashes.get(root / rel_path) != base64.urlsafe_b64encode(digest).decode().rstrip("="):
-                    raise PathTraversalError("Unverified packaged asset")
-                handle.seek(0)
-        return handle
-    except BaseException:
-        handle.close()
-        raise
+        check_device_config(target, info)
+    except ConfigInspectionError:
+        # Only independently verified wheel bytes can survive an ambiguous
+        # config lookup. Never override a known config path or inode match.
+        hashes = _wheel_hashes(root)
+        if hashes is None:
+            raise
+    else:
+        if info.st_nlink == 1:
+            return
+        hashes = _wheel_hashes(root)
+        if hashes is None:
+            return
+    digest = hashlib.file_digest(handle, "sha256").digest()
+    if hashes.get(target) != base64.urlsafe_b64encode(digest).decode().rstrip("="):
+        raise PathTraversalError("Unverified packaged asset")
+    handle.seek(0)
 
 
 def _open_verified(root: Path, rel_path: str, *, packaged: bool) -> BinaryIO:
@@ -172,8 +183,16 @@ def _open_verified(root: Path, rel_path: str, *, packaged: bool) -> BinaryIO:
             winfiles.verify_opened_path(fd, target)
         except (OSError, ValueError) as exc:
             raise PathTraversalError("Cannot verify opened file") from exc
-        check_device_config(target, info)
-        return os.fdopen(fd, "rb")
+        if not packaged:
+            check_device_config(target, info)
+        handle = os.fdopen(fd, "rb")
     except BaseException:
         os.close(fd)
+        raise
+    try:
+        if packaged:
+            _check_asset(root, target, handle, info)
+        return handle
+    except BaseException:
+        handle.close()
         raise

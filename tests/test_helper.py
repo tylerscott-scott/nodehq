@@ -568,3 +568,52 @@ def test_windows_key_rejects_non_regular_file(tmp_path):
     key.mkdir()
     with pytest.raises(ValueError, match="regular"):
         open_key(key, False)
+
+
+@pytest.mark.parametrize("lines", [1, 20])
+def test_header_budget_before_auth(server, token, monkeypatch, lines):
+    import socket
+
+    collect = Mock(return_value={})
+    monkeypatch.setattr(cli, "collect", collect)
+    with socket.create_connection(server, timeout=2) as sock:
+        sock.sendall(b"GET /metrics HTTP/1.1\r\nAuthorization: Bearer " + token.encode() + b"\r\n"
+                     + (b"X-Pad: " + b"a" * (16384 // lines) + b"\r\n") * lines + b"\r\n")
+        response = http.client.HTTPResponse(sock)
+        response.begin()
+        assert response.status == 431 and response.read() == b""
+    collect.assert_not_called()
+    assert request(server, token=token)[0] == 200
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory permissions")
+@pytest.mark.parametrize("mode", [0o770, 0o707])
+def test_token_directory_permissions(tmp_path, monkeypatch, mode):
+    path = tmp_path / "nodehq" / "helper.key"
+    monkeypatch.delenv("NODEHQ_HELPER_TOKEN", raising=False)
+    monkeypatch.setattr(cli, "token_path", lambda: path)
+    path.parent.mkdir()
+    path.parent.chmod(mode)
+    with pytest.raises(ValueError):
+        cli.load_token(create=True)
+    assert not path.exists()
+    path.parent.chmod(0o700)
+    key = cli.load_token(create=True)
+    path.parent.chmod(mode)
+    with pytest.raises(ValueError):
+        cli.load_token()
+    path.parent.chmod(mode | stat.S_ISVTX)
+    assert cli.load_token() == key
+
+
+def test_token_rejects_truncated_prefix(tmp_path, monkeypatch):
+    path = tmp_path / "nodehq" / "helper.key"
+    monkeypatch.delenv("NODEHQ_HELPER_TOKEN", raising=False)
+    monkeypatch.setattr(cli, "token_path", lambda: path)
+    cli.load_token(create=True)
+    maximum = secrets.token_hex(128).encode()
+    path.write_bytes(maximum + b"\r\n")
+    assert cli.load_token().encode() == maximum
+    path.write_bytes(maximum + b"\n\nextra")
+    with pytest.raises(ValueError):
+        cli.load_token()

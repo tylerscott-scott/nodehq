@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import stat
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -19,12 +20,18 @@ def _read_devices(path: Path, identity: tuple[int, int, int]) -> dict[str, Any]:
 
 def read_devices(path: Path) -> dict[str, Any]:
     """Uncached read for authorization decisions, including same-size rotations."""
+    def nonblocking(name: str, flags: int) -> int:
+        return os.open(name, flags | getattr(os, "O_NONBLOCK", 0))
+
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        with open(path, encoding="utf-8", opener=nonblocking) as source:
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                return {}
+            data = json.load(source)
         if not isinstance(data, dict):
             raise ValueError
         return data
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
         return {}
     except (OSError, ValueError, RecursionError):
         logger.warning("Invalid devices.local.json configuration; expected a JSON object")
@@ -38,13 +45,13 @@ def devices_path() -> Path:
 def local_devices() -> dict[str, Any]:
     path = devices_path()
     try:
-        stat = path.stat()
-    except FileNotFoundError:
+        info = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
         return {}
     except OSError:
         logger.warning("Cannot read devices.local.json configuration")
         return {}
-    return _read_devices(path, (stat.st_ino, stat.st_mtime_ns, stat.st_size))
+    return _read_devices(path, (info.st_ino, info.st_mtime_ns, info.st_size))
 
 
 def load_wol_allowlist() -> dict[str, str]:

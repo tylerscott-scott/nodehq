@@ -8,10 +8,14 @@ import os
 import stat
 from pathlib import Path, PureWindowsPath
 
+WINDOWS = os.name == "nt"
+
 
 def reserved(part: str) -> bool:
+    if not WINDOWS:
+        return False
     # A drive can reset a path even in the middle. Colons also name streams.
-    if ":" in part or part.endswith((" ", ".")):
+    if part.endswith((" ", ".")) or any(c in ':*?"<>|' or ord(c) < 32 for c in part):
         return True
     if hasattr(ntpath, "isreserved"):
         return ntpath.isreserved(part)

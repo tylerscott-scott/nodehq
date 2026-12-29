@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 from collections import OrderedDict
-from http.client import HTTPException, HTTPResponse
+from http.client import HTTPException, HTTPResponse, LineTooLong
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any
@@ -105,9 +105,32 @@ def _check_bind(host: str) -> None:
         raise ValueError("Cannot verify this bind with the local Tailscale daemon. Use loopback")
 
 
+class _HeaderReader:
+    """Bound the entire header block while the stdlib reads individual lines."""
+
+    def __init__(self, source: io.BufferedIOBase) -> None:
+        self.source = source
+        self.remaining = 16 * 1024
+
+    def readline(self, limit: int) -> bytes:
+        line = self.source.readline(min(limit, self.remaining + 1))
+        self.remaining -= len(line)
+        if self.remaining < 0:
+            raise LineTooLong("headers")  # BaseHTTPRequestHandler returns 431.
+        return line
+
+
 class MetricsHandler(BaseHTTPRequestHandler):
     server: MetricsServer
     timeout = 3
+
+    def parse_request(self) -> bool:
+        source = self.rfile
+        self.rfile = _HeaderReader(source)
+        try:
+            return super().parse_request()
+        finally:
+            self.rfile = source
 
     def handle(self) -> None:
         # A socket inactivity timeout alone can be reset by a trickle of bytes.
@@ -245,8 +268,9 @@ def load_token(*, create: bool = False) -> str:
             else:
                 with os.fdopen(fd, "w", encoding="ascii") as out:
                     out.write(secrets.token_urlsafe(32))
-        with open(path, "r", encoding="ascii", opener=_open_private) as source:
-            token = source.read(258).strip()
+        with open(path, "rb", opener=_open_private) as source:
+            # Allow a 256-byte key plus CRLF, never just a valid prefix.
+            token = source.read(259).decode("ascii").removesuffix("\n").removesuffix("\r")
     if not valid_token(token):
         raise ValueError("Expected 32–256 printable ASCII characters without spaces")
     return token
@@ -258,7 +282,17 @@ def _open_private(path: str, flags: int) -> int:
 
         fd = open_key(Path(path), bool(flags & os.O_CREAT))
     else:
-        fd = os.open(path, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), 0o600)
+        # Check the same directory descriptor used to create or open the key.
+        directory = os.open(Path(path).parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            parent = os.fstat(directory)
+            if parent.st_uid not in (0, os.getuid()) or (
+                parent.st_mode & 0o022 and not parent.st_mode & stat.S_ISVTX
+            ):
+                raise ValueError("Use a private helper.key directory")
+            fd = os.open(Path(path).name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=directory)
+        finally:
+            os.close(directory)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or (os.name == "posix" and (
