@@ -280,12 +280,163 @@ async function verifyDelayedCompletion(page) {
   await page.waitForFunction(title => document.querySelector("#preview-title").textContent === title, original);
 }
 
+async function verifyClipboardEditorRaces(page) {
+  const mobile = (page.viewportSize()?.width || 1440) <= 768;
+  const tab = name => page.click(mobile ? '.mobile-bottom-nav [data-tab="' + name + '"]' : "#tab-btn-" + name);
+  const editor = page.locator("#clipboard-editor");
+  const draft = editor.locator("textarea");
+  let hold = null;
+  const pending = [];
+  const defer = method => {
+    const h = {method};
+    h.held = new Promise(resolve => { h.release = resolve; });
+    h.started = new Promise(resolve => { h.reached = resolve; });
+    hold = h;
+    pending.push(h);
+    return h;
+  };
+  let pulled = "";
+  const pattern = u => u.pathname === "/api/clipboard" || u.pathname.startsWith("/api/clipboard/");
+  const handler = async route => {
+    const req = route.request();
+    if (req.method() === "GET") {
+      const resp = await route.fetch();
+      const data = await resp.json();
+      const clip = data.history[0];
+      assert.ok(clip);
+      const pinned = {...clip, pinned: true, ttl_expires_at: null, updated_at: -1};
+      data.history = [pinned, ...data.history.slice(1)];
+      pulled = "Pulled clipboard text";
+      data.latest = {...(data.latest || {}), sensitive: false, text: pulled};
+      if (hold?.method === "GET" && req.frame() === page.mainFrame()) {
+        const h = hold; hold = null;
+        h.reached(); await h.held;
+      }
+      return route.fulfill({response: resp, json: data});
+    }
+    if (req.method() === "PUT") {
+      const h = hold; hold = null;
+      assert.ok(h && h.method === "PUT");
+      h.reached(); await h.held;
+      if (h.fail) return route.abort();
+      return route.fulfill({status: 200, json: {ok: true}});
+    }
+    return route.continue();
+  };
+  const open = async text => {
+    await page.locator("#clipboard-history .clip-edit").first().click();
+    await editor.waitFor({state: "visible"});
+    if (text !== undefined) await draft.fill(text);
+  };
+  const cancel = async () => {
+    await page.click("#clip-cancel");
+    await editor.waitFor({state: "hidden"});
+  };
+  const saved = async () => {
+    await page.waitForFunction(() => !document.querySelector("#clip-save").disabled);
+    await page.waitForTimeout(100);
+  };
+  await page.route(pattern, handler);
+  try {
+    // Show the existing clip as pinned without changing stored data.
+    await tab("connections"); await tab("files");
+    await page.locator("#clipboard-history .clip-edit").first().waitFor();
+
+    await open("Submitted edit");
+    let h = defer("PUT");
+    await page.click("#clip-save"); await h.started;
+    await draft.fill("Newer unsaved edit");
+    h.release(); await saved();
+    assert.ok(await editor.evaluate(e => e.open), "Save closed the editor over a newer edit");
+    assert.equal(await draft.inputValue(), "Newer unsaved edit");
+
+    // Saving the remaining text closes the same editor normally.
+    h = defer("PUT");
+    await page.click("#clip-save"); await h.started;
+    h.release(); await saved();
+    await editor.waitFor({state: "hidden"});
+
+    for (const fail of [false, true]) {
+      await open("Original editor");
+      h = defer("PUT"); h.fail = fail;
+      await page.click("#clip-save"); await h.started;
+      await cancel();
+      await open("Reopened editor draft");
+      h.release(); await saved();
+      assert.ok(await editor.evaluate(e => e.open), "Late save closed a reopened editor");
+      assert.equal(await draft.inputValue(), "Reopened editor draft");
+      assert.equal(await editor.locator('[role="alert"]').textContent(), "");
+      if (fail) {
+        h = defer("PUT"); h.fail = true;
+        await page.click("#clip-save"); await h.started;
+        h.release(); await saved();
+        assert.match(await editor.locator('[role="alert"]').textContent(), /Failed to fetch|fetch|network|Couldn.t/i);
+      }
+      await cancel();
+    }
+
+    // Another notification does not discard a pending pull or paste.
+    const copy = () => page.locator("#clipboard-history .clip-copy").first().click();
+    await page.fill("#clipboard-input", "");
+    h = defer("GET");
+    await page.click("#clipboard-pull-btn"); await h.started;
+    await copy(); await toast(page, "Copied");
+    h.release();
+    await page.waitForFunction(text => document.querySelector("#clipboard-input").value === text, pulled);
+
+    await page.fill("#clipboard-input", "");
+    h = defer("GET");
+    await page.click("#clipboard-pull-btn"); await h.started;
+    await page.fill("#clipboard-input", "Typed during pull");
+    const pullDone = page.waitForResponse(r => r.request().method() === "GET" && new URL(r.url()).pathname === "/api/clipboard");
+    h.release(); await pullDone;
+    await page.waitForTimeout(100);
+    assert.equal(await page.inputValue("#clipboard-input"), "Typed during pull");
+
+    await page.evaluate(() => {
+      window.__clipboardDescriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+      Object.defineProperty(navigator, "clipboard", {configurable: true, value: {
+        writeText: async () => {},
+        readText: () => new Promise(resolve => { window.__releasePaste = resolve; }),
+      }});
+    });
+    try {
+      for (const newer of [false, true]) {
+        await page.fill("#clipboard-input", "");
+        await page.click("#clipboard-paste");
+        await page.waitForFunction(() => typeof window.__releasePaste === "function");
+        await tab("connections");
+        await tab("files");
+        if (newer) await page.fill("#clipboard-input", "Typed during paste");
+        else await page.locator("#clipboard-sensitive").focus();
+        await page.evaluate(() => { window.__releasePaste("Pasted clipboard text"); delete window.__releasePaste; });
+        await page.waitForTimeout(100);
+        assert.equal(await page.inputValue("#clipboard-input"), newer ? "Typed during paste" : "Pasted clipboard text");
+        assert.equal(await page.evaluate(() => document.activeElement?.id === "clipboard-input"), newer);
+      }
+    } finally {
+      await page.evaluate(() => {
+        if (window.__clipboardDescriptor) Object.defineProperty(navigator, "clipboard", window.__clipboardDescriptor);
+        else delete navigator.clipboard;
+        delete window.__clipboardDescriptor;
+        delete window.__releasePaste;
+      });
+    }
+    await page.fill("#clipboard-input", "");
+  } finally {
+    for (const h of pending) h.release();
+    await page.unroute(pattern, handler);
+    await tab("connections"); await tab("files");
+  }
+}
+
 // Each caller starts with an isolated live share and empty clipboard.
 export async function verifyLiveFiles(page) {
   await verifyClipboard(page);
   await verifyTransfers(page);
   await verifyPreview(page);
   await verifyDelayedCompletion(page);
+  await verifyClipboardEditorRaces(page);
 }
 
 export async function verifySetup(url) {

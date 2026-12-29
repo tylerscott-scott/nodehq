@@ -33,6 +33,15 @@ export function initClipboard({ state, apiFetch, apiUrl, showDeckToast: toast, b
   let clockOffset = 0;
   let poll, countdown;
   let editorSession = 0;
+  let inputRevision = 0;
+  let fillRequest = 0;
+  byId("clipboard-input").addEventListener("input", () => { ++inputRevision; });
+  const beginFill = () => {
+    const request = ++fillRequest;
+    const revision = inputRevision;
+    const initial = byId("clipboard-input").value;
+    return () => request === fillRequest && revision === inputRevision && byId("clipboard-input").value === initial;
+  };
 
   function render(items) {
     // Leave selection, focus and horizontal scroll intact on unchanged polls.
@@ -171,6 +180,7 @@ export function initClipboard({ state, apiFetch, apiUrl, showDeckToast: toast, b
   async function fetchClipboard(reveal = revealed, pull = false) {
     if (!visible()) return;
     const feedback = pull || reveal !== revealed ? beginFeedback() : null;
+    const canFill = pull ? beginFill() : null;
     const id = ++requestId;
     loading = true;
     try {
@@ -183,11 +193,13 @@ export function initClipboard({ state, apiFetch, apiUrl, showDeckToast: toast, b
       render(data.history);
       setUnavailable(false);
       tick();
-      if (pull && feedback.current()) {
+      if (pull) {
         if (!data.latest) return feedback.show("No clipboard items yet");
         if (data.latest.sensitive) return feedback.show("Use Reveal and Copy for sensitive clips.");
-        input.value = data.latest.text;
-        input.focus();
+        if (canFill()) {
+          input.value = data.latest.text;
+          if (feedback.current() && visible()) input.focus();
+        }
       }
     } catch {
       if (id === requestId) {
@@ -216,8 +228,11 @@ export function initClipboard({ state, apiFetch, apiUrl, showDeckToast: toast, b
         throw new Error(data.detail || "Couldn’t update the clipboard.");
       }
       // Retire only the old notification; a completed write still updates the data.
-      if (!suffix && input.value === payload.body) input.value = "";
-      if (method === "PUT" && sameEditor() && (feedback.current() || draft.value === payload.body)) editor.close();
+      if (!suffix) {
+        ++fillRequest;
+        if (input.value === payload.body) input.value = "";
+      }
+      if (method === "PUT" && sameEditor() && draft.value === payload.body) editor.close();
       hideRevealed();
       await fetchClipboard();
       feedback.show(!suffix ? "Clip sent" : method === "DELETE" ? "Clip deleted" : "Clip updated");
@@ -226,7 +241,7 @@ export function initClipboard({ state, apiFetch, apiUrl, showDeckToast: toast, b
         if (method === "PUT" && sameEditor()) error.textContent = err.message;
         return;
       }
-      if (editor.open) error.textContent = err.message;
+      if (method === "PUT" ? sameEditor() : editor.open) error.textContent = err.message;
       else if (!suffix && err instanceof TypeError) feedback.show("Couldn’t send the clip. Check the connection and try again.");
       else feedback.show(err.message);
     } finally { button.disabled = false; }
@@ -244,11 +259,12 @@ export function initClipboard({ state, apiFetch, apiUrl, showDeckToast: toast, b
   byId("clipboard-pull-btn").addEventListener("click", () => fetchClipboard(null, true));
   byId("clipboard-paste").addEventListener("click", async () => {
     const feedback = beginFeedback();
+    const canFill = beginFill();
     try {
       const value = await navigator.clipboard.readText();
-      if (!feedback.current()) return;
+      if (!canFill()) return;
       input.value = value;
-      input.focus();
+      if (feedback.current() && visible()) input.focus();
     } catch { feedback.show("Paste into the text box to share a clip."); }
   });
   sensitive.addEventListener("change", () => {

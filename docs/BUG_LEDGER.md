@@ -20,6 +20,7 @@ The browser regressions run through `tests/test_mobile_e2e.py::test_mobile_live`
 | Desktop recovery and action checks were missing on touch | Diverging runners and optional controls concealed gaps. Share scenarios and exercise the complete conditional command list. | `checkQuickActions`, `checkQuickDestinations`, `regressions.mjs` functions `verifyLinkedRefresh`, `verifyLiveCommand`, `verifyLiveRecovery` |
 | Map lost keyboard focus when long labels switched it to paired rows | The fallback render replaced the focused node and lost its ID. Pass the original focused ID to the fallback. | `checkMapFallbackFocus`, `checkMapFocusRedraw` |
 | Completed actions lost their state when the user moved on | Notification tracking also controlled clipboard clearing, previews and data refreshes. Track each operation separately and use notification tracking only for messages. | `regressions.mjs` function `verifyDelayedCompletion` |
+| Clipboard editing lost newer text, or delayed pull and paste results disappeared | Editor closure and input filling depended on notification state. Close only an unchanged editor and fill only input the user has not changed since starting. | `regressions.mjs` function `verifyClipboardEditorRaces` |
 
 ## Lessons learned
 
