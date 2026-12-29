@@ -358,8 +358,9 @@ class TransferStore:
     def cancel(self, transfer_id: str, *, on_cancel: Callable[[], None] | None = None) -> dict[str, Any]:
         with self._lock:
             directory = self._dir(transfer_id)
-            if self._read_manifest(directory).get("state") == "complete":
-                return {"ok": True}
+            manifest = self._read_manifest(directory)
+            if manifest.get("state") == "complete":
+                return {"ok": True, "done": True, "path": manifest["path"]}
             shutil.rmtree(directory)
             if on_cancel:
                 on_cancel()

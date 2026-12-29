@@ -539,9 +539,10 @@ def test_sandbox_input_coalesces_off_event_loop(settings, monkeypatch):
         assert [e["code"] for e in activity.recent()] == ["terminal.input", "terminal.attach"]
 
 
-@pytest.mark.parametrize("alias", ["tower", "office.pc"])
-def test_live_adapter_links_wake_and_fleet_but_has_no_peer_disk(settings, monkeypatch, tmp_path, alias):
-    cfg = replace(settings, wol_allowlist=((alias, "02:00:00:00:00:12"),))
+@pytest.mark.parametrize("alias,preferred", [("tower", "tower"), ("office.pc", "office.pc"), ("office.pc", "node-1")])
+def test_live_adapter_links_wake_and_fleet_but_has_no_peer_disk(settings, monkeypatch, tmp_path, alias, preferred):
+    allowed = dict.fromkeys((alias, preferred), "02:00:00:00:00:12")
+    cfg = replace(settings, wol_allowlist=tuple(allowed.items()))
     monkeypatch.setenv("NODEHQ_ALERT_GRACE_SECONDS", "0")
     path = tmp_path / "devices.json"
     path.write_text(json.dumps({"lan_devices": [{"id": alias, "name": "Tower", "hostname": "tower"}]}))
@@ -554,7 +555,7 @@ def test_live_adapter_links_wake_and_fleet_but_has_no_peer_disk(settings, monkey
         early, = client.get("/api/timeline", params={"device_id": alias}).json()["events"]
         assert early["code"] == "wake.sent" and early["device_id"] != "host"
         device, = client.get("/api/fleet").json()["devices"]
-        assert device["wol_id"] == alias and "disk_percent" not in device
+        assert device["wol_id"] == preferred and "disk_percent" not in device
         peer["Online"] = False
         assert client.get("/api/fleet").is_success
         assert client.post("/api/fleet/wol", json={"device_id": alias}).is_success
@@ -625,6 +626,27 @@ def test_fleet_delivery_precedes_recovery_during_slow_render(settings, tmp_path,
         assert [event["code"] for event in background.result(timeout=2)] == ["alert.offline"]
 
 
+def test_active_render_survives_restart_and_frame_deletion(tmp_path):
+    path = tmp_path / "history"
+    config = AlertConfig(stall_seconds=10)
+    feed = Alerts(Activity(path), config)
+    first = {"frames_done": 1, "frames_total": 3, "last_frame_mtime": 10}
+    latest = dict(first, frames_done=2, last_frame_mtime=18)
+    feed.observe_render(first, now=10)
+    feed.observe_render(latest, now=18)
+
+    feed = Alerts(Activity(path), config)
+    assert not feed.observe_render(first, now=21)  # Newest frame was deleted.
+    assert not feed.observe_render(latest, now=22)
+    assert [e["code"] for e in feed.activity.recent()] == ["job.started"]
+
+    feed = Alerts(Activity(path), config)
+    complete = dict(first, frames_done=3, last_frame_mtime=24)
+    feed.observe_render(complete, now=24)
+    feed.observe_render(complete, now=25)
+    assert [e["code"] for e in feed.activity.recent()] == ["job.complete", "job.started"]
+
+
 def test_completed_render_requires_new_writes_after_deletion(tmp_path):
     path = tmp_path / "history"
     config = AlertConfig(stall_seconds=10)
@@ -668,16 +690,20 @@ def test_render_checkpoint_and_cooldown_belong_to_project(settings, tmp_path, mo
 
 
 def test_cancel_only_records_incomplete_transfers(client, settings):
+    (settings.file_browser_root / "finished.txt").touch()
     for name, complete in (("finished.txt", True), ("partial.txt", False)):
         transfer = client.post("/api/transfers", json={"name": name, "size": 0}).json()
         url = "/api/transfers/" + transfer["id"]
         if complete:
             assert client.post(url + "/complete", json={"sha256": hashlib.sha256(b"").hexdigest()}).is_success
-        assert client.delete(url).is_success
+        result = client.delete(url)
+        assert result.is_success
         if complete:
+            assert result.json() == {"ok": True, "done": True, "path": "finished (2).txt"}
             assert client.get(url).json()["done"]
-            assert (settings.file_browser_root / name).is_file()
+            assert (settings.file_browser_root / "finished (2).txt").is_file()
         else:
+            assert result.json() == {"ok": True}
             assert client.get(url).status_code == 404
     assert [e["code"] for e in client.get("/api/timeline?kind=transfer").json()["events"]] == [
         "transfer.canceled", "transfer.started", "transfer.complete", "transfer.started",

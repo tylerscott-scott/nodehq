@@ -187,6 +187,20 @@ async function verifyTransfers(page) {
   assert.equal(retried.id, failed.id);
   assert.ok(retried.response.ok());
   await retry.waitFor({state: "detached"});
+
+  // Publish a second copy, but hide the successful response from the uploader.
+  await page.route("**/api/transfers/*/complete?*", async route => {
+    const published = await route.fetch();
+    assert.ok(published.ok());
+    await route.fulfill({status: 400, json: {detail: "Confirmation unavailable"}});
+  }, {times: 1});
+  await page.setInputFiles("#transfer-file-input", file("sample.txt"));
+  await visibleText(page, "#transfer-live", "sample.txt failed");
+  const late = page.locator(".tx-row").filter({hasText: "Confirmation unavailable"});
+  await late.getByText("Cancel", {exact: true}).click();
+  await visibleText(page, "#transfer-live", "sample.txt completed");
+  await visibleText(page, '.tx-row[data-state="done"]', "Saved as sample (2).txt");
+  await page.locator(".file-row").getByText("sample (2).txt").waitFor();
 }
 
 async function verifyPreview(page) {

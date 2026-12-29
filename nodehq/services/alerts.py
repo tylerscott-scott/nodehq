@@ -11,7 +11,7 @@ import re
 import shutil
 import threading
 import time
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator, Iterator
@@ -22,7 +22,7 @@ import httpx
 from nodehq.config import Settings, numeric_env
 from nodehq.services.activity import Activity, DEVICE_ID, Event, LIMIT
 from nodehq.services.fleet import get_fleet_status
-from nodehq.services.v2_services import inspect_render_progress
+from nodehq.services.v2_services import UnknownDeviceError, inspect_render_progress, validate_device_id
 
 POLL_SECONDS = 30
 DEVICE_TTL = 3600
@@ -197,7 +197,7 @@ class Alerts:
         self._render_id: str | None = state.get("render_id")
         self._completed = state.get("completed") is not None
         self._stalled = state.get("stalled") is not None
-        self._render: tuple[int, float] | None = state.get("stalled") or state.get("completed")
+        self._render: tuple[int, float] | None = state.get("active") or state.get("stalled") or state.get("completed")
         if state:
             self._last = {(code, device): when for code, device, when in state["cooldowns"]}
         else:
@@ -212,8 +212,9 @@ class Alerts:
             try:
                 yield
             finally:
-                if state or self._full or self._stalled or self._completed or self._last:
+                if state or self._full or self._render is not None or self._last:
                     state.update(full=sorted(self._full), render_id=self._render_id,
+                                 active=self._render if not (self._stalled or self._completed) else None,
                                  stalled=self._render if self._stalled else None,
                                  completed=self._render if self._completed else None,
                                  cooldowns=[(*key, t) for key, t in self._last.items()])
@@ -311,8 +312,10 @@ class Alerts:
                 if isinstance(wol, str) and wol and wol != device:
                     self._links[self._wake_key(wol)] = device
                 lan = row.get("lan_id")
-                if isinstance(lan, str) and lan != device and DEVICE_ID.fullmatch(lan):
-                    self._links[lan] = device
+                if isinstance(lan, str) and lan != device:
+                    with suppress(UnknownDeviceError):
+                        validate_device_id(lan)
+                        self._links[self._wake_key(lan)] = device
                 self._disk(device, row.get("disk_percent"), now, out)
                 if row.get("status") not in ("online", "offline"):
                     continue
