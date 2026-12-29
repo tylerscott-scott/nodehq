@@ -14,6 +14,7 @@ import httpx
 from nodehq.config import llm_endpoint
 from nodehq.services.demo_models import DEMO_MODELS
 from nodehq.services.telemetry import collect_host_telemetry
+from nodehq.services.updates import demo_updates
 from nodehq.services.token_store import TokenUsageStore
 
 _PLACEHOLDER_MODEL_NAMES = {"Not connected", "Not configured", "No model loaded", "Unknown model", "llama-server model", ""}
@@ -332,6 +333,7 @@ class LocalAITelemetryService:
             },
             "hardware": {
                 "source": "demo",
+                "updates": demo_updates("workstation"),
                 "host": "Local host (Demo)",
                 "unified_mem_used_gb": mem_used_gb,
                 "unified_mem_total_gb": mem_total_gb,

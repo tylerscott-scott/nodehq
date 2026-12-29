@@ -3,6 +3,7 @@ import { liveDeviceSlug, showDeviceQR } from "./qr.js";
 import { initTransfers } from "./transfers.js";
 import { Sha256 } from "./sha256.js";
 import { helperStats, startStatsRequest, watchHelpers } from "./helper-stats.js";
+import { showUpdateBadges, showUpdates } from "./updates-panel.js";
 
 const state = {
   activeTab: "connections",
@@ -440,6 +441,7 @@ function renderFleet(data, started) {
     html = '<p class="glass-card empty-state">' + escapeHtml(data.notice || "No devices found. Check Tailscale on this host.") + "</p>" + html;
   }
   grid.innerHTML = html;
+  showUpdateBadges(grid, devices);
   watchHelpers(grid, data, fetchFleet, started);
   grid.querySelectorAll("[data-copy-ssh]").forEach((btn) => {
     btn.addEventListener("click", () => copySSH(findFleetDevice(btn.dataset.copySsh)));
@@ -1705,6 +1707,7 @@ function getDeviceActions(d) {
 }
 
 function setDeviceMenuHeader(d) {
+  showUpdates(d, apiUrl);
   const head = qs("cmd-device-head");
   const title = qs("cmd-dialog-title");
   if (!head) return;
@@ -1794,6 +1797,7 @@ function openCmdPalette() {
 }
 
 function closeCmdPalette() {
+  showUpdates(null);
   cmdState.open = false;
   qs("cmd-modal").classList.add("hidden");
 }

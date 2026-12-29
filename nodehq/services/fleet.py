@@ -8,6 +8,7 @@ import time
 from typing import Any
 
 from nodehq.devices import load_wol_allowlist, local_devices as _local_config
+from nodehq.helper.updates import tailscale_info
 from nodehq.services.tailscale import read_status
 from nodehq.services.windows_telemetry import get_windows_telemetry
 
@@ -199,9 +200,9 @@ def _lan_placeholder(lan: dict[str, Any], demo: bool = False) -> dict[str, Any]:
 
 DEMO_LAN_DEVICE = {
     "id": "gaming-pc",
-    "name": "Alienware R7",
-    "hostname": "alienware-r7",
-    "match": ["alienware-r7", "gaming-pc"],
+    "name": "Alienware PC",
+    "hostname": "alienware-pc",
+    "match": ["alienware-pc", "gaming-pc"],
     "subtitle": "Studio LAN",
     "os": "Windows 11 · Local",
     "lan_ip": "",
@@ -428,6 +429,7 @@ def parse_tailscale_status(
             "ip": ip,
             "role": role,
             "os": os_name,
+            "tailscale": tailscale_info(node, raw_json if is_self else None),
             "status": status,
             "status_label": status_label,
             "footer": f"{ip} · {status_label}",

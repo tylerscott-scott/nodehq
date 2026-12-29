@@ -5,6 +5,8 @@ import re
 import subprocess
 from typing import Any
 
+from nodehq.helper.updates import collect_updates
+
 PAGE_SIZE_RE = re.compile(r"page size of (\d+) bytes")
 VM_STAT_LINE_RE = re.compile(r"^([^:]+):\s+(\d+)\.?$")
 MEM_PRESSURE_FREE_RE = re.compile(r"System-wide memory free percentage:\s*(\d+(?:\.\d+)?)%")
@@ -145,6 +147,7 @@ def collect_host_telemetry() -> dict[str, Any]:
 
         return {
             "source": "live",
+            "updates": collect_updates(),
             "host": f"macOS · {arch}",
             "unified_mem_used_gb": used_gb,
             "unified_mem_total_gb": total_gb,
@@ -181,6 +184,7 @@ def collect_host_telemetry() -> dict[str, Any]:
 
     return {
         "source": "live",
+        "updates": collect_updates(),
         "host": host_label,
         "unified_mem_used_gb": used_gb,
         "unified_mem_total_gb": total_gb,

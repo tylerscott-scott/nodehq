@@ -1,3 +1,5 @@
+import { refreshHelperBadge } from "./updates-panel.js";
+
 // Live cards update in place so a poll never replaces focused actions or open menus.
 const notes = {pending: "Checking helper…", stale: "Stale", offline: "Helper offline", simulated: "Simulated"};
 
@@ -136,6 +138,7 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
     const status = block.querySelector('[role="status"]');
     status.textContent = `${device.name || device.hostname || device.id}. ${message}`;
     card.state = state;
+    refreshHelperBadge(card.block, card.device);
   }
 
   let timer;

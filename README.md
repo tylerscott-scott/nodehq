@@ -198,6 +198,23 @@ NodeHQ accepts loopback or a numeric address currently listed for the paired dev
 
 Refresh Connections, select **Live** and expand **Other Tailnet Nodes** if needed. The visible view polls again five seconds after each attempt. After 2.5 seconds the dashboard returns available readings while slower helpers finish in the background. A dash marks an unavailable counter, including a provider that takes longer than 650 ms or whole-system CPU on Windows machines with multiple processor groups. **Stale** means the sample time differs from the dashboard server clock by at least 30 seconds. The browser counts request time and time asleep and keeps the earliest expiry when the same reading arrives again. **Helper offline** covers verification failures, failed authentication and timeouts. Both keep the last good readings. Check the device clocks, Tailscale status, bind address and token. To unpair, remove the entry, refresh Connections and stop the helper.
 
+### Updates & Uptime (v1.4)
+
+Open a device in **Connections** or choose **Options**. The blue badge counts known pending OS updates plus one if Tailscale reports a newer client. A required reboot appears separately. A missing badge can mean the device has no update information. In demo mode, open **Other Tailnet Nodes → Linux Mini PC** to see a simulated pending reboot.
+
+The dashboard reads its own machine. Pair a [live stats helper](#optional-live-stats-from-other-devices) for the same readings on another computer. Update the dashboard first, then the helpers. The dashboard still accepts older helpers. Unpaired devices can show the OS and client details advertised by Tailscale. NodeHQ never substitutes host readings for a peer.
+
+| Reading | Source and limits |
+| --- | --- |
+| OS | Linux release files and the local update-notifier cache, macOS system version and cached Software Update preferences, or the Windows version. Missing or unrecognized counts stay unknown. No package refresh or software scan runs. |
+| Tailscale | Local daemon status or that device’s fleet record. A version alone does not establish whether an update exists. |
+| Containers | With Docker on the service PATH and access to the local engine, NodeHQ reads running containers and the age of their oldest image. Age is a build date hint. There is no registry check, image pull or container change. Remote Docker contexts are ignored. Leave Docker permissions unchanged if this row is absent. |
+| Last reboot | Kernel uptime and UTC boot time, plus the Linux `/var/run/reboot-required` marker. |
+
+Each machine caches local checks in memory for 15 minutes, including unavailable results. Uptime advances between checks. Docker has a shared 1.5-second budget for both reads. Slow readings can appear on the next refresh. Fleet requests use cached helper samples. Opening a paired device can refresh a missing or expired sample. No elevated permissions or new settings are required.
+
+`GET /api/fleet/{device_id}/updates` uses the same authentication as the fleet. It returns `os`, `tailscale`, `containers`, `boot_time`, `uptime_seconds`, `reboot_required` and the fleet's `update_count`. Unknown readings are `null`. The helper's optional `updates` object and host telemetry include only the readings, without container names, image identifiers, package titles or raw daemon output. Demo requests use simulated data only.
+
 ### Host and model telemetry
 
 Live host telemetry, including the Windows telemetry endpoint, samples the machine running NodeHQ. Install the optional `psutil` extra with `.venv/bin/python -m pip install '.[telemetry]'` for host metrics such as CPU, memory, and disk usage. A peer card shows a dash when a measurement is unavailable.

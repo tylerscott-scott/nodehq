@@ -1,5 +1,13 @@
 # Bug ledger
 
+## 2026-12-28 · CC-390 · Demo desktop label
+
+Local change on `cc390-update-tracking`. No pull request opened.
+
+| Symptom | Cause and fix | Regression |
+| --- | --- | --- |
+| Demo devices used a model-specific desktop name instead of the requested generic label | The fleet, map and sample notes each supplied their own text. Use Alienware PC throughout. | `tests/test_update_tracking.py::test_demo_isolation`, `tests/test_fleet.py::test_demo_fleet_ignores_local_device_config` |
+
 ## 2026-12-28 · CC-382 · Live stats review round 6
 
 Local fixes on `cc7-nodehq-live-stats-helper`. No pull request opened.

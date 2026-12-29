@@ -21,6 +21,7 @@ from nodehq.devices import devices_path, read_devices
 from nodehq.helper import address, allowed, current_id, listed_ips, valid_token
 from nodehq.helper.metrics import valid_value
 from nodehq.services import tailscale
+from nodehq.services.updates import validate_updates
 
 MAX_BYTES = 4096
 MAX_AGE = 30
@@ -64,7 +65,7 @@ def pairing(config: Any, stable_id: str = "") -> Pair | None:
 
 
 def validate(data: Any) -> dict[str, Any]:
-    if (not isinstance(data, dict) or data.keys() != {"version", "timestamp", "reasons", *METRICS}
+    if (not isinstance(data, dict) or data.keys() - {"updates"} != {"version", "timestamp", "reasons", *METRICS}
             or type(data["version"]) is not int or data["version"] != 1
             or type(data["timestamp"]) not in (int, float)
             or not 0 < data["timestamp"] < 2**53):
@@ -74,7 +75,11 @@ def validate(data: Any) -> dict[str, Any]:
         raise ValueError
     if any(not valid_value(key, data[key]) for key in METRICS if key not in missing):
         raise ValueError
-    return {key: data[key] for key in (*METRICS, "timestamp")}
+    sample = {key: data[key] for key in (*METRICS, "timestamp")}
+    updates = validate_updates(data.get("updates"))
+    if updates is not None:
+        sample["updates"] = updates
+    return sample
 
 
 @dataclass(frozen=True)

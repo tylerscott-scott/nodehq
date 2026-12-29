@@ -29,7 +29,9 @@ from starlette.types import Receive, Scope, Send
 from nodehq import __version__
 from nodehq.audit import configure_audit, record
 from nodehq.config import Settings, enabled, load_settings, validate_bind
+from nodehq.helper.updates import collect_updates
 from nodehq.security import PathTraversalError, is_denied_path_segment, verify_host, verify_mutating_origin, verify_request_access, verify_ws_access
+from nodehq.services import updates
 from nodehq.services.clipboard import ClipNotFound, Kind
 from nodehq.services.files import list_directory, open_asset, open_shared_file, preview_file
 from nodehq.services.fleet import get_fleet_status
@@ -396,19 +398,41 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # --- Fleet & Constellation & WoL ---
     helpers = HelperStats(cfg.file_browser_root, STATIC_DIR)
 
-    @app.get("/api/fleet")
-    async def api_fleet(demo: bool | None = Query(default=None)) -> dict[str, Any]:
+    async def _fleet(demo: bool) -> dict[str, Any]:
         fleet = await asyncio.to_thread(
             get_fleet_status,
-            demo=_is_demo(demo),
+            demo=demo,
             windows_hostname=app.state.settings.windows_agent_hostname,
             wol_allowlist=cfg.wol_allowlist,
         )
-        if not _is_demo(demo):
+        if not demo:
             available = fleet.get("tailnet") != "unavailable"
             if not await helpers.attach(fleet["devices"], discovery_available=available):
                 fleet["helpers_pending"] = True
         return fleet
+
+    @app.get("/api/fleet")
+    async def api_fleet(demo: bool | None = Query(default=None)) -> dict[str, Any]:
+        simulated = _is_demo(demo)
+        fleet = await _fleet(simulated)
+        await asyncio.to_thread(updates.attach_counts, fleet["devices"], demo=simulated)
+        return fleet
+
+    @app.get("/api/fleet/{device_id}/updates")
+    async def api_device_updates(device_id: str, demo: bool | None = Query(default=None)) -> dict[str, Any]:
+        simulated = _is_demo(demo)
+        fleet = await _fleet(simulated)
+        matches = [d for d in fleet["devices"] if d["id"] == device_id]
+        if len(matches) != 1:
+            raise HTTPException(404, "Device unavailable")
+        device = matches[0]
+        if not simulated and not device.get("is_self") and "helper" in device:
+            # Library and compact views don't run the Live card polling loop.
+            if device["helper"]["state"] != "live":
+                device["helper"] = (await helpers.poll()).get(device_id, {})
+        info = await asyncio.to_thread(updates.for_device, device, demo=simulated, timeout=1.5)
+        return {"mode": fleet["mode"], "device_id": device_id,
+                "update_count": updates.update_count(info), **info}
 
     @app.get("/api/fleet/helpers")
     async def api_helpers(demo: bool | None = Query(default=None)) -> dict[str, Any]:
@@ -428,10 +452,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/telemetry/windows")
     def api_windows_telemetry(demo: bool | None = Query(default=None)) -> dict[str, Any]:
-        return get_windows_telemetry(
+        telemetry = get_windows_telemetry(
             demo=_is_demo(demo),
             hostname=app.state.settings.windows_agent_hostname,
         )
+        telemetry["updates"] = updates.demo_updates("windows-pc") if _is_demo(demo) else collect_updates()
+        return telemetry
 
     # --- Local AI + Models + Throughput Test + 24h Tokens ---
     _PLACEHOLDER_MODELS = {"Not connected", "Not configured", "No model loaded", "Unknown model", "llama-server model", ""}

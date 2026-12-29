@@ -25,6 +25,9 @@ def isolate_host_adapters(monkeypatch, tmp_path):
         pytest.fail("A real desktop adapter was requested")
 
     monkeypatch.setattr(subprocess, "Popen", unavailable)
+    # These local daemon reads use sockets or pipes, bypassing the process guard.
+    monkeypatch.setattr("nodehq.helper.updates._tailscale", unavailable)
+    monkeypatch.setattr("nodehq.helper.updates._docker_request", unavailable)
     monkeypatch.setattr("nodehq.services.v2_hub._load_coregraphics", unexpected)
     monkeypatch.setattr("nodehq.main.capture_live_screen", unexpected)
     monkeypatch.setattr("nodehq.services.v2_services._default_udp_sender", unexpected)

@@ -16,6 +16,7 @@ from queue import Queue
 from typing import Any
 
 from nodehq.helper.gpu import gpu_percent
+from nodehq.helper.updates import collect_updates
 
 
 def _mach_stats(flavor: int) -> list[int]:
@@ -152,12 +153,15 @@ class _Worker:
 _workers = {name: _Worker() for name in vars(Providers())}
 
 
-def collect(providers: Providers = Providers(), *, deadline: float = float("inf")) -> dict[str, Any]:
+def collect(providers: Providers | None = None, *, deadline: float = float("inf")) -> dict[str, Any]:
     # Launch together. Concurrent requests share only the in-flight call and
     # its original deadline, never a backlog of stale work or replacement threads.
-    jobs = {key: _workers[key].submit(read) for key, read in vars(providers).items()}
+    jobs = {key: _workers[key].submit(read) for key, read in vars(providers or Providers()).items()}
     reasons: dict[str, str] = {}
     result: dict[str, Any] = {"version": 1, "reasons": reasons}
+    if providers is None:
+        # Share the CPU sampling window. Never add host I/O to injected providers.
+        result["updates"] = collect_updates(min(0.1, deadline - time.monotonic()))
     for key, (job, expires) in jobs.items():
         try:
             value = job.result(timeout=max(0, min(deadline, expires) - time.monotonic()))
