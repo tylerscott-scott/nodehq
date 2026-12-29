@@ -32,9 +32,15 @@ export function helperStats(sample) {
   </div>`;
 }
 
-async function fetchSamples(signal) {
-  const response = await fetch("/api/fleet/helpers", {signal});
+// Inventory and sample polling share the same access boundary. A 401 or
+// 403 is conclusive even if the error body never arrives.
+export async function readFleetResponse(response, signal, onDenied) {
   if (response.ok) return response.json();
+  const missingAccess = response.status === 503 &&
+    (await response.json().catch(() => null))?.detail === "No authentication credentials configured";
+  if (!signal.aborted && (missingAccess || response.status === 401 || response.status === 403)) {
+    onDenied?.(response.status);
+  }
 }
 
 // Grid stretch normally equalizes cards within each row. Measure those rows
@@ -103,7 +109,15 @@ function remember(device, started) {
 }
 
 let activePoll;
-export function watchHelpers(grid, fleet, reloadFleet, started = startStatsRequest()) {
+export function pauseHelpers(fleet) {
+  fleet.helpers_pending = true;
+  for (const device of fleet.devices) {
+    if (device.helper) device.helper.state = "offline";
+  }
+  activePoll?.abort();
+}
+
+export function watchHelpers(grid, fleet, reloadFleet, started = startStatsRequest(), onDenied) {
   activePoll?.abort();
   const devices = new Map((fleet.devices || []).map(d => [d.id, d]));
   for (const id of observations.keys()) if (!devices.has(id)) observations.delete(id);
@@ -153,7 +167,10 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
   let request;
   signal.addEventListener("abort", () => {
     clearTimeout(timer);
-    for (const card of cards) clearTimeout(card.expiry);
+    for (const card of cards) {
+      clearTimeout(card.expiry);
+      if (fleet.helpers_pending) showStatus(card);
+    }
     request?.abort();
   }, {once: true});
 
@@ -169,7 +186,10 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
         const cancelled = new Promise(resolve => {
           request.signal.addEventListener("abort", () => resolve(null), {once: true});
         });
-        samples = await Promise.race([fetchSamples(request.signal), cancelled]);
+        const pollSignal = request.signal;
+        const response = fetch("/api/fleet/helpers", {signal: pollSignal})
+          .then(res => readFleetResponse(res, pollSignal, onDenied));
+        samples = await Promise.race([response, cancelled]);
       } catch {
         // Keep the last reading and mark it offline until a poll succeeds.
       } finally {

@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import stat
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -16,6 +17,13 @@ logger = logging.getLogger(__name__)
 class Generation(NamedTuple):
     path: Path
     identity: tuple[int, int, int, int, int] | None
+
+
+@dataclass(frozen=True, repr=False)
+class DeviceSnapshot:
+    """Private input to one inventory. Never include it in a fleet response."""
+    generation: Generation
+    config: dict[str, Any]
 
 
 @lru_cache(maxsize=1)
@@ -52,26 +60,26 @@ def device_generation() -> Generation:
     return Generation(path, (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
 
 
-def device_inventory() -> tuple[dict[str, Any] | None, Generation | None]:
+def device_inventory() -> DeviceSnapshot | None:
     """Return the config and its private cache key. An absent file is empty."""
     try:
         generation = device_generation()
     except OSError:
         logger.warning("Cannot read devices.local.json configuration")
-        return None, None
+        return None
     try:
-        return (_read_devices(generation) if generation.identity else {}), generation
+        return DeviceSnapshot(generation, _read_devices(generation) if generation.identity else {})
     except (OSError, ValueError, RecursionError):
         logger.warning("Invalid devices.local.json configuration; expected a JSON object")
-        return None, None
+        return None
 
 
 def local_devices() -> dict[str, Any]:
-    config, _ = device_inventory()
-    return config or {}
+    snapshot = device_inventory()
+    return snapshot.config if snapshot else {}
 
 
-def load_wol_allowlist() -> dict[str, str]:
+def load_wol_allowlist(config: dict[str, Any] | None = None) -> dict[str, str]:
     targets: dict[str, str] = {}
 
     def merge(mapping: Any, source: str, *, strict: bool = False) -> None:
@@ -93,7 +101,8 @@ def load_wol_allowlist() -> dict[str, str]:
                 raise ValueError(message) from None
             logger.warning(message)
 
-    config = local_devices()
+    if config is None:
+        config = local_devices()
     lan_devices = config.get("lan_devices", [])
     if isinstance(lan_devices, list):
         for lan in lan_devices:

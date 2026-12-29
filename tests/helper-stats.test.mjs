@@ -3,7 +3,8 @@ import {readFileSync} from "node:fs";
 import test from "node:test";
 import {setImmediate} from "node:timers/promises";
 import {runInNewContext} from "node:vm";
-import {helperStats, startStatsRequest, watchHelpers} from "../nodehq/static/helper-stats.js";
+import {helperStats, pauseHelpers, readFleetResponse, startStatsRequest, watchHelpers} from "../nodehq/static/helper-stats.js";
+import {showDeviceQR} from "../nodehq/static/qr.js";
 
 const live = (cpu_pct, timestamp, series = "first") =>
   ({state: "live", cpu_pct, timestamp, series, fresh_ms: 20000});
@@ -23,6 +24,7 @@ function fixture(t, {legacy = false} = {}) {
   t.mock.method(globalThis, "fetch", async () => {
     if (!responses.length) return new Promise(() => {});
     const result = responses.shift();
+    if (result instanceof Response) return result;
     return {ok: !!result, json: async () => result};
   });
   const cards = [];
@@ -84,12 +86,15 @@ function fixture(t, {legacy = false} = {}) {
 function dashboard(t, hash = "") {
   const {cards, responses, timers, grid, paint} = fixture(t);
   const elements = new Map([["fleet-grid", grid]]);
-  document.querySelector = () => ({});
+  document.querySelector = selector => selector === ".qr-sheet[open]" ? null : {};
   grid.contains = () => false;
   document.querySelectorAll = () => [];
   document.getElementById = id => {
     if (["wol-device-btn", "other-nodes-toggle"].includes(id)) return elements.get(id) ?? null;
-    if (!elements.has(id)) elements.set(id, {parentElement: {}, setAttribute() {}});
+    if (!elements.has(id)) elements.set(id, {
+      parentElement: {}, setAttribute() {}, classList: {add() {}, remove() {}},
+      querySelectorAll: () => [], contains: () => false, focus() { document.activeElement = this; },
+    });
     return elements.get(id);
   };
   const source = readFileSync(new URL("../nodehq/static/app.js", import.meta.url), "utf8")
@@ -99,8 +104,9 @@ function dashboard(t, hash = "") {
   const controls = runInNewContext(source + `
     state.demo = false;
     fetchServices = fetchLocalAI = () => {};
-    ({fetchFleet, switchTab, state});`, {
-    document, window, helperStats, startStatsRequest, setTimeout, clearTimeout, AbortController,
+    ({fetchFleet, switchTab, state, openDeviceMenu, openDeviceQR, cmdState, fleetDevices});`, {
+    document, window, helperStats, pauseHelpers, readFleetResponse, startStatsRequest, setTimeout, clearTimeout, AbortController,
+    showDeviceQR, matchMedia: () => ({matches: false}),
     watchHelpers(grid, fleet, ...args) {
       paint(fleet.devices);
       watchHelpers(grid, fleet, ...args);
@@ -740,3 +746,204 @@ test("announce each device's outage and recovery once", async function statusTra
   assert.deepEqual(cards.map(card => card.messages), announcements);
   assert.match(cards[0].values.innerHTML, /67%/);
 });
+
+for (const failure of ["timeout", "network", "http", "invalid"]) {
+  test("ordinary refresh preserves the last poll and recovers after " + failure, async function ordinaryRefresh(t) {
+    const {fetchFleet, requests, grid, cards, responses, timers, retry} = dashboard(t);
+    const fleet = () => Response.json({mode: "live", devices: [
+      {id: "peer", name: "Build station", helper: live(31, 1)}, {id: "host", name: "Host"},
+    ]});
+    const initial = fetchFleet();
+    responses.push({peer: live(41, 2)});
+    requests.shift().resolve(fleet());
+    await initial;
+    await setImmediate();
+    const refresh = fetchFleet();
+    const request = requests.shift();
+    const poll = [...timers].find(item => item.ms === 5000);
+    timers.delete(poll);
+    responses.push({peer: live(61, 3)});
+    await poll.fn();
+    if (failure === "timeout") [...timers].find(item => item.ms === 12000).fn();
+    if (failure === "network") request.reject(new TypeError());
+    if (failure === "http") request.resolve(Response.json({}, {status: 503}));
+    if (failure === "invalid") request.resolve(Response.json({mode: "live"}));
+    await refresh;
+    assert.match(grid.innerHTML, /Host/);
+    assert.match(cards[0].values.innerHTML, /61%/);
+    assert.equal(cards[0].note.textContent, "Helper offline");
+    const recovery = retry(5000);
+    responses.push({peer: live(82, 4)});
+    requests.shift().resolve(fleet());
+    await recovery;
+    await setImmediate();
+    assert.match(cards[0].values.innerHTML, /82%/);
+    assert.equal(cards[0].note.textContent, "");
+    assert.equal([...timers].filter(item => item.ms === 5000).length, 1);
+  });
+}
+
+for (const status of [401, 403, 503]) {
+  test("authorization failure clears the fleet and cancels recovery " + status, async function deniedRefresh(t) {
+    const {fetchFleet, requests, grid, timers, cards} = dashboard(t);
+    const initial = fetchFleet();
+    requests.shift().resolve(Response.json({mode: "live", devices: [{id: "peer", helper: live(15, 1)}]}));
+    await initial;
+    const refresh = fetchFleet();
+    requests.shift().resolve(Response.json(status === 503 ? {detail: "No authentication credentials configured"} : {}, {status}));
+    await refresh;
+    assert.doesNotMatch(grid.innerHTML, /data-device-id/);
+    assert.equal(cards.length, 0);
+    assert.equal(timers.size, 0);
+  });
+}
+
+test("a denied poll cancels a pending inventory and clears its menu", async function deniedPoll(t) {
+  const {fetchFleet, requests, timers, cards, responses, cmdState, openDeviceMenu} = dashboard(t);
+  const fleet = {mode: "live", devices: [{id: "peer", name: "Build", helper: live(15, 1)}]};
+  responses.push({peer: live(21, 2)});
+  const initial = fetchFleet();
+  requests.shift().resolve(Response.json(fleet));
+  await initial;
+  await setImmediate();
+  openDeviceMenu("peer");
+  const pending = fetchFleet();
+  const inventory = requests.shift();
+  const poll = [...timers].find(item => item.ms === 5000);
+  timers.delete(poll);
+  responses.push(Response.json({}, {status: 403}));
+  await poll.fn();
+  inventory.resolve(Response.json(fleet));
+  await pending;
+  assert.equal(cards.length, 0);
+  assert.equal(cmdState.open, false);
+  assert.equal(timers.size, 0);
+});
+
+test("a LAN fallback has one card with current actions and the original helper", async function linkedLan(t) {
+  const {fetchFleet, requests, grid, cards, retry, responses} = dashboard(t);
+  const peer = {id: "peer", lan_id: "box", name: "Build", status_label: "Direct",
+    ip: "192.0.2.1", helper: live(51, 1, "app:1")};
+  const lan = {id: "box", name: "Build LAN", lan_device: true, status: "not_joined",
+    status_label: "Not joined", wol_eligible: true};
+  async function show(request, data) {
+    requests.shift().resolve(Response.json({mode: "live", ...data}));
+    await request;
+    await setImmediate();
+    assert.equal(grid.innerHTML.match(/data-device-id=/g)?.length, 1);
+  }
+  responses.push({peer: peer.helper});
+  await show(fetchFleet(), {devices: [peer]});
+  const fallback = {tailnet: "unavailable", discovery_pending: true, devices: [lan],
+    retained_helpers: {peer: {...peer.helper, state: "offline"}}};
+  for (const delay of [0, 5000]) {
+    await show(delay ? retry(delay) : fetchFleet(), fallback);
+    assert.match(grid.innerHTML, /data-wol="box"/);
+    assert.doesNotMatch(grid.innerHTML, /Direct|Copy SSH/);
+    assert.match(cards[0].values.innerHTML, /51%/);
+    assert.equal(cards[0].note.textContent, "Helper offline");
+  }
+  const rotated = {state: "offline", series: "app:2"};
+  await show(retry(10000), {...fallback, retained_helpers: {peer: rotated}});
+  assert.doesNotMatch(cards[0].values.innerHTML, /51%/);
+  responses.push({peer: live(81, 2, "app:2")});
+  await show(retry(20000), {devices: [{...peer, helper: rotated}]});
+  assert.match(cards[0].values.innerHTML, /81%/);
+});
+
+test("open Options follow the inventory and close on retention", async function currentMenu(t) {
+  const {fetchFleet, requests, cmdState, openDeviceMenu, elements} = dashboard(t);
+  const peer = {id: "peer", name: "Build", status_label: "Direct", ip: "192.0.2.1",
+    wol_eligible: true, helper: live(51, 1)};
+  async function show(fleet) {
+    const request = fetchFleet();
+    requests.shift().resolve(Response.json({mode: "live", ...fleet}));
+    await request;
+  }
+  await show({devices: [peer]});
+  openDeviceMenu("peer");
+  const header = elements.get("cmd-device-sub");
+  const list = elements.get("cmd-list");
+  assert.match(header.innerHTML, /Direct/);
+  assert.match(list.innerHTML, /Copy SSH/);
+  await show({devices: [{...peer, status_label: "Offline", ip: "", wol_eligible: false}]});
+  assert.match(header.innerHTML, /Offline/);
+  assert.doesNotMatch(list.innerHTML, /Wake|Copy SSH/);
+  await show({devices: [], tailnet: "unavailable", retained_helpers: {peer: peer.helper}});
+  assert.equal(cmdState.open, false);
+  assert.equal(cmdState.filtered.length, 0);
+});
+
+// Model focusability in a collapsed group and replacement of the actual DOM nodes.
+function focusGrid(grid, elements) {
+  let card;
+  const query = grid.querySelectorAll.bind(grid);
+  grid.contains = el => !!card && (el === card || el === card.qr);
+  grid.querySelectorAll = selector => selector === "[data-device-id]" ? [card] : query(selector);
+  Object.defineProperty(grid, "innerHTML", {set(html) {
+    if (grid.contains(document.activeElement)) document.activeElement = null;
+    const group = html.includes('class="other-grid"') ?
+      {hidden: html.includes('class="other-grid" hidden'), closest: () => null} : null;
+    if (group) elements.set("other-nodes-toggle", {addEventListener() {}, setAttribute() {}});
+    function focus() { if (!group?.hidden) document.activeElement = this; }
+    card = {
+      dataset: {deviceId: "peer"}, addEventListener() {}, focus, matches: () => false,
+      closest: selector => selector === ".other-grid" ? group : card,
+      querySelector: selector => selector === ".hw-qr" ? card.qr : null,
+      classList: {contains: () => false},
+    };
+    if (html.includes("hw-qr")) card.qr = {
+      dataset: {}, closest: selector => selector === ".hw-qr" ? card.qr : card,
+      focus, matches: selector => selector === ".hw-qr",
+    };
+  }});
+  return () => card;
+}
+
+test("Primary Linux stays visible through uncertain config and regrouping", async function visibleTier(t) {
+  const {fetchFleet, requests, grid, elements, retry, fleetDevices} = dashboard(t);
+  const card = focusGrid(grid, elements);
+  async function show(request, tier, helpers_pending = false) {
+    requests.shift().resolve(Response.json({mode: "live", helpers_pending, devices: [{id: "peer", os: "Linux", tier}]}));
+    await request;
+  }
+  await show(fetchFleet(), "primary");
+  card().qr.focus();
+  await show(fetchFleet(), "other", true);
+  assert.equal(document.activeElement, card().qr);
+  assert.equal(fleetDevices()[0].tier, "primary");
+  await show(retry(5000), "other");
+  assert.equal(document.activeElement, card().qr);
+  assert.equal(fleetDevices()[0].tier, "other");
+});
+
+for (const retained of [false, true]) {
+  test("closing QR after redraw focuses the current " + (retained ? "card" : "button"), async function qrReturn(t) {
+    const {fetchFleet, requests, grid, elements, openDeviceQR} = dashboard(t);
+    const card = focusGrid(grid, elements);
+    const peer = {id: "peer", name: "Build", helper: live(31, 1)};
+    const initial = fetchFleet();
+    requests.shift().resolve(Response.json({mode: "live", devices: [peer]}));
+    await initial;
+    globalThis.location = {origin: "https://example.test"};
+    t.after(() => { delete globalThis.location; });
+    const dialog = Object.assign(new EventTarget(), {
+      setAttribute() {}, remove() {}, showModal() { document.activeElement = this; },
+      querySelector: () => ({setAttribute() {}, append() {}, addEventListener() {}}),
+    });
+    document.createElement = tag => tag === "dialog" ? dialog : {};
+    document.body = {append() {}};
+    const old = card().qr;
+    old.focus();
+    openDeviceQR({target: old, stopPropagation() {}});
+    const refresh = fetchFleet();
+    requests.shift().resolve(Response.json({mode: "live", devices: retained ? [] : [peer],
+      retained_helpers: retained ? {peer: peer.helper} : undefined}));
+    await refresh;
+    assert.equal(document.activeElement, dialog);
+    assert.notEqual(card().qr, old);
+    document.activeElement = document.body;
+    dialog.dispatchEvent(new Event("close"));
+    assert.equal(document.activeElement, retained ? card() : card().qr);
+  });
+}

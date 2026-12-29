@@ -7,7 +7,7 @@ import re
 import time
 from typing import Any
 
-from nodehq.devices import Generation, device_inventory, load_wol_allowlist, local_devices as _local_config
+from nodehq.devices import DeviceSnapshot, device_inventory, load_wol_allowlist, local_devices as _local_config
 from nodehq.services.tailscale import read_status
 from nodehq.services.windows_telemetry import get_windows_telemetry
 
@@ -39,32 +39,32 @@ def _json_env(name: str) -> Any:
         return None
 
 
-def _aliases() -> dict[str, str]:
+def _aliases(config: dict[str, Any]) -> dict[str, str]:
     """Friendly display names keyed by hostname (case-insensitive)."""
     aliases: dict[str, str] = {}
-    for source in (_local_config().get("aliases"), _json_env("NODEHQ_ALIASES")):
+    for source in (config.get("aliases"), _json_env("NODEHQ_ALIASES")):
         if isinstance(source, dict):
             aliases.update({str(k).strip().lower(): str(v).strip() for k, v in source.items() if str(v).strip()})
     return aliases
 
 
-def _icons() -> dict[str, str]:
-    icons = _local_config().get("icons")
+def _icons(config: dict[str, Any]) -> dict[str, str]:
+    icons = config.get("icons")
     if not isinstance(icons, dict):
         return {}
     return {str(k).strip().lower(): str(v).strip() for k, v in icons.items() if str(v).strip()}
 
 
-def _primary_markers() -> tuple[str, ...]:
-    markers = _local_config().get("primary")
+def _primary_markers(config: dict[str, Any]) -> tuple[str, ...]:
+    markers = config.get("primary")
     if not isinstance(markers, list):
         return ()
     return tuple(str(m).strip().lower() for m in markers if str(m).strip())
 
 
-def _lan_devices(config: dict[str, Any] | None) -> list[dict[str, Any]]:
+def _lan_devices(config: dict[str, Any]) -> list[dict[str, Any]]:
     """Optional non-Tailscale LAN devices to show as 'Not joined' until a matching host joins."""
-    raw = (config or {}).get("lan_devices")
+    raw = config.get("lan_devices")
     if not isinstance(raw, list):
         return []
     out: list[dict[str, Any]] = []
@@ -111,10 +111,12 @@ def _lookup(mapping: dict[str, str], *keys: str) -> str | None:
 
 def friendly_peer_name(hostname: str, os_name: str, dns_name: str = "") -> str:
     """Display name for a tailnet peer: local alias first, then generic cleanup."""
+    alias = _lookup(_aliases(_local_config()), hostname, dns_name, (dns_name or "").split(".")[0])
+    return alias or _default_peer_name(hostname, os_name, dns_name)
+
+
+def _default_peer_name(hostname: str, os_name: str, dns_name: str) -> str:
     dns_short = (dns_name or "").split(".")[0]
-    alias = _lookup(_aliases(), hostname, dns_name, dns_short)
-    if alias:
-        return alias
     low_host = (hostname or "").strip().lower()
     os_low = (os_name or "").lower()
     blob = low_host + " " + dns_short.strip().lower()
@@ -131,13 +133,13 @@ def friendly_peer_name(hostname: str, os_name: str, dns_name: str = "") -> str:
     return hostname
 
 
-def _tier_for(device: dict) -> str:
+def _tier_for(device: dict, primary: tuple[str, ...]) -> str:
     blob = f"{device.get('id', '')} {device.get('name', '')} {device.get('hostname', '')} {device.get('os', '')}".lower()
     if device.get("is_self") or device.get("lan_device"):
         return "primary"
     if "shared-to-user" in blob or "shared device" in blob:
         return "other"
-    if any(m in blob for m in _primary_markers()):
+    if any(m in blob for m in primary):
         return "primary"
     os_low = str(device.get("os") or "").lower()
     if any(m in os_low for m in ("macos", "windows", "ios", "ipados")):
@@ -147,9 +149,9 @@ def _tier_for(device: dict) -> str:
     return "other"
 
 
-def assign_tiers(devices: list[dict], demo: bool = False) -> list[dict]:
+def assign_tiers(devices: list[dict], demo: bool = False, *, primary: tuple[str, ...] = ()) -> list[dict]:
     for d in devices:
-        d["tier"] = "primary" if demo else _tier_for(d)
+        d["tier"] = "primary" if demo else _tier_for(d, primary)
         if demo and d.get("tier_demo"):
             d["tier"] = d.pop("tier_demo")
         d.pop("tier_demo", None)
@@ -157,12 +159,9 @@ def assign_tiers(devices: list[dict], demo: bool = False) -> list[dict]:
     return devices
 
 
-def wol_allowlist_ids(allowlist: tuple[tuple[str, str], ...] | None = None) -> set[str]:
-    return set(load_wol_allowlist() if allowlist is None else dict(allowlist))
-
-
-def _apply_live_wol(devices: list[dict[str, Any]], allowlist: tuple[tuple[str, str], ...] | None) -> None:
-    allowed = wol_allowlist_ids(allowlist)
+def _apply_live_wol(devices: list[dict[str, Any]], allowlist: tuple[tuple[str, str], ...] | None,
+                    config: dict[str, Any]) -> None:
+    allowed = load_wol_allowlist(config) if allowlist is None else dict(allowlist)
     for d in devices:
         candidates = [str(d.get("id") or ""), str(d.get("lan_id") or "")]
         match = next((c for c in candidates if c and c in allowed), None)
@@ -352,9 +351,6 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
 
 
 def _pick_device_image(name: str, os_name: str, dns_name: str = "") -> str:
-    custom = _lookup(_icons(), name, dns_name, (dns_name or "").split(".")[0])
-    if custom:
-        return _icon_path(custom)
     low = f"{name} {dns_name} {os_name}".lower()
     if "shared-to-user" in low or "shared device" in low:
         return DEVICE_DIR + ICON_FILES["shared"]
@@ -387,14 +383,16 @@ def parse_tailscale_status(
     Optional LAN devices from devices.local.json are auto-linked when a matching
     hostname joins Tailscale, and shown as "Not joined" until then.
     """
-    config, _ = device_inventory()
-    return _parse_status(raw_json, config, now, wol_allowlist)
+    return _parse_status(raw_json, device_inventory(), now, wol_allowlist)
 
 
-def _parse_status(raw_json: dict[str, Any], config: dict[str, Any] | None, now: float | None,
+def _parse_status(raw_json: dict[str, Any], snapshot: DeviceSnapshot | None, now: float | None,
                   wol_allowlist: tuple[tuple[str, str], ...] | None) -> dict[str, Any]:
     t = now if now is not None else time.time()
     devices: list[dict[str, Any]] = []
+    config = snapshot.config if snapshot else {}
+    aliases = _aliases(config)
+    icons = _icons(config)
     lan_devices = _lan_devices(config)
     linked_lan: set[str] = set()
 
@@ -414,18 +412,15 @@ def _parse_status(raw_json: dict[str, Any], config: dict[str, Any] | None, now: 
         if lan:
             linked_lan.add(lan["id"])
 
-        display_name = lan["name"] if lan else friendly_peer_name(host, os_name, dns_name)
-        if lan:
-            alias = _lookup(_aliases(), host, dns_name, dns_name.split(".")[0])
-            display_name = alias or lan["name"]
+        keys = host, dns_name, dns_name.split(".")[0]
+        display_name = _lookup(aliases, *keys) or (lan["name"] if lan else _default_peer_name(host, os_name, dns_name))
         role = lan["subtitle"] if lan else ("Local Tailscale Host" if is_self else "Tailnet Peer")
         status_label = "This host" if is_self else status.title()
         if not is_self and online and transport != "UNKNOWN":
             status_label = f"DERP {relay}" if relay else "Direct"
         actions = ["local-ai", "terminal", "files", "screen"] if is_self else ["copy-ssh"]
-        image = _pick_device_image(host, os_name, dns_name)
-        if lan and not _lookup(_icons(), host, dns_name, dns_name.split(".")[0]):
-            image = _icon_path(lan["icon"])
+        icon = _lookup(icons, *keys) or (lan["icon"] if lan else None)
+        image = _icon_path(icon) if icon else _pick_device_image(host, os_name, dns_name)
 
         device = {
             "id": str(node.get("ID") or host).lower(),
@@ -467,8 +462,8 @@ def _parse_status(raw_json: dict[str, Any], config: dict[str, Any] | None, now: 
         if lan["id"] not in linked_lan:
             devices.append(_lan_placeholder(lan, demo=False))
 
-    _apply_live_wol(devices, wol_allowlist)
-    assign_tiers(devices, demo=False)
+    _apply_live_wol(devices, wol_allowlist, config)
+    assign_tiers(devices, primary=_primary_markers(config))
 
     summary = {
         "total": len(devices),
@@ -481,7 +476,7 @@ def _parse_status(raw_json: dict[str, Any], config: dict[str, Any] | None, now: 
 
     return {
         "mode": "live",
-        **({"helpers_pending": True} if config is None else {}),
+        **({"helpers_pending": True} if snapshot is None else {}),
         "tailnet": magic_suffix or "local-tailnet",
         "notice": "" if peers else "No peers found. Check that your other devices have joined this tailnet.",
         "updated_at": round(t, 2),
@@ -492,25 +487,25 @@ def _parse_status(raw_json: dict[str, Any], config: dict[str, Any] | None, now: 
 
 def get_fleet_status(
     demo: bool = False, windows_hostname: str = "Windows PC", *, wol_allowlist: tuple[tuple[str, str], ...] | None = None,
-) -> tuple[dict[str, Any], Generation | None]:
-    """Keep the configuration generation separate from the public fleet payload."""
+) -> tuple[dict[str, Any], DeviceSnapshot | None]:
+    """Keep the private configuration separate from the public fleet payload."""
     if demo:
         data = _demo_fleet()
         assign_tiers(data["devices"], demo=True)
         return data, None
 
     status = read_status()
-    config, generation = device_inventory()
+    snapshot = device_inventory()
     if status is not None:
-        return _parse_status(status, config, None, wol_allowlist), generation
+        return _parse_status(status, snapshot, None, wol_allowlist), snapshot
 
     # Live mode never falls back to simulated demo devices.
-    devices = [_lan_placeholder(lan, demo=False) for lan in _lan_devices(config)]
-    _apply_live_wol(devices, wol_allowlist)
-    assign_tiers(devices, demo=False)
+    config = snapshot.config if snapshot else {}
+    devices = [_lan_placeholder(lan) for lan in _lan_devices(config)]
+    _apply_live_wol(devices, wol_allowlist, config)
     return {
         "mode": "live",
-        **({"helpers_pending": True} if config is None else {}),
+        **({"helpers_pending": True} if snapshot is None else {}),
         "tailnet": "unavailable",
         "updated_at": round(time.time(), 2),
         "notice": "Tailscale unavailable on this host — no live fleet data",
@@ -522,4 +517,4 @@ def get_fleet_status(
             "not_joined": len(devices),
         },
         "devices": devices,
-    }, generation
+    }, snapshot

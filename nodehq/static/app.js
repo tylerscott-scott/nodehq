@@ -2,7 +2,7 @@ import { initClipboard } from "./clipboard.js";
 import { liveDeviceSlug, showDeviceQR } from "./qr.js";
 import { initTransfers } from "./transfers.js";
 import { Sha256 } from "./sha256.js";
-import { helperStats, startStatsRequest, watchHelpers } from "./helper-stats.js";
+import { helperStats, pauseHelpers, readFleetResponse, startStatsRequest, watchHelpers } from "./helper-stats.js";
 
 const state = {
   activeTab: "connections",
@@ -55,12 +55,9 @@ function setRequestError(path, message) {
   syncDemoUI();
 }
 
-async function apiFetch(url, options, isCurrent = () => true) {
+async function apiFetch(url, options) {
   const path = url.split("?")[0];
-  const core = path === "/api/meta" || path === "/api/fleet";
-  function report(message) {
-    if (isCurrent()) setRequestError(path, message);
-  }
+  const report = message => setRequestError(path, message);
   try {
     const res = await fetch(url, options);
     if ((path === "/api/screen/snapshot" || path === "/api/screen/input") &&
@@ -70,7 +67,7 @@ async function apiFetch(url, options, isCurrent = () => true) {
     } else if (path === "/api/local-ai/speedtest" && res.status === 503) {
       // The throughput test reports an unavailable model server inline.
       report("");
-    } else if (!res.ok && (core || res.status === 401 || res.status === 403 || res.status >= 500)) {
+    } else if (!res.ok && (path === "/api/meta" || res.status === 401 || res.status === 403 || res.status >= 500)) {
       const body = await res.clone().json().catch(() => ({}));
       const auth = res.status === 401 || res.status === 403;
       const setup = res.status === 503 && body.detail === "No authentication credentials configured";
@@ -309,6 +306,12 @@ function libraryCard(d, starred) {
   );
 }
 
+// A LAN placeholder still owns its current actions even when the reading
+// belongs to a retained Tailscale pairing.
+function retainedOnly(d) {
+  return d.retained && d.status !== "not_joined";
+}
+
 function liveCard(d, starred) {
   const m = metricBits(d);
   const dotCls = dotClassFor(d.status);
@@ -322,10 +325,10 @@ function liveCard(d, starred) {
     '<div><span>Storage</span><strong>' + escapeHtml(m.disk) + "</strong></div>" + network + ping;
   return (
     '<article class="glass-card hw-card hw-live" data-device-id="' + escapeHtml(d.id) + '"' +
-    (d.retained ? ' data-retained="true"' : "") + '>' +
+    (retainedOnly(d) ? ' data-retained="true"' : "") + '>' +
     '<div class="hw-card-top">' +
     '<span class="hw-status-pill"><span class="status-dot ' + dotCls + '"></span><span>' + escapeHtml(d.status_label || d.status) + "</span></span>" +
-    (d.retained ? "" : '<span class="hw-top-actions">' + qrButton(d) + starButton(d, starred) + "</span>") +
+    (retainedOnly(d) ? "" : '<span class="hw-top-actions">' + qrButton(d) + starButton(d, starred) + "</span>") +
     "</div>" +
     '<div class="hw-live-head">' +
     '<img class="hw-img hw-img-sm" src="' + escapeHtml(safeUrl(d.image, "/static/devices/mini-pc.png")) + '" alt="" />' +
@@ -336,7 +339,7 @@ function liveCard(d, starred) {
       ? '<div class="hw-metrics helper-baseline" aria-hidden="true">' + baseline + '</div>' +
         '<div class="hw-metrics helper-panel">' + helperStats(d.helper) + network + (d.latency_ms == null ? "" : ping) + '</div>'
       : '<div class="hw-metrics">' + baseline + '</div>') +
-    (d.retained ? "" : actionButtons(d)) +
+    (retainedOnly(d) ? "" : actionButtons(d)) +
     "</article>"
   );
 }
@@ -379,20 +382,46 @@ function focusDeviceFromHash() {
   if (state.activeTab !== "connections") switchTab("connections");
   const card = [...document.querySelectorAll("[data-device-id]")].find((el) => el.dataset.deviceId === String(device.id));
   if (!card) return;
-  const hiddenGroup = card.closest(".other-grid");
-  if (hiddenGroup?.hidden) {
-    otherNodesOpen = true; // Keep this deep link open without changing the saved preference.
-    hiddenGroup.hidden = false;
-    const toggle = document.getElementById("other-nodes-toggle");
-    toggle?.setAttribute("aria-expanded", "true");
-    hiddenGroup.closest(".other-nodes")?.classList.add("open");
-  }
+  revealCard(card);
   document.querySelectorAll(".device-deeplink").forEach((el) => el.classList.remove("device-deeplink"));
   card.classList.add("device-deeplink");
   if (!card.hasAttribute("tabindex")) card.setAttribute("tabindex", "-1");
   card.scrollIntoView({ block: "center", behavior: "smooth" });
   card.focus({ preventScroll: true });
   handledDeviceHash = location.hash;
+}
+
+function revealCard(card) {
+  const group = card.closest?.(".other-grid");
+  if (!group?.hidden) return;
+  otherNodesOpen = true; // Temporary expansion leaves the saved preference alone.
+  group.hidden = false;
+  qs("other-nodes-toggle")?.setAttribute("aria-expanded", "true");
+  group.closest(".other-nodes")?.classList.add("open");
+}
+
+function focusFleetDevice(id, action, linked = false) {
+  if (state.activeTab !== "connections") return;
+  const card = [...qs("fleet-grid").querySelectorAll("[data-device-id]")].find(el => el.dataset.deviceId === id);
+  if (!card) return qs("refresh-btn").focus();
+  revealCard(card);
+  const target = action && card.querySelector(action);
+  if (target) {
+    target.focus();
+    if (document.activeElement === target) return;
+  }
+  if (linked) card.classList.add("device-deeplink");
+  card.tabIndex = -1;
+  card.focus();
+}
+
+function openDeviceQR(event) {
+  const trigger = event.target.closest(".hw-qr");
+  if (!trigger) return;
+  event.stopPropagation();
+  const id = trigger.closest("[data-device-id]").dataset.deviceId;
+  const device = findFleetDevice(id);
+  if (device) showDeviceQR(device, state, () => focusFleetDevice(id, ".hw-qr"));
 }
 
 function fleetFocus(grid) {
@@ -405,15 +434,7 @@ function fleetFocus(grid) {
     '[data-jump="terminal"]', '[data-jump="files"]'].find(selector => active.matches(selector));
   if (!action && !active.dataset.deviceId) return;
   const linked = active.dataset.deviceId && active.classList.contains("device-deeplink");
-  return () => {
-    const card = [...grid.querySelectorAll("[data-device-id]")].find(el => el.dataset.deviceId === id);
-    if (!card) return;
-    const target = action && card.querySelector(action);
-    if (target) return target.focus({preventScroll: true});
-    if (linked) card.classList.add("device-deeplink");
-    card.tabIndex = -1;
-    card.focus({preventScroll: true});
-  };
+  return () => focusFleetDevice(id, action, linked);
 }
 
 function renderFleet(data, started) {
@@ -431,6 +452,8 @@ function renderFleet(data, started) {
       wolBtn.dataset.wolId = win.wol_id || win.id;
     } else {
       wolBtn.classList.add("hidden");
+      delete wolBtn.dataset.wolId;
+      wolBtn.textContent = "Wake device (WoL)";
     }
   }
   qs("side-tailnet-meta").textContent = selfDev ? selfDev.ip + " · " + selfDev.status : "No host data";
@@ -443,7 +466,7 @@ function renderFleet(data, started) {
   });
 
   const stars = readStars();
-  const devices = (data.devices || []).filter(d => !d.retained || (view === "live" && d.helper));
+  const devices = (data.devices || []).filter(d => !retainedOnly(d) || (view === "live" && d.helper));
   const starred = (d) => stars.includes(d.id);
   const primary = devices.filter((d) => d.tier !== "other" || starred(d));
   const other = devices.filter((d) => d.tier === "other" && !starred(d));
@@ -467,8 +490,9 @@ function renderFleet(data, started) {
   }
   const restoreFocus = fleetFocus(grid);
   grid.innerHTML = html;
-  watchHelpers(grid, data, recoverFleet, started);
+  watchHelpers(grid, data, recoverFleet, started, denyFleetAccess);
   restoreFocus?.();
+  refreshOpenMenu();
   grid.querySelectorAll("[data-copy-ssh]").forEach((btn) => {
     btn.addEventListener("click", () => copySSH(findFleetDevice(btn.dataset.copySsh)));
   });
@@ -524,8 +548,7 @@ function retryFleet() {
 }
 
 function recoverFleet(changes) {
-  if (!fleetRequest) return fetchFleet(true);
-  fleetRequest.recovering = true;
+  if (!fleetRequest) return fetchFleet();
   if (changes) fleetRequest.changes = changes;
   return fleetRequest.promise;
 }
@@ -542,10 +565,10 @@ function conflictsWithPoll(fleet, changes) {
   return false;
 }
 
-function fetchFleet(recovering = false) {
+function fetchFleet() {
   clearTimeout(fleetRetry);
   fleetRequest?.controller.abort();
-  const request = {controller: new AbortController(), recovering: recovering || fleetRequest?.recovering};
+  const request = {controller: new AbortController()};
   fleetRequest = request;
   request.promise = loadFleet(request).finally(() => {
     if (fleetRequest === request) fleetRequest = null;
@@ -555,39 +578,52 @@ function fetchFleet(recovering = false) {
 
 async function loadFleet(request) {
   const started = startStatsRequest();
-  const isCurrent = () => request === fleetRequest;
   const {signal} = request.controller;
   const deadline = setTimeout(() => request.controller.abort(), 12000);
   // Bound body consumption too, even if the reader ignores cancellation.
   const cancelled = new Promise((_, reject) => {
     signal.addEventListener("abort", () => reject(signal.reason), {once: true});
   });
+  let fleet;
   try {
-    const response = apiFetch(apiUrl("/api/fleet"), {signal}, () => isCurrent() && !signal.aborted);
-    const res = await Promise.race([response, cancelled]);
-    if (res.ok) {
-      const fleet = await Promise.race([res.json(), cancelled]);
-      if (!isCurrent()) return;
-      // Only an overlapping inventory can predate a change confirmed by the poll.
-      if (fleet.mode === "live" && conflictsWithPoll(fleet, request.changes)) return fetchFleet(true);
-      if (fleet.mode === "live" && lastFleet?.mode === "live") retainOfflineCards(fleet, lastFleet);
-      if (fleet.helpers_pending || fleet.discovery_pending) retryFleet();
-      else retryDelay = 0;
-      renderFleet(fleet, started);
-      return;
-    }
-    if (isCurrent() && (res.status === 401 || res.status === 403)) {
-      retryDelay = 0;
-      request.recovering = false;
-    }
+    const response = fetch(apiUrl("/api/fleet"), {signal}).then(res => readFleetResponse(res, signal, denyFleetAccess));
+    fleet = await Promise.race([response, cancelled]);
   } catch {
-    if (!isCurrent()) return;
-    if (!requestErrors.has("/api/fleet")) setRequestError("/api/fleet", "Invalid fleet response. Reload to reconnect.");
+    // Network errors, timeouts and invalid JSON all use the same retry path.
   } finally {
     clearTimeout(deadline);
   }
-  if (!isCurrent()) return;
-  if (request.recovering || retryDelay) return retryFleet();
+  if (request !== fleetRequest) return;
+  if (["live", "demo"].includes(fleet?.mode) && Array.isArray(fleet.devices) && fleet.devices.every(d => d?.id)) {
+    // Only an overlapping inventory can predate a change confirmed by the poll.
+    if (fleet.mode === "live" && conflictsWithPoll(fleet, request.changes)) return fetchFleet();
+    if (fleet.mode === "live" && lastFleet?.mode === "live") retainOfflineCards(fleet, lastFleet);
+    if (fleet.helpers_pending || fleet.discovery_pending) retryFleet();
+    else retryDelay = 0;
+    setRequestError("/api/fleet", "");
+    renderFleet(fleet, started);
+    return;
+  }
+  setRequestError("/api/fleet", "Fleet data unavailable. Retrying…");
+  // A poll may have succeeded while this request was stalled. Keep those
+  // exact readings and the current DOM, and let one inventory retry resume polling.
+  if (lastFleet?.mode === "live") {
+    pauseHelpers(lastFleet);
+  } else if (!lastFleet) {
+    renderFleet({devices: [], notice: "Fleet data unavailable."});
+  }
+  qs("side-tailnet-meta").textContent = "Disconnected";
+  retryFleet();
+}
+
+function denyFleetAccess(status) {
+  clearTimeout(fleetRetry);
+  retryDelay = 0;
+  fleetRequest?.controller.abort();
+  fleetRequest = null;
+  setRequestError("/api/fleet", status === 503 ? "Access unavailable (503). Run nodehq init on the host to configure access."
+    : "Access denied (" + status + "). Check your Tailscale account and access settings.");
+  document.querySelector(".qr-sheet[open]")?.close();
   renderFleet({devices: [], notice: "Fleet data unavailable."});
   qs("side-tailnet-meta").textContent = "Disconnected";
 }
@@ -596,19 +632,32 @@ function retainOfflineCards(fleet, previous) {
   if (!fleet.helpers_pending && !fleet.retained_helpers) return;
   const devices = new Map(fleet.devices.map(d => [d.id, d]));
   const retained = new Map(Object.entries(fleet.retained_helpers || {}));
-  for (const {id, name, role, image, tier, helper} of previous.devices) {
-    if (!helper) continue;
+  for (const {id, lan_id, name, role, image, tier, helper} of previous.devices) {
     const current = devices.get(id);
     if (current) {
-      if (fleet.helpers_pending) current.helper = {...helper, state: "offline"};
+      if (fleet.helpers_pending) {
+        current.tier = tier;
+        current.lan_id ??= lan_id;
+        if (helper) current.helper = {...helper, state: "offline"};
+      }
+      continue;
+    }
+    // Only a confirmed pairing can survive discovery loss. A failed config
+    // read is inconclusive, so use the last known observation in that case.
+    const sample = fleet.helpers_pending ? helper : retained.get(id);
+    if (!helper || !sample) continue;
+    const offline = {...sample, state: "offline"};
+    const lan = devices.get(lan_id);
+    if (lan?.status === "not_joined") {
+      // Keep the stable ID for polls, focus and stars. Everything actionable
+      // (including the wake target) comes from the new LAN inventory.
+      if (!lan.helper) {
+        if (lan.wol_eligible) lan.wol_id ||= lan.id;
+        Object.assign(lan, {id, lan_id, retained: true, helper: offline});
+      }
     } else {
-      // An unreadable config can hide LAN devices even with discovery online.
-      // Otherwise use the server's still-paired series, even after rotation.
-      const sample = fleet.helpers_pending ? helper : retained.get(id);
-      if (sample) fleet.devices.push({
-        id, name, role, image, tier, retained: true, status: "offline", status_label: "Offline",
-        helper: {...sample, state: "offline"},
-      });
+      fleet.devices.push({id, lan_id, name, role, image, tier, retained: true,
+        status: "offline", status_label: "Offline", helper: offline});
     }
   }
 }
@@ -1792,6 +1841,7 @@ function setDeviceMenuHeader(d) {
   if (!head) return;
   if (!d) {
     head.classList.add("hidden");
+    for (const id of ["cmd-device-name", "cmd-device-sub", "cmd-device-meta"]) qs(id).textContent = "";
     qs("cmd-sheet").classList.remove("device-scoped");
     if (title) title.textContent = "NodeHQ Quick Actions";
     qs("cmd-filter-input").placeholder = "Search devices, views, or actions...";
@@ -1812,6 +1862,7 @@ function setDeviceMenuHeader(d) {
 
 function openDeviceMenu(deviceId) {
   const d = findFleetDevice(deviceId);
+  if (d && retainedOnly(d)) return;
   if (!d) { openCmdPalette(); return; }
   cmdState.deviceId = d.id;
   cmdState.open = true;
@@ -1821,6 +1872,23 @@ function openDeviceMenu(deviceId) {
   renderCmdList();
   qs("cmd-modal").classList.remove("hidden");
   focusCmdInput();
+}
+
+function refreshOpenMenu() {
+  if (!cmdState.open) return;
+  const id = cmdState.deviceId;
+  if (id) {
+    const device = findFleetDevice(id);
+    if (!device || retainedOnly(device)) {
+      closeCmdPalette();
+      focusFleetDevice(id, "[data-menu-device]");
+      return;
+    }
+    setDeviceMenuHeader(device);
+  }
+  const focused = qs("cmd-list").contains(document.activeElement);
+  renderCmdList();
+  if (focused) qs("cmd-filter-input").focus();
 }
 
 function focusCmdInput() {
@@ -1877,6 +1945,10 @@ function openCmdPalette() {
 
 function closeCmdPalette() {
   cmdState.open = false;
+  cmdState.filtered = [];
+  cmdState.deviceId = null;
+  qs("cmd-list").innerHTML = "";
+  setDeviceMenuHeader(null);
   qs("cmd-modal").classList.add("hidden");
 }
 
@@ -1941,13 +2013,7 @@ async function init() {
   setInterval(updateClocks, 15000);
 
   document.querySelectorAll("[data-tab]").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
-  qs("fleet-grid").addEventListener("click", (e) => {
-    const trigger = e.target.closest(".hw-qr");
-    if (!trigger) return;
-    e.stopPropagation();
-    const device = findFleetDevice(trigger.closest("[data-device-id]").dataset.deviceId);
-    if (device) showDeviceQR(device, state);
-  });
+  qs("fleet-grid").addEventListener("click", openDeviceQR);
   qs("demo-toggle").addEventListener("click", () => setDemoMode(!state.demo));
   qs("switch-to-demo-btn").addEventListener("click", () => setDemoMode(true));
 

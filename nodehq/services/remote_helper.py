@@ -17,7 +17,7 @@ from uuid import uuid4
 
 import h11
 
-from nodehq.devices import Generation, device_generation as _generation, devices_path, read_devices
+from nodehq.devices import DeviceSnapshot, Generation, device_generation as _generation, devices_path, read_devices
 from nodehq.helper import address, allowed, current_id, listed_ips, valid_token
 from nodehq.helper.metrics import valid_value
 from nodehq.services import fleet, tailscale
@@ -208,12 +208,16 @@ class HelperStats:
             return
         self._next_discovery = time.monotonic() + REDISCOVERY_INTERVAL
         discovery = self._discovery
-        inventory, generation = await asyncio.to_thread(fleet.get_fleet_status, wol_allowlist=())
-        if inventory["tailnet"] != "unavailable" and not inventory.get("helpers_pending"):
-            await self.attach(inventory["devices"], discovery=discovery, observed=generation)
+        try:
+            async with asyncio.timeout(POLL_DEADLINE):
+                inventory, snapshot = await asyncio.to_thread(fleet.get_fleet_status, wol_allowlist=())
+        except TimeoutError:
+            return
+        if inventory["tailnet"] != "unavailable" and snapshot is not None:
+            await self.attach(inventory["devices"], discovery=discovery, snapshot=snapshot)
 
     async def attach(self, devices: list[dict[str, Any]], *, discovery_available: bool = True,
-                     discovery: object | None = None, observed: Generation | None = None) -> dict[str, Any]:
+                     discovery: object | None = None, snapshot: DeviceSnapshot | None = None) -> dict[str, Any]:
         """Attach readings and return the fleet's recovery metadata."""
         for device in devices:
             device.pop("helper", None)
@@ -232,12 +236,13 @@ class HelperStats:
             async with asyncio.timeout(ATTACH_TIMEOUT), self._config_lock:
                 # A completed validation can predate this inventory. Standalone
                 # callers without an inventory must take their own observation.
+                observed = snapshot.generation if snapshot else None
                 if observed is None and self._validation is not None and self._validation.done():
                     try:
                         observed = await asyncio.to_thread(_generation)
                     except (OSError, RuntimeError):
                         return {"helpers_pending": True}
-                entries, generation = await self._read(for_attachment=True)
+                entries, generation = await self._read(snapshot=snapshot)
                 if observed is not None and generation != observed:
                     return {"helpers_pending": True}
                 # Another discovery may have started while waiting for the lock or disk.
@@ -252,26 +257,17 @@ class HelperStats:
         # devices or authorize a poll, which always reads the config again.
         return {"helpers_pending": True}
 
-    async def _read(self, *, for_attachment: bool = False) -> tuple[dict[str, Pair | None], Generation | None]:
-        # Dispatch never waits for or consumes background display work.
-        if not for_attachment:
-            result = await asyncio.to_thread(self._load)
-            # A later successful read takes precedence over a deferred check.
-            if (result[1] is not None and self._reading and self._reading.done()
-                    and not self._reading.cancelled() and self._reading.result() != result):
-                self._reading = None
-                if self._validation:
-                    self._validation.cancel()
-                    await asyncio.gather(self._validation, return_exceptions=True)
-                    self._validation = None
-            return result
+    async def _read(self, *, snapshot: DeviceSnapshot | None) -> tuple[dict[str, Pair | None], Generation | None]:
+        """Only the display path can reuse an unfinished check."""
         # A timeout can interrupt either step. Reuse the same validation
         # until it finishes, even when stat itself exceeds ATTACH_TIMEOUT.
         if self._reading is not None and not self._reading.cancelled():
             entries, generation = await asyncio.shield(self._reading)
             if generation is not None:
                 if self._validation is None or self._validation.cancelled():
-                    self._validation = asyncio.create_task(asyncio.to_thread(_generation))
+                    self._validation = asyncio.create_task(
+                        asyncio.wait_for(asyncio.to_thread(_generation), AUTH_TIMEOUT)
+                    )
                 try:
                     current = await asyncio.shield(self._validation)
                 except (OSError, RuntimeError):
@@ -279,15 +275,27 @@ class HelperStats:
                 self._validation = self._reading = None
                 if generation == current:
                     return entries, generation
-        self._reading = asyncio.create_task(asyncio.to_thread(self._load))
+        # A slow display check may span responses, but cannot own the slot forever.
+        self._reading = asyncio.create_task(self._display_read(snapshot))
         result = await asyncio.shield(self._reading)
         self._reading = None
         return result
 
-    def _load(self) -> tuple[dict[str, Pair | None], Generation | None]:
+    async def _display_read(self, snapshot: DeviceSnapshot | None) -> tuple[dict[str, Pair | None], Generation | None]:
         try:
-            generation = _generation()
-            entries = self._config()
+            async with asyncio.timeout(AUTH_TIMEOUT):
+                return await asyncio.to_thread(self._load, snapshot)
+        except TimeoutError:
+            return {}, None
+
+    def _load(self, snapshot: DeviceSnapshot | None = None) -> tuple[dict[str, Pair | None], Generation | None]:
+        try:
+            if snapshot is None:
+                generation = _generation()
+                entries = self._config()
+            else:
+                generation = snapshot.generation
+                entries = self._pairings(generation.path, snapshot.config.get("helpers"))
             if generation == _generation():
                 return entries, generation
         except (OSError, RuntimeError, ValueError):
@@ -348,17 +356,16 @@ class HelperStats:
             config = read_devices(path).get("helpers")
         except (FileNotFoundError, NotADirectoryError):
             return {}
+        return self._pairings(path, config)
+
+    def _pairings(self, path: Path, config: Any) -> dict[str, Pair | None]:
         if not isinstance(config, dict) or not config:
             return {}
         roots = [root.resolve() for root in self.public_roots]
         resolved = path.resolve()
         if any(resolved.is_relative_to(root) for root in roots):
             return {}
-        # A slow root check may have outlived the preliminary pairing.
-        if roots:
-            config = read_devices(resolved).get("helpers")
-            if not isinstance(config, dict) or not config:
-                return {}
+        # _load checks the file generation again after resolving the roots.
         # Card lookup is case-insensitive. Keep the original opaque ID for
         # authorization and never pick between colliding configuration keys.
         entries: dict[str, Pair | None] = {}
@@ -368,11 +375,26 @@ class HelperStats:
         return entries
 
     async def _refresh(self) -> Generation | None:
-        async with self._config_lock:
-            entries, generation = await self._read()
-            if generation is not None:
+        # The worker only computes a result. On timeout release the lock and
+        # abandon that result, even if the filesystem call finishes much later.
+        try:
+            async with asyncio.timeout(AUTH_TIMEOUT), self._config_lock:
+                # Always read independently before a dispatch. A display
+                # result can neither authorize it nor reverse a newer change.
+                entries, generation = await asyncio.to_thread(self._load)
+                if generation is None:
+                    return None
+                pending = self._reading
+                if pending and pending.done() and not pending.cancelled() and pending.result() != (entries, generation):
+                    self._reading = None
+                    if self._validation:
+                        self._validation.cancel()
+                        await asyncio.gather(self._validation, return_exceptions=True)
+                        self._validation = None
                 self._apply(entries)
-            return generation
+                return generation
+        except TimeoutError:
+            return None
 
     async def _verify(self, remote: bool, connected: bool) -> Verification:
         if not remote:
@@ -385,6 +407,8 @@ class HelperStats:
                 async with asyncio.timeout(AUTH_TIMEOUT):
                     initial = await asyncio.to_thread(_current_addresses)
             generation = await self._refresh()
+            if generation is None:
+                return None, None, None
             async with asyncio.timeout(AUTH_TIMEOUT):
                 ownership = await asyncio.to_thread(_current_addresses)
                 if generation != await asyncio.to_thread(_generation):
@@ -475,7 +499,10 @@ class HelperStats:
 
     async def _poll_once(self) -> None:
         await self._rediscover()
-        await self._refresh()
+        if await self._refresh() is None:
+            for key, sample in self.samples.items():
+                self.samples[key] = {**sample, "state": "offline"}
+            return
         if not self.targets or time.monotonic() < self.next_poll:
             return
 

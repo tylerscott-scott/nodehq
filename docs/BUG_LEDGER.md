@@ -1,5 +1,20 @@
 # Bug ledger
 
+## 2026-12-29 · CC-382 · Live stats review round 10
+
+Local fixes for draft PR #30 on `cc7-nodehq-live-stats-helper`.
+
+| Symptom | Cause and fix | Regression |
+| --- | --- | --- |
+| One stalled configuration read stopped every later poll | The response deadline left the shared batch holding the lock. Bound the read and lock wait, discard late work and require fresh checks before connecting and writing. | `tests/test_remote_helper.py::test_poll_recovers_while_old_config_read_is_still_blocked` |
+| Slow storage delayed the whole fleet | Alias, icon and tier lookups checked file metadata per card. Use one private inventory snapshot for display, LAN matching, Wake targets and helper attachment. | `tests/test_fleet.py::test_one_config_snapshot_for_entire_fleet` |
+| An ordinary refresh failure erased the grid and stopped polling | Only recovery requests retried. Mark the latest readings offline in place and retry with a delay capped at 30 seconds. Access denials on either endpoint clear the fleet. | `tests/helper-stats.test.mjs::ordinaryRefresh`, `tests/helper-stats.test.mjs::deniedRefresh`, `tests/helper-stats.test.mjs::deniedPoll` |
+| Discovery loss showed two cards for one linked computer | The LAN placeholder and retained pairing had different IDs. Match the previous LAN ID and keep the stable pairing on the current LAN card. | `tests/helper-stats.test.mjs::linkedLan` |
+| Options still offered old actions on a read-only device | The menu outlived the inventory it used. Refresh its header and actions or close it when the device disappears or becomes read-only. | `tests/helper-stats.test.mjs::currentMenu` |
+| A focused Linux device disappeared into the collapsed Other group | An uncertain read replaced its configured tier. Keep the previous tier and reveal the focused card after a confirmed move. | `tests/helper-stats.test.mjs::visibleTier` |
+| Closing QR lost focus after an automatic redraw | The original button had been detached. Use the invoking device ID to focus its current button, card or the Refresh control. | `tests/helper-stats.test.mjs::qrReturn` |
+| A single unreadable file produced dozens of warnings | Each lookup retried the same failed read. Share the failure for the request and try the file again on the next inventory. | `tests/test_fleet.py::test_unreadable_config_warns_once_per_request` |
+
 ## 2026-12-28 · CC-382 · Live stats review round 9
 
 Local fixes for draft PR #30 on `cc7-nodehq-live-stats-helper`.
@@ -122,6 +137,9 @@ Local fixes on `cc7-nodehq-live-stats-helper`. No pull request opened.
 
 ## Lessons learned
 
+- Verify recovery while the old worker is still blocked. Check that releasing it cannot overwrite the newer result.
+- Count reads and warnings across the whole request. A cache hit may still perform filesystem work.
+- Resolve focus and actions from the current inventory, including controls outside the grid.
 - Test additions and removals in both response orders, including cards with no active metrics or actions.
 - Validate deferred work against the current request and respect navigation that happened while it waited.
 - Exercise shared recovery after the browser that saw the failure closes. Also test a second failure while recovery is in progress.

@@ -400,16 +400,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def api_fleet(demo: bool | None = Query(default=None)) -> dict[str, Any]:
         simulated = _is_demo(demo)
         discovery = None if simulated else helpers.begin_discovery()
-        fleet, generation = await asyncio.to_thread(
-            get_fleet_status,
-            demo=simulated,
-            windows_hostname=app.state.settings.windows_agent_hostname,
-            wol_allowlist=cfg.wol_allowlist,
-        )
-        if discovery is not None and not fleet.get("helpers_pending"):
+        try:
+            # Leave time for the client to handle a failure before its 12s deadline.
+            async with asyncio.timeout(10):
+                fleet, snapshot = await asyncio.to_thread(
+                    get_fleet_status,
+                    demo=simulated,
+                    windows_hostname=app.state.settings.windows_agent_hostname,
+                    wol_allowlist=cfg.wol_allowlist,
+                )
+        except TimeoutError:
+            raise HTTPException(status_code=503, detail="Fleet data unavailable") from None
+        if discovery is not None and snapshot is not None:
             fleet.update(await helpers.attach(
                 fleet["devices"], discovery_available=fleet.get("tailnet") != "unavailable",
-                discovery=discovery, observed=generation,
+                discovery=discovery, snapshot=snapshot,
             ))
         return fleet
 

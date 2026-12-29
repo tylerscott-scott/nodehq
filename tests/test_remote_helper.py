@@ -849,6 +849,52 @@ async def test_same_size_rotation_during_lookup(monkeypatch, tmp_path):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("stall", [1, 2, 3], ids=["inventory", "before-connect", "before-write"])
+async def test_poll_recovers_while_old_config_read_is_still_blocked(monkeypatch, stall):
+    config = _config(monkeypatch, ["peer"])
+    stats = remote.HelperStats()
+    devices = [{"id": "peer", "hostname": "box"}]
+    await stats.attach(devices)
+    previous = devices[0]["helper"]["series"]
+    original = stats._config
+    entered, release, finished = Event(), Event(), Event()
+    calls = 0
+
+    def read():
+        nonlocal calls
+        calls += 1
+        result = original()
+        if calls == stall:
+            entered.set()
+            release.wait(3)
+            finished.set()
+        return result
+
+    async def respond(host, request):
+        assert authorized(request, config["peer"]["token"])
+        return reply()
+
+    writes = network(monkeypatch, respond)
+    monkeypatch.setattr(stats, "_config", read)
+    monkeypatch.setattr(remote, "AUTH_TIMEOUT", 0.06)
+    monkeypatch.setattr(remote, "POLL_DEADLINE", 0.2)
+    try:
+        await stats.poll()
+        assert entered.is_set() and not writes
+        config["peer"]["token"] = secrets.token_urlsafe(32)
+        current = (await stats.poll())["peer"]
+        assert current["state"] == "live" and current["series"] != previous
+        assert not finished.is_set()
+        release.set()
+        assert await asyncio.to_thread(finished.wait, 1)
+        assert (await stats.poll())["peer"]["series"] == current["series"]
+        assert writes == ["127.0.0.1"]
+    finally:
+        release.set()
+        await stats.close()
+
+
+@pytest.mark.anyio
 async def test_slow_config_counts_toward_deadline_and_shutdown(monkeypatch):
     stats = remote.HelperStats()
     _config(monkeypatch, ["peer"])
