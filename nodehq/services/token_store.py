@@ -126,11 +126,11 @@ class TokenUsageStore:
     def ensure_demo_seed(self, now: float | None = None) -> None:
         """Seed realistic 24h demo token usage strictly under mode='demo'."""
         t = now if now is not None else time.time()
-        with self._lock:
-            count = self._conn.execute(
-                "SELECT COUNT(*) FROM token_events WHERE mode = 'demo'"
-            ).fetchone()[0]
-            if count > 0:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "DELETE FROM token_events WHERE mode = 'demo' AND ts < ?", (t - WINDOW_24H_SECONDS,)
+            )
+            if self._conn.execute("SELECT 1 FROM token_events WHERE mode = 'demo' LIMIT 1").fetchone():
                 return
             # 12 realistic coding/review sessions over the past 20 hours (~1.42M prompt, ~368k gen)
             samples = [
@@ -152,7 +152,6 @@ class TokenUsageStore:
                     "INSERT INTO token_events (mode, ts, prompt_delta, gen_delta) VALUES ('demo', ?, ?, ?)",
                     (t - hours_ago * 3600.0, p_tok, g_tok),
                 )
-            self._conn.commit()
 
     def get_24h_summary(
         self,

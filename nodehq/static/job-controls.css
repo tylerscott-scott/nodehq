@@ -109,6 +109,15 @@ body.theme-glacier #panel-terminal .term-output { background: #f8fbff; color: #0
   #stop-sheet { margin-bottom: max(16px, env(safe-area-inset-bottom)); }
 }
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  #panel-services .glass-card, #panel-services .sub-box,
+  #panel-local-ai .glass-card, #panel-local-ai .list-row,
+  #panel-local-ai .sub-box, #panel-local-ai .chart-wrap, #local-ai-chart,
+  #panel-terminal .glass-card, #panel-terminal .term-output {
+    background: var(--sheet-bg);
+    box-shadow: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
   #jobs-strip, #stop-sheet, .job-progress, .job-progress[data-state], .session-stop, .stop-actions button {
     background: #fff;
     border-color: currentColor;

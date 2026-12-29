@@ -117,7 +117,7 @@ def test_terminal_limits_and_live_key_allowlist(settings, monkeypatch, tmp_path)
 
     def tmux(args, **kwargs):
         argv.append(args)
-        stdout = {"list-sessions": "demo|1|1\n", "capture-pane": pane}.get(args[1], "")
+        stdout = {"list-sessions": "demo|1|1|$1|100|100\n", "capture-pane": pane}.get(args[1], "")
         return subprocess.CompletedProcess(args, 0, stdout=stdout)
 
     monkeypatch.setattr(subprocess, "run", tmux)

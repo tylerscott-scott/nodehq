@@ -9,7 +9,11 @@ function elapsed(seconds) {
 export function paintProgress(pill, job) {
   const status = job?.progress_state;
   pill.hidden = !["working", "stalled"].includes(status);
-  if (pill.hidden) return;
+  if (pill.hidden) {
+    pill.removeAttribute("title");
+    delete pill.dataset.state;
+    return;
+  }
   pill.className = "job-progress";
   const age = elapsed(job.idle_seconds);
   pill.dataset.state = status;
@@ -23,6 +27,42 @@ export function paintJobRows(container, jobs) {
   });
 }
 
+// Repeated timer ticks share a request. Only a newer authoritative update
+// (e.g. a mutation or socket acknowledgement) can supersede it.
+export function createPoll(load, render, timeout = 20000) {
+  let current = null;
+  function invalidate() {
+    current?.controller.abort();
+    current = null;
+  }
+  function refresh() {
+    if (current) return current.promise;
+    const request = { controller: new AbortController() };
+    current = request;
+    const timer = setTimeout(() => {
+      if (current === request) invalidate();
+    }, timeout);
+    request.promise = (async () => {
+      try {
+        const data = await load(request.controller.signal);
+        if (current === request && data != null) render(data);
+      } catch (error) {
+        // apiFetch reports connectivity failures. Retain the last good sample.
+        if (!request.controller.signal.aborted) console.error(error);
+      } finally {
+        clearTimeout(timer);
+        if (current === request) current = null;
+      }
+    })();
+    return request.promise;
+  }
+  return { refresh, invalidate };
+}
+
+export function sameSession(a, b) {
+  return !!a && !!b && a.name === b.name && a.session_id === b.session_id;
+}
+
 export function initJobControls({ state, apiFetch, apiUrl, showDeckToast, attach, detach }) {
   const list = byId("term-session-list");
   const sheet = byId("stop-sheet");
@@ -30,12 +70,12 @@ export function initJobControls({ state, apiFetch, apiUrl, showDeckToast, attach
   const confirm = byId("stop-confirm");
   const rows = new Map();
   let featured = null;
-  let revision = 0;
   let target = null;
   let stopping = false;
 
   function canStop(session) {
-    return state.liveTmux && !state.demo && !state.readOnly && session.mode === "tmux" && session.can_stop;
+    return state.liveTmux && !state.demo && !state.readOnly && session.mode === "tmux" &&
+      session.can_stop && /^\$[0-9]+$/.test(session.session_id);
   }
 
   function makeRow(name) {
@@ -44,7 +84,7 @@ export function initJobControls({ state, apiFetch, apiUrl, showDeckToast, attach
     const stop = row.querySelector(".session-stop");
     row.querySelector(".session-name").textContent = name;
     open.dataset.session = name;
-    open.addEventListener("click", () => attach(name));
+    open.addEventListener("click", () => attach(row.session));
     stop.setAttribute("aria-label", "Stop session " + name);
     stop.addEventListener("click", () => {
       if (stopping || !canStop(row.session)) return;
@@ -59,7 +99,8 @@ export function initJobControls({ state, apiFetch, apiUrl, showDeckToast, attach
   }
 
   function render(sessions) {
-    ++revision;
+    const selected = state.activeSession || state.requestedSession;
+    if (state.liveTmux && selected && !sessions.some(s => sameSession(s, selected))) detach();
     const names = new Set(sessions.map(s => s.name));
     for (const [name, row] of rows) {
       if (names.has(name)) continue;
@@ -71,7 +112,8 @@ export function initJobControls({ state, apiFetch, apiUrl, showDeckToast, attach
       row.session = session;
       const open = row.querySelector(".session-btn");
       const stop = row.querySelector(".session-stop");
-      const active = session.name === state.activeSession;
+      open.disabled = state.liveTmux && !session.session_id;
+      const active = sameSession(session, state.activeSession);
       open.classList.toggle("active", active);
       open.setAttribute("aria-pressed", String(active));
       row.querySelector(".session-windows").textContent = session.windows + "w";
@@ -81,27 +123,38 @@ export function initJobControls({ state, apiFetch, apiUrl, showDeckToast, attach
     }
     // Highlight a stalled session first. The full list stays in Terminal.
     featured = sessions.find(s => s.progress_state === "stalled") ||
-      sessions.find(s => s.name === state.activeSession) || sessions[0];
+      sessions.find(s => sameSession(s, state.activeSession)) || sessions[0];
     byId("job-coding-text").textContent = featured?.progress_state ? featured.name : "Open terminal";
     paintProgress(byId("job-coding").querySelector(".job-progress"), featured);
   }
 
-  async function refresh() {
-    if (!state.liveTmux && !state.demo) return;
-    const request = ++revision;
-    try {
-      const response = await apiFetch(apiUrl("/api/terminal/sessions"));
-      if (!response.ok) return;
-      const data = await response.json();
-      if (revision === request) render(data.sessions);
-    } catch {
-      // apiFetch reports connectivity errors. Preserve the last known list.
+  const poll = createPoll(async signal => {
+    const response = await apiFetch(apiUrl("/api/terminal/sessions"), { signal });
+    if (!response.ok) return;
+    const data = await response.json();
+    if (Array.isArray(data.sessions)) return data.sessions;
+  }, render);
+
+  function refresh() {
+    if (state.liveTmux || state.demo) return poll.refresh();
+  }
+
+  function replaceSessions(sessions) {
+    poll.invalidate();
+    render(sessions);
+  }
+
+  function clearSelection() {
+    for (const row of rows.values()) {
+      const open = row.querySelector(".session-btn");
+      open.classList.remove("active");
+      open.setAttribute("aria-pressed", "false");
     }
   }
 
   byId("job-coding").addEventListener("click", () => {
-    if (featured && (state.demo || featured.can_stop) && featured.name !== state.activeSession) {
-      attach(featured.name);
+    if (featured && (state.demo || featured.can_stop) && !sameSession(featured, state.activeSession)) {
+      attach(featured);
     }
   });
   cancel.addEventListener("click", () => sheet.close());
@@ -109,41 +162,49 @@ export function initJobControls({ state, apiFetch, apiUrl, showDeckToast, attach
   sheet.addEventListener("close", () => { if (!sheet.open) target = null; });
   confirm.addEventListener("click", async () => {
     if (!sheet.open || stopping || !target || !canStop(target)) return;
-    const { name, session_id } = target;
+    const selected = target;
+    const { name, session_id } = selected;
     stopping = cancel.disabled = confirm.disabled = true;
     confirm.textContent = "Stopping…";
     sheet.setAttribute("aria-busy", "true");
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
     let message = "Couldn’t confirm the stop. Check the session list.";
     try {
       const path = "/api/terminal/sessions/" + encodeURIComponent(name) + "/stop";
       const url = new URL(apiUrl(path), location.origin);
-      if (session_id) url.searchParams.set("session_id", session_id);
-      const response = await apiFetch(url.pathname + url.search, { method: "POST" });
+      url.searchParams.set("session_id", session_id);
+      const response = await apiFetch(url.pathname + url.search, { method: "POST", signal: controller.signal });
       const result = await response.json();
-      if (response.ok && result.ok && result.stopped && result.session === name) {
+      const stopped = response.ok && result.ok && result.stopped && result.session === name;
+      if (stopped) {
         message = "Stopped session ‘" + name + "’.";
-        detach(name);
-        const latest = Array.from(rows.values(), row => row.session);
-        render(latest.filter(s => s.name !== name || s.session_id !== session_id));
       } else if (response.status === 404) {
         message = "That session is no longer available.";
-        detach(name);
       } else if (response.status === 403) {
         message = "You don’t have permission to stop this session.";
+      }
+      if (response.status === 404 || stopped) {
+        const latest = Array.from(rows.values(), row => row.session);
+        replaceSessions(latest.filter(s => !sameSession(s, selected)));
       }
     } catch {
       // A lost response does not tell us whether tmux stopped the session.
     } finally {
+      clearTimeout(timer);
       stopping = cancel.disabled = confirm.disabled = false;
       confirm.textContent = "Stop Session";
       sheet.removeAttribute("aria-busy");
       sheet.close();
       showDeckToast(message);
+      // Even a failed POST may have succeeded on the server. A GET that
+      // started before it cannot settle that question.
+      poll.invalidate();
       await refresh();
       if (state.activeTab === "terminal" && document.activeElement === document.body) {
         (list.querySelector(".session-btn") || byId("new-session-name")).focus();
       }
     }
   });
-  return { render, refresh };
+  return { replaceSessions, refresh, clearSelection };
 }

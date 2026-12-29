@@ -85,8 +85,8 @@ def test_hosted_demo_is_public_read_only_and_sanitized(settings) -> None:
     assert meta["read_only"] is True
     fleet = client.get("/api/fleet", headers=headers).json()
     names = [d["name"] for d in fleet["devices"]]
-    assert names[:3] == ["Mac Studio", "Workstation PC", "iPhone 17 Pro"] or set(names) >= {
-        "Mac Studio", "Workstation PC", "iPhone 17 Pro", "Alienware R7"
+    assert set(names) >= {
+        "Mac Studio", "Workstation PC", "iPhone 17 Pro", "Alienware PC"
     }
     blob = str(fleet)
     assert "100.64.10." in blob
@@ -96,6 +96,8 @@ def test_hosted_demo_is_public_read_only_and_sanitized(settings) -> None:
     assert {e["name"] for e in files["entries"]} == {"Welcome.txt", "Fleet-notes.txt"}
     preview = client.get("/api/files/preview", params={"path": "Welcome.txt"}, headers=headers).json()
     assert "in memory only" in preview["content"]
+    notes = client.get("/api/files/preview", params={"path": "Fleet-notes.txt"}, headers=headers).json()
+    assert "Alienware PC" in notes["content"]
     for method, path in (
         ("post", "/api/clipboard"),
         ("post", "/api/files/upload/init"),

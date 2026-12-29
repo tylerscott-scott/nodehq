@@ -1,5 +1,6 @@
 """Progress metadata shared by the job strip and its detail views."""
 
+import threading
 from datetime import datetime, timezone
 from typing import Any
 
@@ -20,29 +21,59 @@ class InferenceProgress:
 
     def __init__(self, threshold: int) -> None:
         self.threshold = threshold
-        self._previous: dict[int | None, tuple[tuple, float]] = {}
+        self._lock = threading.Lock()
+        self._observed_at = float("-inf")
+        self._model: str | None = None
+        self._last: float | None = None
+        self._counters: tuple[float | None, ...] = (None, None)
+        self._slots: dict[int, tuple[float | None, float]] = {}
 
-    def observe(self, slots: list[dict[str, Any]], generating: bool, model: str,
-                counters: tuple[float | None, float | None], now: float) -> dict[str, Any]:
-        current: dict[int | None, tuple[tuple, float]] = {}
+    def observe(self, slots: list[dict[str, Any]], generating: bool | None, model: str,
+                counters: tuple[float | None, float | None], now: float,
+                *, started_at: float | None = None) -> dict[str, Any]:
+        with self._lock:
+            # An older request can finish after a newer one (including an idle
+            # observation). It must not change baselines or restart a job.
+            if now < self._observed_at or (started_at is not None and started_at < self._observed_at):
+                return {}
+            self._observed_at = now
+            if generating is None:
+                # A missing /slots and /metrics sample is not evidence of idle.
+                return {}
+            if not generating or model != self._model:
+                self._model = model
+                self._last = None
+                self._counters = (None, None)
+                self._slots.clear()
+            if not generating:
+                return {}
 
-        def sample(key: int | None, marker: tuple) -> dict[str, Any]:
-            old, last = self._previous.get(key, ((), now))
-            if marker != old:
-                last = now
-            current[key] = (marker, last)
-            return progress(last, now, self.threshold)
+            # Global metrics are evidence for the aggregate only. A missing
+            # reading is not zero, and a restored baseline is not growth.
+            if self._last is None or any(
+                old is not None and new is not None and new > old
+                for old, new in zip(self._counters, counters)
+            ):
+                self._last = now
+            self._counters = tuple(
+                new if new is not None and new >= 0 else old
+                for old, new in zip(self._counters, counters)
+            )
 
-        for slot in slots:
-            if slot["state"] == "generating":
-                # Never use the poll timestamp or cached throughput as a heartbeat.
+            current = {}
+            for slot in slots:
+                if slot["state"] != "generating":
+                    continue
+                key = slot["id"]
+                previous, last = self._slots.get(key, (None, now))
                 tokens = slot["tokens_used"]
-                marker = (model, tokens, counters if tokens is None else None)
-                slot.update(sample(slot["id"], marker))
-        summary = {}
-        if generating:
-            # Aggregate activity includes changes in any slot, regardless of order.
-            marker = (model, counters, frozenset((key, last) for key, (_, last) in current.items()))
-            summary = sample(None, marker)
-        self._previous = current
-        return summary
+                if tokens is None or tokens < 0:
+                    tokens = previous
+                elif previous is not None and tokens > previous:
+                    self._last = last = now
+                current[key] = (tokens, last)
+                slot.update(progress(last, now, self.threshold))
+            # A metrics-only poll has no information about individual slots.
+            if slots:
+                self._slots = current
+            return progress(self._last, now, self.threshold)

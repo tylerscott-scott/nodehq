@@ -195,7 +195,7 @@ async function verifyDemo(BASE_URL) {
   assert.ok(await page.locator("#mode-dot.dot-amber").count());
   assert.ok(await page.locator("#tailnet-dot.dot-amber").count());
   assert.ok(title.includes("NodeHQ"), `Expected NodeHQ title, got ${title}`);
-  assert.ok((await page.textContent("#fleet-grid")).includes("Alienware R7"));
+  assert.ok((await page.textContent("#fleet-grid")).includes("Alienware PC"));
   assert.ok((await page.textContent("#fleet-grid")).includes("Mac Studio"));
   assert.ok((await page.textContent("#fleet-grid")).includes("Workstation PC"));
   assert.ok((await page.textContent("#fleet-grid")).includes("iPhone 17 Pro"));
@@ -439,8 +439,11 @@ async function verifyDemo(BASE_URL) {
   await page.route("**/api/meta", route => route.fulfill({ json: {
     demo_mode: false, terminal_mode: "tmux", local_ai_configured: false, screen_control_enabled: false
   } }));
+  const sessions = [{ name: "example", session_id: "$4", mode: "tmux", can_stop: true, windows: 1 }];
+  await page.route("**/api/terminal/sessions?*", route => route.fulfill({ json: { sessions } }));
   await page.routeWebSocket("**/ws/terminal?*", ws => {
-    ws.send(JSON.stringify({ type: "attached", session: "example", mode: "tmux", host: "localhost" }));
+    ws.send(JSON.stringify({ type: "attached", session: "example", session_id: "$4", sessions,
+      mode: "tmux", host: "localhost" }));
     for (const lines of [["immediate"], ["immediate", "late-output-marker"]]) {
       ws.send(JSON.stringify({ type: "snapshot", session: "example", lines }));
     }
@@ -481,6 +484,7 @@ async function verifyDemo(BASE_URL) {
   await page.click("#tab-btn-screen");
   await page.waitForFunction(() => document.querySelector("#connection-message").textContent.includes("Forbidden identity"));
   await page.click("#tab-btn-terminal");
+  await page.click('.session-btn[data-session="example"]');
   await page.waitForFunction(() => document.querySelector("#term-mode-badge").textContent === "TMUX");
   await page.waitForFunction(() => document.querySelector("#term-output").textContent.includes("late-output-marker"));
   assert.equal(await page.textContent("#term-output"), "immediate\nlate-output-marker");

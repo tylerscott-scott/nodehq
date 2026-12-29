@@ -1,9 +1,11 @@
 """Session controls never reach a real tmux server in these tests."""
 
+import colorsys
 from dataclasses import replace
 from datetime import datetime, timezone
 import json
 import os
+import re
 import subprocess
 from unittest.mock import Mock
 from urllib.parse import quote
@@ -44,6 +46,7 @@ def live(settings, tmux, tmp_path):
 
 
 def stop(client, name="build_1", **kwargs):
+    kwargs.setdefault("params", {"session_id": "$3"})
     return client.post(f"{SESSIONS}/{quote(name, safe='')}/stop", headers=HEADERS, **kwargs)
 
 
@@ -64,12 +67,86 @@ def test_one_exact_session_only_and_private_audit(live, tmux):
     assert response.json() == {"ok": True, "session": "build_1", "stopped": True}
     listing, kill = tmux.call_args_list
     assert listing.args[0][:3] == ["tmux", "list-sessions", "-F"]
-    assert kill.args[0] == ["tmux", "kill-session", "-t", "=build_1"]
+    assert kill.args[0] == ["tmux", "kill-session", "-t", "$3"]
     assert all(call.kwargs["shell"] is False and call.kwargs["timeout"] == 2 for call in (listing, kill))
     audit = live.app.state.settings.audit_log.read_text()
     event = json.loads(audit)
     assert (event["event"], event["result"], event["actor"]) == ("tmux.stop", "ok", "operator")
     assert "build_1" not in audit and live.app.state.settings.api_token not in audit
+
+
+def test_replacement_between_listing_and_kill_is_untouched(live, tmux):
+    sessions = {"$3": "build_1"}
+
+    def replace_before_kill(argv, **kwargs):
+        if argv[1] == "list-sessions":
+            sessions.clear()
+            sessions["$9"] = "build_1"
+            return result(LISTING)
+        assert argv[1:] == ["kill-session", "-t", "$3"]
+        return result(code=1, error="can't find session: $3")
+
+    tmux.side_effect = replace_before_kill
+    assert stop(live).status_code == 404
+    assert tmux.call_count == 2 and sessions == {"$9": "build_1"}
+
+
+def test_stop_requires_valid_client_and_listed_ids(live, tmux):
+    for params in ({}, {"session_id": ""}, {"session_id": "=build_1"}):
+        assert stop(live, params=params).status_code == 400
+    tmux.assert_not_called()
+    for listing in ("build_1|1|0\n", LISTING.replace("$3", ""), LISTING.replace("$3", "build*")):
+        tmux.return_value = result(listing)
+        assert not live.get(SESSIONS, headers=HEADERS).json()["sessions"][0]["can_stop"]
+        assert stop(live).status_code == 404
+    assert all(call.args[0][1] == "list-sessions" for call in tmux.call_args_list)
+
+
+@pytest.mark.parametrize("failure", [
+    FileNotFoundError("private-path"), subprocess.TimeoutExpired("private-path", 2),
+    result(code=1, error="private-path"), result("malformed listing"),
+])
+def test_failed_listing_is_unavailable_not_empty(live, tmux, failure):
+    tmux.side_effect = [failure, result(code=1, error="no server running on private-path")]
+    response = live.get(SESSIONS, headers=HEADERS)
+    assert response.status_code == 503 and "private-path" not in response.text
+    assert live.get(SESSIONS, headers=HEADERS).json()["sessions"] == []
+
+
+def test_explicit_create_keeps_the_id_returned_by_tmux(live, tmux):
+    tmux.side_effect = [result("$3\n"), result(LISTING.replace("$3", "$9"))]
+    response = live.post(SESSIONS, headers=HEADERS, json={"name": "build_1"})
+    assert response.is_success
+    assert response.json()["session"]["session_id"] == "$3"
+    assert response.json()["sessions"][0]["session_id"] == "$9"
+    assert tmux.call_args_list[0].args[0][1:] == [
+        "new-session", "-d", "-P", "-F", "#{session_id}", "-s", "build_1",
+    ]
+
+
+def test_live_reconnect_never_creates_or_attaches_replacement(live, tmux):
+    for name in ("gone", "build_1"):
+        with live.websocket_connect(f"ws://localhost/ws/terminal?session={name}&session_id=$9",
+                                    headers=HEADERS) as socket:
+            assert socket.receive_json()["type"] == "error"
+    assert [call.args[0][1] for call in tmux.call_args_list] == ["list-sessions"] * 2
+
+
+def test_live_pane_and_key_use_attached_identity(live, tmux):
+    tmux.side_effect = [result(LISTING), result("Building"), result(LISTING), result(LISTING), result()]
+    with live.websocket_connect("ws://localhost/ws/terminal?session=build_1&session_id=$3",
+                                headers=HEADERS) as socket:
+        assert socket.receive_json()["session_id"] == "$3"
+    assert tmux.call_args_list[1].args[0][1:4] == ["capture-pane", "-t", "$3:"]
+    response = live.post("/api/terminal/key", headers=HEADERS,
+                         json={"session": "build_1", "session_id": "$3", "key": "C-c"})
+    assert response.is_success
+    assert tmux.call_args.args[0][1:] == ["send-keys", "-t", "$3:", "C-c"]
+    tmux.side_effect = [result(LISTING.replace("$3", "$9"))]
+    response = live.post("/api/terminal/key", headers=HEADERS,
+                         json={"session": "build_1", "session_id": "$3", "key": "C-c"})
+    assert response.status_code == 400
+    assert tmux.call_args.args[0][1] == "list-sessions"
 
 
 def test_missing_prefix_or_replaced_session_does_not_kill(live, tmux):
@@ -114,7 +191,12 @@ def test_demo_progress_and_stop_are_isolated(settings, tmux, forced, hosted):
     cfg = replace(settings, demo_mode=forced, hosted_demo=hosted, terminal_mode="tmux",
                   tailscale_allowed_users=("operator",), job_stall_seconds=1800)
     params = {"demo": int(not forced)}
-    with TestClient(create_app(cfg), base_url="http://localhost", headers=HEADERS) as client:
+    app = create_app(cfg)
+    if not forced:
+        app.state.token_store.record_delta("live", 20, 3)
+        before = cfg.fleet_db_path.read_bytes()
+    with TestClient(app, base_url="http://localhost", headers=HEADERS,
+                    client=("127.0.0.1", 1234)) as client:
         rows = client.get(SESSIONS, params=params).json()["sessions"]
         assert {s["progress_state"] for s in rows} == {"working", "stalled"}
         assert all(not s["can_stop"] and s["mode"] == "demo" for s in rows)
@@ -124,8 +206,40 @@ def test_demo_progress_and_stop_are_isolated(settings, tmux, forced, hosted):
             s["name"] for s in rows
         ]
         assert client.get("/api/services", params=params).json()["blender"]["progress_state"] == "working"
-        assert client.get("/api/local-ai", params=params).json()["progress_state"] == "working"
+        snapshot = client.get("/api/local-ai", params=params).json()
+        assert snapshot["progress_state"] == "working"
+        summary = client.get("/api/local-ai/tokens-24h", params=params).json()
+        assert summary == snapshot["token_usage_24h"] and summary["samples_24h"] > 12
+        if forced:
+            assert not cfg.fleet_db_path.exists()
+        else:
+            assert cfg.fleet_db_path.read_bytes() == before
+            assert app.state.token_store.get_24h_summary("demo")["samples_24h"] == 0
     tmux.assert_not_called()
+
+
+@pytest.mark.parametrize("exists", [False, True])
+def test_local_demo_does_not_create_or_chmod_audit(settings, tmp_path, exists):
+    path = tmp_path / "private" / "audit.jsonl"
+    if exists:
+        path.parent.mkdir()
+        path.write_text("untouched")
+        path.chmod(0o640)
+    with TestClient(create_app(replace(settings, demo_mode=True, audit_log=path))):
+        pass
+    if exists:
+        assert path.read_text() == "untouched" and path.stat().st_mode & 0o777 == 0o640
+    else:
+        assert not path.parent.exists()
+
+
+def test_demo_events_expire_in_memory():
+    service = LocalAITelemetryService("")
+    for day in range(3):
+        summary = service.get_demo_snapshot(now=100000 + day * 90000)["token_usage_24h"]
+        assert summary["samples_24h"] == 13
+        store = service.demo_token_store
+        assert store._conn.execute("SELECT COUNT(*) FROM token_events").fetchone() == (13,)
 
 
 def test_session_progress_uses_most_recent_window_without_reading_output(tmux, monkeypatch):
@@ -219,8 +333,40 @@ def test_inference_without_slots_uses_token_counters():
         return service.build_live_snapshot({}, {}, None, metrics, host_telemetry={}, now=now)
 
     assert sample(10, 42)["idle_seconds"] == 0
+    unknown = service.build_live_snapshot({}, {}, None, "", host_telemetry={}, now=11)
+    assert "progress_state" not in unknown
     assert sample(12, 42)["progress_state"] == "stalled"
     assert sample(13, 43)["progress_state"] == "working"
+
+
+def test_global_growth_cannot_refresh_unmeasured_slots():
+    service = LocalAITelemetryService("", job_stall_seconds=5)
+    slots = [{"id": i, "is_processing": True} for i in (1, 2)]
+    for now in (10, 16):
+        metrics = f"llamacpp:predicted_tokens_total {now}\n"
+        snap = service.build_live_snapshot({}, {}, slots, metrics, host_telemetry={}, now=now)
+    assert snap["progress_state"] == "working"
+    assert [s["idle_seconds"] for s in snap["slots"]["items"]] == [6, 6]
+
+
+def test_missing_restored_and_out_of_order_inference_counters():
+    service = LocalAITelemetryService("", job_stall_seconds=5)
+
+    def sample(now, tokens, count, **kwargs):
+        metrics = "" if count is None else f"llamacpp:predicted_tokens_total {count}\n"
+        slots = [{"id": 7, "is_processing": True, "n_past": tokens}]
+        snap = service.build_live_snapshot({}, {}, slots, metrics, host_telemetry={}, now=now, **kwargs)
+        return snap.get("idle_seconds"), snap["slots"]["items"][0].get("idle_seconds")
+
+    assert sample(10, 12, 54) == (0, 0)
+    assert sample(15, None, None) == (5, 5)
+    assert sample(16, 12, 54) == (6, 6)
+    sample(14, 2, 1)
+    sample(17, 3, 2, metrics_started_at=13)
+    assert sample(18, 12, 54) == (8, 8)
+    assert sample(19, 13, 55) == (0, 0)
+    assert sample(20, 0, 0) == (1, 1)
+    assert sample(21, 1, 1) == (0, 0)
 
 
 def test_stop_and_progress_ui_contract():
@@ -231,7 +377,18 @@ def test_stop_and_progress_ui_contract():
     assert 'from "./job-controls.js"' in (STATIC_DIR / "app.js").read_text()
     assert '<dialog id="stop-sheet" aria-labelledby="stop-title"' in page
     assert 'id="stop-cancel" autofocus' in page and "Stop Session" in page
-    assert "Running commands inside it will end." in page
+    assert "Commands in unshared windows may stop. Unsaved work may be lost." in page
     assert "sheet.showModal()" in script and "encodeURIComponent(name)" in script
     assert "Still working" in script and "Stalled" in script
     assert "prefers-reduced-transparency" in css and "prefers-reduced-motion" in css
+
+
+@pytest.mark.parametrize("asset", ["styles.css", "job-controls.css", "app.js"])
+def test_dashboard_palette_excludes_orange_and_purple(asset):
+    source = (STATIC_DIR / asset).read_text()
+    for color in re.findall(r"#[0-9a-fA-F]{6}|rgba?\(\d+,\s*\d+,\s*\d+", source):
+        rgb = bytes.fromhex(color[1:]) if color.startswith("#") else map(int, re.findall(r"\d+", color))
+        hue, saturation, _ = colorsys.rgb_to_hsv(*(channel / 255 for channel in rgb))
+        degrees = hue * 360
+        if saturation > 0.05:
+            assert not (8 < degrees < 65 or 235 < degrees < 345), color
