@@ -108,6 +108,111 @@ async function apiFetch(url, options) {
   }
 }
 
+function fmtBytes(b) {
+  if (b < 1024) return b + " B";
+  if (b < 1024 * 1024) return (b / 1024).toFixed(1) + " KB";
+  return (b / (1024 * 1024)).toFixed(1) + " MB";
+}
+
+function apiUrl(path) {
+  const sep = path.includes("?") ? "&" : "?";
+  return path + sep + "demo=" + (state.demo ? "1" : "0");
+}
+
+function updateClocks() {
+  const s = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+  if (qs("top-clock")) qs("top-clock").textContent = s;
+}
+
+function syncDemoUI() {
+  const btn = qs("demo-toggle");
+  const disconnected = state.demo === null || requestErrors.has("/api/fleet") ||
+    [...requestErrors.values()].some(message => message.startsWith("Access denied"));
+  const active = lastFleet?.tailnet && lastFleet.tailnet !== "unavailable" &&
+    lastFleet.devices?.some(device => device.is_self && device.status === "online");
+  const dot = disconnected ? "dot-gray" : state.demo ? "dot-amber" : active ? "dot-green" : "dot-gray";
+  const label = disconnected ? "Disconnected" : state.readOnly ? "Read-only demo" : state.demo ? "Demo" : "Live";
+  const detail = disconnected ? "Disconnected" : state.readOnly ? "Public read-only sample fleet" : state.demo ? "Simulated tailnet" :
+    active ? "Tailscale active" : "Tailscale unavailable";
+  btn.disabled = state.demo === null || state.serverDemo;
+  btn.title = btn.disabled ? detail : detail + " · Switch Demo / Live";
+  btn.setAttribute("aria-pressed", String(state.demo === true));
+  qs("mode-label").textContent = label;
+  qs("mode-dot").className = qs("tailnet-dot").className = "status-dot " + dot;
+  qs("tailnet-dot").parentElement.title = detail;
+}
+
+
+function chartPalette() {
+  if (document.body.classList.contains("theme-glacier")) {
+    return {
+      line: "#0066D6",
+      fill: "#007AFF",
+      dotStroke: "#ffffff",
+      grid: "rgba(11,27,51,0.12)",
+      axis: "#334155",
+      waiting: "#334155",
+      baseline: "#0369A1",
+      baselineText: "#075985",
+      direct: "#0066D6",
+      relay: "#0284C7",
+      labelBg: "rgba(255,255,255,0.92)",
+      labelText: "#0B1B33",
+      unlinked: "rgba(11,27,51,0.35)",
+      nodeFill: "rgba(255,255,255,0.88)",
+      nodeText: "#0B1B33",
+      nodeSub: "#334155",
+      online: "#10B981",
+      idle: "#a65a00",
+      offline: "#64748B",
+    };
+  }
+  return {
+    line: "#6ee7b7",
+    fill: "#6ee7b7",
+    dotStroke: "#1b1428",
+    grid: "rgba(255,255,255,0.12)",
+    axis: "rgba(255,255,255,0.55)",
+    waiting: "rgba(255,255,255,0.6)",
+    baseline: "#8bd1ff",
+    baselineText: "#c5e4ff",
+    direct: "#6ee7b7",
+    relay: "#8bd1ff",
+    labelBg: "rgba(16,12,28,0.82)",
+    labelText: "#fff",
+    unlinked: "rgba(255,255,255,0.25)",
+    nodeFill: "rgba(255,255,255,0.14)",
+    nodeText: "#fff",
+    nodeSub: "rgba(255,255,255,0.65)",
+    online: "#4ade80",
+    idle: "#fbbf24",
+    offline: "#9ca3af",
+  };
+}
+
+let chartResizeTimer = null;
+window.addEventListener("resize", () => {
+  clearTimeout(chartResizeTimer);
+  chartResizeTimer = setTimeout(() => {
+    if (state.lastLocalAI) {
+      const perf = state.lastLocalAI.performance || {};
+      renderHistoryChart(state.lastLocalAI.history || [], perf.baseline_tps);
+    }
+  }, 120);
+});
+
+function cycleTheme() {
+  document.body.classList.remove(state.themes[state.themeIdx]);
+  state.themeIdx = (state.themeIdx + 1) % state.themes.length;
+  document.body.classList.add(state.themes[state.themeIdx]);
+  if (state.lastLocalAI) {
+    renderMintSpark(qs("side-spark-gen"), state.lastLocalAI.history || []);
+    const perf = state.lastLocalAI.performance || {};
+    renderHistoryChart(state.lastLocalAI.history || [], perf.baseline_tps);
+  }
+  if (state.activeTab === "constellation" && state.lastTopology) renderTopology(state.lastTopology);
+}
+
 let syncClipboardVisibility;
 let syncTransfersMode;
 
