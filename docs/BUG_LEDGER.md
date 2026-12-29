@@ -1,5 +1,15 @@
 # Bug ledger
 
+## 2026-12-28 · CC-390 · Update tracking review round 3
+
+Local fixes on `cc390-update-tracking` against `f6254d9`.
+
+| Symptom | Cause and fix | Regression |
+| --- | --- | --- |
+| A pending response erased a live reading and badge | Treat a missing timestamp as zero when ordering samples within a pairing. | `tests/helper-stats.test.mjs::delayedPending`, `tests/updates-panel.test.mjs::pendingBadge` |
+| An older poll blocked details for a replacement or recovered helper | Compare request start order before rejecting a conflicting pairing or state. | `tests/updates-panel.test.mjs::earlierPollBadge`, `tests/updates-panel.test.mjs::badgePairing` |
+| Dashboard retry tests failed during rendering | The harness removed the badge import. Supply the real renderer in the dashboard context. | `tests/helper-stats.test.mjs::retryFleet`, `tests/helper-stats.test.mjs::retryDiscovery` |
+
 ## 2026-12-28 · CC-390 · Update tracking review round 2
 
 Local fixes on `cc390-update-tracking` against `a2f1292`.

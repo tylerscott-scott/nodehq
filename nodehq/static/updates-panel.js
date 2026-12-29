@@ -181,10 +181,10 @@ export async function showUpdates(device, apiUrl) {
     if (request.signal.aborted) return;
     if (!target || targets.get(device.id) !== target) throw new Error();
     const sample = info.helper ?? {state: "unpaired"};
-    // A concurrent poll may have discovered a new pairing or an outage.
+    // Only a poll started after this request can supersede its pairing or state.
     // A matching live sample can still provide details and shorten expiry.
     const latest = target.observation;
-    if (latest !== initial && (latest.helper.series !== sample.series
+    if (latest !== initial && latest.order > started.order && (latest.helper.series !== sample.series
         || latest.helper.state !== "live" || sample.state !== "live")) throw new Error();
     if (!applyBadge(target, sample, info.update_count, started)) throw new Error();
     body.replaceChildren(readings(info));

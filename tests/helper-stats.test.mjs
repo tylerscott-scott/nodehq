@@ -4,6 +4,7 @@ import test from "node:test";
 import {setImmediate} from "node:timers/promises";
 import {runInNewContext} from "node:vm";
 import {helperStats, startStatsRequest, watchHelpers} from "../nodehq/static/helper-stats.js";
+import {showUpdateBadges} from "../nodehq/static/updates-panel.js";
 
 const live = (cpu_pct, timestamp, series = "first") =>
   ({state: "live", cpu_pct, timestamp, series, fresh_ms: 20000});
@@ -94,7 +95,7 @@ function dashboard(t) {
     .replace(/^import .*$/gm, "").replace(/\ninit\(\);\s*$/, "");
   const requests = [];
   const fetchFleet = runInNewContext(source + "\nstate.demo = false; fetchFleet;", {
-    document, window, helperStats, startStatsRequest, setTimeout, clearTimeout,
+    document, window, helperStats, showUpdateBadges, startStatsRequest, setTimeout, clearTimeout,
     watchHelpers(grid, fleet, ...args) {
       paint(fleet.devices);
       watchHelpers(grid, fleet, ...args);

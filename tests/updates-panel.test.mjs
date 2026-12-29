@@ -45,9 +45,9 @@ function fixture(t) {
     showUpdateBadges(grid, [device]);
     watchHelpers(grid, {mode: "live", devices: [device]}, undefined, started);
   }
-  function poll(sample) {
+  function poll(sample, started = startStatsRequest()) {
     device.helper = sample;
-    refreshHelperBadge(device, startStatsRequest());
+    refreshHelperBadge(device, started);
   }
   let respond;
   t.mock.method(globalThis, "fetch", () => new Promise(resolve => { respond = resolve; }));
@@ -108,6 +108,46 @@ test("a fleet replacement preserves newer detail and its original timer", async 
   f.count(1);
   f.render(live(13, 5));
   f.count(1);
+});
+
+test("a live badge outranks pending in the same series in either order", function pendingBadge(t) {
+  const f = fixture(t);
+  f.render(live(100, 6));
+  const started = startStatsRequest();
+  const pending = {state: "pending", series: "second"};
+  f.poll(pending);
+  f.count(1);
+  f.poll(live(5, 2, 4000, "second"), started);
+  f.count(2);
+  const [expire] = f.timers.keys();
+  f.poll({...pending});
+  f.count(2);
+  assert.deepEqual([...f.timers.keys()], [expire]);
+});
+
+test("an earlier poll cannot block replacement or recovery details", async function earlierPollBadge(t) {
+  const f = fixture(t);
+  f.render(live(100, 6));
+  const original = startStatsRequest();
+  const replacement = await f.detail(live(5, 2, 4000, "second"), () => {
+    f.poll(live(101, 6), original);
+  });
+  assert.equal(replacement, "dl");
+  f.count(2);
+  const outage = startStatsRequest();
+  const recovery = await f.detail(live(6, 3, 2000, "second"), () => {
+    f.poll({state: "offline", timestamp: 5, series: "second"}, outage);
+  });
+  assert.equal(recovery, "dl");
+  f.count(3);
+  assert.deepEqual([...f.timers.values()], [2000]);
+
+  const late = await f.detail(live(7, 4, 2000, "second"), () => {
+    f.poll({state: "offline", timestamp: 6, series: "second"});
+  });
+  assert.match(late, /unavailable/);
+  f.count(1);
+  assert.equal(f.timers.size, 0);
 });
 
 test("new pairings discard the previous clock, count and timer", async function badgePairing(t) {
