@@ -8,6 +8,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -1138,9 +1139,32 @@ def test_unrecognized_legacy_icon_does_not_shadow_shipped_icon_or_auto_image(cli
     assert fleet_auto["image"] == "/static/devices/mac-studio.png"
 
 
-def test_emoji_code_point_limits_match_between_backend_and_settings_sheet(client, tmp_path, monkeypatch):
-    import subprocess
+@pytest.fixture(scope="module")
+def settings_sheet_code_point_checks():
+    root = STATIC_DIR.parents[1]
+    script = r"""
+    import fs from "node:fs";
 
+    const src = fs.readFileSync("./nodehq/static/settings-sheet.js", "utf8");
+    const fnStart = src.indexOf("function codePointLength(");
+    const fnEnd = src.indexOf("function hasControlChars(");
+    if (fnStart < 0 || fnEnd <= fnStart) {
+      throw new Error("Could not locate codePointLength in settings-sheet.js");
+    }
+    const codePointLength = new Function(src.slice(fnStart, fnEnd) + "\nreturn codePointLength;")();
+    console.log(JSON.stringify({
+      emoji33: codePointLength("🚀".repeat(33)),
+      emoji64: codePointLength("🚀".repeat(64)),
+      emoji65: codePointLength("🚀".repeat(65)),
+      sparkle32: codePointLength("✨".repeat(32)),
+    }));
+    """
+    return json.loads(subprocess.check_output(["node", "--input-type=module", "-e", script], cwd=root, text=True, timeout=30))
+
+
+def test_emoji_code_point_limits_match_between_backend_and_settings_sheet(
+    client, tmp_path, monkeypatch, settings_sheet_code_point_checks
+):
     _setup_devices_file(tmp_path, monkeypatch, {})
     monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: SAMPLE_TAILSCALE_STATUS)
 
@@ -1163,34 +1187,23 @@ def test_emoji_code_point_limits_match_between_backend_and_settings_sheet(client
     assert client.put(URL, json=too_long_group).status_code == 400
 
     # Frontend settings-sheet.js counts Unicode code points and sizes maxLength for UTF-16 surrogate pairs.
+    assert settings_sheet_code_point_checks == {
+        "emoji33": 33,
+        "emoji64": 64,
+        "emoji65": 65,
+        "sparkle32": 32,
+    }
+    src = (STATIC_DIR / "settings-sheet.js").read_text(encoding="utf-8")
+    assert "codePointLength(row.alias.trim()) > MAX_ALIAS_LEN" in src
+    assert "codePointLength(row.groupTag.trim()) > MAX_GROUP_LEN" in src
+    assert "nameInput.maxLength = (MAX_ALIAS_LEN + 8) * 2;" in src
+    assert "groupInput.maxLength = (MAX_GROUP_LEN + 8) * 2;" in src
+
+
+@pytest.fixture(scope="module")
+def constellation_and_topology_checks():
     root = STATIC_DIR.parents[1]
     script = r"""
-    import assert from "node:assert/strict";
-    import fs from "node:fs";
-
-    const src = fs.readFileSync("./nodehq/static/settings-sheet.js", "utf8");
-    const fnStart = src.indexOf("function codePointLength(");
-    const fnEnd = src.indexOf("function hasControlChars(");
-    assert.ok(fnStart >= 0 && fnEnd > fnStart);
-    const codePointLength = new Function(src.slice(fnStart, fnEnd) + "\nreturn codePointLength;")();
-    assert.equal(codePointLength("🚀".repeat(33)), 33);
-    assert.equal(codePointLength("🚀".repeat(64)), 64);
-    assert.equal(codePointLength("🚀".repeat(65)), 65);
-    assert.equal(codePointLength("✨".repeat(32)), 32);
-    assert.ok(src.includes("codePointLength(row.alias.trim()) > MAX_ALIAS_LEN"));
-    assert.ok(src.includes("codePointLength(row.groupTag.trim()) > MAX_GROUP_LEN"));
-    assert.ok(src.includes("nameInput.maxLength = (MAX_ALIAS_LEN + 8) * 2;"));
-    assert.ok(src.includes("groupInput.maxLength = (MAX_GROUP_LEN + 8) * 2;"));
-    """
-    subprocess.run(["node", "--input-type=module", "-e", script], cwd=root, check=True)
-
-
-def test_constellation_focus_and_topology_fetch_cancellation():
-    import subprocess
-
-    root = STATIC_DIR.parents[1]
-    script = r"""
-    import assert from "node:assert/strict";
     import fs from "node:fs";
 
     const src = fs.readFileSync("./nodehq/static/app.js", "utf8");
@@ -1198,7 +1211,9 @@ def test_constellation_focus_and_topology_fetch_cancellation():
     // 1. Constellation node resolution prioritizes exact ID before unique label fallback.
     const findStart = src.indexOf("function findTopologyNode(");
     const findEnd = src.indexOf("function focusConstellationNode(");
-    assert.ok(findStart >= 0 && findEnd > findStart);
+    if (findStart < 0 || findEnd <= findStart) {
+      throw new Error("Could not locate findTopologyNode in app.js");
+    }
     const makeFinder = (devices) => new Function(
       "fleetDevices",
       src.slice(findStart, findEnd) + "\nreturn findTopologyNode;",
@@ -1215,17 +1230,19 @@ def test_constellation_focus_and_topology_fetch_cancellation():
       ],
     };
     const findDup = makeFinder(dupDevices);
-    assert.equal(findDup(dupTopo, "device-bbb", dupDevices[1])?.id, "device-bbb");
-    assert.equal(findDup({ nodes: [dupTopo.nodes[0]] }, "device-bbb", dupDevices[1]), null);
+    const dupExactMatch = findDup(dupTopo, "device-bbb", dupDevices[1])?.id ?? null;
+    const dupMissingMatch = findDup({ nodes: [dupTopo.nodes[0]] }, "device-bbb", dupDevices[1]);
 
     const uniqueDevices = [{ id: "workstation", name: "Mac Studio" }];
     const uniqueTopo = { nodes: [{ id: "legacy-id", label: "Mac Studio", sub: "Host" }] };
-    assert.equal(makeFinder(uniqueDevices)(uniqueTopo, "workstation", uniqueDevices[0])?.id, "legacy-id");
+    const uniqueLabelFallback = makeFinder(uniqueDevices)(uniqueTopo, "workstation", uniqueDevices[0])?.id ?? null;
 
     // 2. fetchTopology cancels superseded requests and ignores stale responses/errors.
     const topoStart = src.indexOf("let topologyRequestGen = 0;");
     const topoEnd = src.indexOf("let wolToastTimer = null;");
-    assert.ok(topoStart >= 0 && topoEnd > topoStart);
+    if (topoStart < 0 || topoEnd <= topoStart) {
+      throw new Error("Could not locate fetchTopology in app.js");
+    }
 
     const rendered = [];
     const errors = [];
@@ -1239,19 +1256,19 @@ def test_constellation_focus_and_topology_fetch_cancellation():
       "renderTopology",
       "console",
       src.slice(topoStart, topoEnd) + "\nreturn fetchTopology;",
-    )(apiFetch, (p) => p, (data) => rendered.push(data), { error: (e) => errors.push(e) });
+    )(apiFetch, (p) => p, (data) => rendered.push(data), { error: (e) => errors.push(String(e)) });
 
     const p1 = fetchTopology();
     const p2 = fetchTopology();
-    assert.equal(pending[0].signal.aborted, true);
-    assert.equal(pending[1].signal.aborted, false);
+    const firstAborted = pending[0].signal.aborted;
+    const secondAborted = pending[1].signal.aborted;
 
     // Newer request completes first, then older stale response arrives: stale must not overwrite.
     pending[1].resolve({ ok: true, json: async () => ({ nodes: [{ id: "fresh" }] }) });
     await p2;
     pending[0].resolve({ ok: true, json: async () => ({ nodes: [{ id: "stale" }] }) });
     await p1;
-    assert.deepEqual(rendered, [{ nodes: [{ id: "fresh" }] }]);
+    const renderedAfterStale = [...rendered];
 
     // Superseded request rejecting with an error must not surface a stale error.
     const p3 = fetchTopology();
@@ -1259,7 +1276,29 @@ def test_constellation_focus_and_topology_fetch_cancellation():
     pending[2].reject(new Error("stale network error"));
     pending[3].resolve({ ok: true, json: async () => ({ nodes: [{ id: "latest" }] }) });
     await Promise.all([p3, p4]);
-    assert.deepEqual(errors, []);
-    assert.deepEqual(rendered.at(-1), { nodes: [{ id: "latest" }] });
+
+    console.log(JSON.stringify({
+      dupExactMatch,
+      dupMissingMatch,
+      uniqueLabelFallback,
+      firstAborted,
+      secondAborted,
+      renderedAfterStale,
+      errors,
+      latestRendered: rendered.at(-1),
+    }));
     """
-    subprocess.run(["node", "--input-type=module", "-e", script], cwd=root, check=True)
+    return json.loads(subprocess.check_output(["node", "--input-type=module", "-e", script], cwd=root, text=True, timeout=30))
+
+
+def test_constellation_focus_and_topology_fetch_cancellation(constellation_and_topology_checks):
+    assert constellation_and_topology_checks == {
+        "dupExactMatch": "device-bbb",
+        "dupMissingMatch": None,
+        "uniqueLabelFallback": "legacy-id",
+        "firstAborted": True,
+        "secondAborted": False,
+        "renderedAfterStale": [{"nodes": [{"id": "fresh"}]}],
+        "errors": [],
+        "latestRendered": {"nodes": [{"id": "latest"}]},
+    }
