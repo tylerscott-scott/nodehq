@@ -1,5 +1,9 @@
 # CC-382 · Live stats helper
 
+Round 4 added connected socket validation, header limits, safer device file handling and expiry checks. Its gate passed 467 cases with one tmux skip. Desktop and phone checks passed at that revision.
+
+Round 5 checks Tailscale ownership and config freshness before connecting and again before writing. A timed-out attachment preserves the last good readings. Live cards reject older observations, account for sleep, work without relational selectors and announce device status changes. Static assets stream from the verified descriptor. Only explicit pairing provisions the key. See the [regression ledger](docs/BUG_LEDGER.md).
+
 Round 6 keeps last readings offline through config timeouts and Tailscale outages. The dashboard retries incomplete fleet reads. Pairing starts a series before the first poll, and a current sample can restart it after a clock rollback. Superseded fleet requests cannot change connection errors. See the [regression ledger](docs/BUG_LEDGER.md).
 
 Targeted verification passed 204 Python cases and 14 Node cases. The tests used temporary pairings, loopback helpers, simulated Tailscale status and a simulated DOM. The helper held admission slots through handler completion and redacted invalid subcommand arguments. No standalone helper changes were needed.
@@ -10,6 +14,10 @@ Next, run the full gate with desktop and phone browser checks, wheel and fresh-c
 
 Added in-memory host and helper history, authenticated reads and a History sheet in Connections → Live. The series and summaries use percentage readings only. Demo series are simulated.
 
-Rebased CC-390 onto `33952d7`. Accepted helper samples now feed history after socket verification. Failed configuration reads pause polling without clearing history. The host combines partial readings in five-second intervals, and the series evict by timestamp. Invalid or missing identities detach host history. The dashboard retains helper expiry tracking, dismisses pen hover, and applies opaque Live cards when requested. The palette and Alienware PC demo labels are consistent across views.
+The first CC-390 review used `33952d7`. Accepted helper samples now feed history after socket verification. Failed configuration reads pause polling without clearing history. The host combines partial readings in five-second intervals, and the series evict by timestamp. Invalid or missing identities detach host history. The dashboard retains helper expiry tracking, dismisses pen hover, and applies opaque Live cards when requested. The palette and Alienware PC demo labels are consistent across views.
 
-Python, JavaScript and Swift syntax checks and `git diff --check` passed on the Mac. Runtime and visual verification remain pending. Next, run `REQUIRE_E2E=1 ./scripts/test.sh` on Linux and inspect the 390px and 1440px captures. The earlier CC-382 results above cover only the base.
+### Review round 2
+
+Rebased onto `a2f1292`. Retained the CC-382 socket checks, observation ordering and freshness deadlines. Pairing generations protect against late responses. An uncertain configuration suspends dispatch and the Live view retries. A fleet outage hides retained readings until reconciliation. Provisional host readings stay private. Charts and host counters share a timeout fallback, and the dashboard and Swift theme use blues and neutrals.
+
+Mac verification was limited to syntax and whitespace checks. The CC-382 counts above cover the base only. Next, run `REQUIRE_E2E=1 ./scripts/test.sh` on Linux, including the helper Node cases, and inspect the 390px and 1440px captures. No push, merge or deployment.

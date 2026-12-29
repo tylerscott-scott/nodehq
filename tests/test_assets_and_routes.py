@@ -104,17 +104,29 @@ def test_assets_and_routes(client):
         assert response.content == file.read_bytes(), path
 
 
-def test_dashboard_palette_excludes_orange_and_purple():
-    # Include gradients, shadow colors, JS chart palettes and inline SVG stops.
-    paths = [file for file in STATIC_DIR.rglob("*") if file.suffix in {".css", ".js", ".svg", ".html"}]
+def test_dashboard_palette_only_blues_and_neutrals():
+    # Cover the actual RGB channels, including translucent gradients, SVG
+    # stops, JS charts, shorthand CSS and Swift values without hex comments.
+    paths = [file for file in STATIC_DIR.rglob("*")
+             if file.suffix in {".css", ".js", ".svg", ".html", ".webmanifest"}]
+    paths.append(ROOT / "companion/macos-notch/Sources/nodehq-notch/GlacierGlassStyle.swift")
     for path in paths:
         source = path.read_text()
-        colors = [bytes.fromhex(code) for code in re.findall(r"#([a-fA-F0-9]{6})(?:[a-fA-F0-9]{2})?\b", source)]
-        for rgb in re.findall(r"rgba?\(\s*(\d+)[,\s]+(\d+)[,\s]+(\d+)", source):
+        colors = []
+        for code in re.findall(r"#([a-f0-9]{3,4}|[a-f0-9]{6}|[a-f0-9]{8})\b", source, re.I):
+            if len(code) <= 4:
+                code = "".join(c * 2 for c in code)
+            colors.append(bytes.fromhex(code[:6]))
+        for rgb in re.findall(r"rgba?\(\s*(\d+)[,\s]+(\d+)[,\s]+(\d+)", source, re.I):
             colors.append(bytes(map(int, rgb)))
+        if path.suffix == ".swift":
+            swift = r"Color\(\s*red:\s*([\d.]+),\s*green:\s*([\d.]+),\s*blue:\s*([\d.]+)"
+            for rgb in re.findall(swift, source):
+                colors.append(bytes(round(float(channel) * 255) for channel in rgb))
+            assert not re.search(r"\.(?:green|red|orange|yellow|purple|pink|teal|mint|indigo)\b", source)
+        else:
+            assert not re.search(r"""[:="'\s](?:green|red|orange|yellow|purple|pink|teal|lime|indigo)\s*["';,}]""",
+                                 source, re.I), path
         for color in colors:
             hue, saturation, _ = rgb_to_hsv(*(channel / 255 for channel in color))
-            degrees = 360 * hue
-            assert saturation < 0.08 or not (10 <= degrees <= 60 or 240 <= degrees <= 320), (path, color.hex())
-    theme = ROOT / "companion/macos-notch/Sources/nodehq-notch/GlacierGlassStyle.swift"
-    assert "static let statusIdle = glacierBlue" in theme.read_text()
+            assert saturation == 0 or 195 <= 360 * hue <= 230, (path, color.hex())

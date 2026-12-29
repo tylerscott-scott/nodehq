@@ -30,7 +30,7 @@ def read_devices(path: Path) -> dict[str, Any]:
     try:
         with open(path, encoding="utf-8", opener=nonblocking) as source:
             if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
-                raise ValueError('Expected a regular configuration file')
+                raise ValueError("Expected a regular configuration file")
             data = json.load(source)
         if not isinstance(data, dict):
             raise ValueError

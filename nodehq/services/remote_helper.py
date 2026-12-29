@@ -196,11 +196,15 @@ class HelperStats:
     def __init__(self, shared_root: Path | None = None, static_root: Path | None = None,
                  *, history: MetricsHistory | None = None) -> None:
         self.history = history
-        self._history_ids: set[str] = set()
+        self._fleet_roles: dict[str, str] = {}
+        self._history_roles: dict[str, str] = {}
         self.public_roots = [root for root in (shared_root, static_root) if root is not None]
         self.names: dict[str, tuple[str, ...]] = {}
         self.targets: dict[str, Pair | None] = {}
         self.suspended = False
+        self._pair_generations: dict[str, object] = {}
+        self._attachment = 0
+        self._offline_samples: dict[str, dict[str, Any]] = {}
         self.samples: dict[str, dict[str, Any]] = {}
         self.discovery_available = True
         self._config_lock = asyncio.Lock()
@@ -210,25 +214,25 @@ class HelperStats:
 
     async def attach(self, devices: list[dict[str, Any]], *, discovery_available: bool = True) -> bool:
         """Return whether the pairing configuration was conclusively read."""
-        if discovery_available != self.discovery_available:
-            self.discovery_available = discovery_available
-            self.next_poll = 0
-            if not discovery_available:
-                for key, pair in self.targets.items():
-                    if pair and not pair.ip.is_loopback:
-                        self.samples[key] = {**self.samples[key], "state": "offline"}
+        self._attachment += 1
+        attachment = self._attachment
+        if not discovery_available:
+            # Invalidate outstanding work before yielding to a config read.
+            self.discovery_available = False
+            self._offline_samples = {}
+            self._apply(None)
+            for key, sample in self.samples.items():
+                self.samples[key] = {**sample, "state": "offline"}
         try:
             async with asyncio.timeout(ATTACH_TIMEOUT), self._config_lock:
                 entries, generation = await self._read()
-                if generation is not None:
-                    self._attach(devices, entries, discovery_available)
-                    return True
         except TimeoutError:
-            pass
-        self._apply(None)
-        for device in devices:
-            device.pop("helper", None)
-        return False
+            # The fleet is useful even if a configured share is unavailable.
+            entries, generation = {}, None
+        if attachment != self._attachment:
+            return False
+        self._attach(devices, entries if generation is not None else None, discovery_available)
+        return generation is not None
 
     async def _read(self) -> tuple[dict[str, Pair | None], Generation | None]:
         # Cancellation cannot stop filesystem calls. Keep at most one in flight,
@@ -270,18 +274,39 @@ class HelperStats:
         # A device ID reserves its key even if another device uses it as a
         # hostname. Never choose between two cards at the same priority.
         owners = hosts | lan_ids | ids
-        current = {
+        unique_names = {
             device_id: tuple(k for k in keys if k and owners[k] == [device_id])
             for device_id, keys in names.items() if len(ids[device_id.lower()]) == 1
         }
-        # An outage can leave only LAN placeholders. Keep missing pairings
-        # subject to config changes until a complete inventory replaces them.
         if not discovery_available:
-            for key in self.targets:
-                if key not in names:
-                    current[key] = self.names[key]
-        self.names = current
-        self._history_ids = {d["id"] for d in devices if d.get("history_available", True)}
+            # Reconcile against the last complete inventory without granting
+            # dispatch permission to any retained or replacement pairing.
+            if entries is not None:
+                self._apply(entries)
+                self._offline_samples = {
+                    key: {**sample, "state": "offline"} for key, sample in self.samples.items()
+                    if key not in names
+                }
+            # A LAN placeholder can indicate an offline helper, but must never
+            # replace a confirmed peer, inherit its readings or authorize I/O.
+            placeholders = self._resolve(unique_names, entries or {})
+            for device in devices:
+                device.pop("helper", None)
+                device["history_available"] = False
+                if device["id"] in placeholders:
+                    device["helper"] = {"state": "offline", "series": uuid4().hex}
+                    self._offline_samples[device["id"]] = device["helper"]
+            return
+        if entries is not None:
+            self.discovery_available = True
+        self._offline_samples = {}
+        self.names = unique_names
+        # A hostname fallback or a LAN placeholder may reuse the exact string
+        # of a former stable ID. It cannot inherit the old device's series.
+        self._fleet_roles = {
+            d["id"]: "host" if d.get("is_self") else "lan" if d.get("status") == "not_joined" else "peer"
+            for d in devices if d.get("history_available", True) and d["id"] in unique_names
+        }
         self._apply(entries)
         for device in devices:
             if not self.suspended and device["id"] in self.targets:
@@ -323,7 +348,17 @@ class HelperStats:
 
     async def _refresh(self) -> Generation | None:
         async with self._config_lock:
-            entries, generation = await self._read()
+            if not self.discovery_available:
+                return None
+            attachment = self._attachment
+            try:
+                entries, generation = await self._read()
+            except TimeoutError:
+                entries, generation = {}, None
+            # A newer attachment can time out waiting for this lock. A read
+            # that predates that timeout cannot lift the suspension.
+            if attachment != self._attachment:
+                return None
             self._apply(entries if generation is not None else None)
             return generation
 
@@ -346,18 +381,10 @@ class HelperStats:
             return None, None, None
         return generation, initial, ownership
 
-    def _apply(self, entries: dict[str, Pair | None] | None) -> None:
-        if entries is None:
-            # Suspend dispatch and reject in-flight results. Compare the next
-            # successful read against the last confirmed pairings, even after
-            # several timeouts or a file replacement during a read.
-            self.suspended = True
-            self.next_poll = 0
-            return
-
-        self.suspended = False
+    @staticmethod
+    def _resolve(names: dict[str, tuple[str, ...]], entries: dict[str, Pair | None]) -> dict[str, Pair | None]:
         targets = {}
-        for device_id, keys in self.names.items():
+        for device_id, keys in names.items():
             for key in keys:
                 if key in entries:
                     pair = entries[key]
@@ -367,20 +394,38 @@ class HelperStats:
                         pair = None
                     targets[device_id] = pair
                     break
-        if targets != self.targets:
-            if self.history is not None:
-                for key, pair in self.targets.items():
-                    if key not in targets or targets[key] != pair:
-                        self.history.forget(key)
-            # The public ID spans pending, offline and live samples. Never
-            # derive it from the pairing token or address.
-            self.samples = {
-                key: self.samples[key] if key in self.targets and self.targets[key] == pair
-                else {"state": "pending", "series": uuid4().hex}
-                for key, pair in targets.items()
-            }
-            self.targets = targets
+        return targets
+
+    def _forget(self, key: str) -> None:
+        self._pair_generations.pop(key, None)
+        self.samples.pop(key, None)
+        if self.history is not None:
+            self.history.forget(key)
+
+    def _apply(self, entries: dict[str, Pair | None] | None) -> None:
+        if entries is None:
+            self.suspended = True
+            self._pair_generations.clear()
             self.next_poll = 0
+            return
+
+        targets = self._resolve(self.names, entries)
+        if not self.suspended and targets == self.targets and self._history_roles == self._fleet_roles:
+            return
+        self.suspended = not self.discovery_available
+        for key, pair in self.targets.items():
+            if (key not in targets or targets[key] != pair
+                    or self._history_roles.get(key) != self._fleet_roles.get(key)):
+                self._forget(key)
+        # Re-adding the same URL and credentials still starts a new pairing.
+        for key in targets:
+            if key not in self.samples:
+                self.samples[key] = {"state": "pending", "series": uuid4().hex}
+            if not self.suspended:
+                self._pair_generations.setdefault(key, object())
+        self._history_roles = self._fleet_roles
+        self.targets = targets
+        self.next_poll = 0
 
     def snapshot(self, key: str) -> dict[str, Any]:
         sample = self.samples[key]
@@ -393,6 +438,7 @@ class HelperStats:
 
     async def _request(self, key: str, pair: Pair,
                        verify: Callable[[bool, bool], Awaitable[Verification]]) -> dict[str, Any]:
+        pairing_generation = self._pair_generations[key]
         remote = not pair.ip.is_loopback
         # One numeric connection per request. No redirects, proxies, connection
         # reuse or trace logging of potentially reflected response headers.
@@ -405,7 +451,8 @@ class HelperStats:
         ]))
         protocol.send(h11.EndOfMessage())
         generation, initial, before = await verify(remote, False)
-        if generation is None or self.suspended or self.targets.get(key) != pair:
+        if (generation is None or self.targets.get(key) != pair
+                or self._pair_generations.get(key) is not pairing_generation):
             raise ValueError
         async with asyncio.timeout(TIMEOUT):
             if remote and (not self.discovery_available or initial is None or before is None
@@ -418,7 +465,8 @@ class HelperStats:
             )
             try:
                 current, _, after = await verify(remote, True)
-                if current != generation or self.suspended or self.targets.get(key) != pair:
+                if (current != generation or self.targets.get(key) != pair
+                        or self._pair_generations.get(key) is not pairing_generation):
                     raise ValueError
                 if remote:
                     if not self.discovery_available or before is None or after is None:
@@ -450,9 +498,9 @@ class HelperStats:
                 pending[remote, connected] = group.create_task(check(remote, connected))
             return await asyncio.shield(pending[remote, connected])
 
-        async def update(key: str, pair: Pair | None) -> None:
+        async def update(key: str, pair: Pair | None, generation: object) -> None:
             async with slots:
-                if key not in self.targets or self.targets[key] != pair:
+                if self._pair_generations.get(key) is not generation:
                     return
                 previous = self.samples[key]
                 try:
@@ -473,22 +521,23 @@ class HelperStats:
                         sample["series"] = uuid4().hex if clock_rollback else previous["series"]
                 except (h11.ProtocolError, OSError, TimeoutError, ValueError, RecursionError):
                     sample = {**previous, "state": "offline"}
-                # A replacement pairing or discovery loss invalidates in-flight results.
-                if not self.suspended and self.samples.get(key) is previous:
+                if self._pair_generations.get(key) is generation and self.samples.get(key) is previous:
                     self.samples[key] = sample
-                    if (self.history is not None and key in self._history_ids
+                    if (self.history is not None and key in self._history_roles
                             and sample["state"] == "live" and sample["timestamp"] != previous.get("timestamp")):
                         self.history.record(key, counter_point(sample))
 
         initial = self.targets
         async with asyncio.TaskGroup() as group:
             for key, pair in initial.items():
-                group.create_task(update(key, pair))
+                group.create_task(update(key, pair, self._pair_generations[key]))
         if not self.suspended and initial is self.targets:
             self.next_poll = time.monotonic() + 2
         await self._refresh()
 
     async def poll(self) -> dict[str, dict[str, Any]]:
+        if not self.discovery_available:
+            return self._offline_samples
         # The app owns one refresh. A slow fleet or disconnected browser
         # must not cancel queued work, start a duplicate batch or hold a lock.
         if self._batch is None or self._batch.done():
@@ -498,7 +547,7 @@ class HelperStats:
         if done:
             batch.result()
         if self.suspended:
-            return {}
+            return self._offline_samples
         return {key: self.snapshot(key) for key in self.targets}
 
     async def close(self) -> None:

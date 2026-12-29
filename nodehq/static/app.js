@@ -111,7 +111,7 @@ function syncDemoUI() {
     [...requestErrors.values()].some(message => message.startsWith("Access denied"));
   const active = lastFleet?.tailnet && lastFleet.tailnet !== "unavailable" &&
     lastFleet.devices?.some(device => device.is_self && device.status === "online");
-  const dot = disconnected ? "dot-gray" : state.demo ? "dot-info" : active ? "dot-green" : "dot-gray";
+  const dot = disconnected ? "dot-gray" : state.demo ? "dot-info" : active ? "dot-online" : "dot-gray";
   const label = disconnected ? "Disconnected" : state.readOnly ? "Read-only demo" : state.demo ? "Demo" : "Live";
   const detail = disconnected ? "Disconnected" : state.readOnly ? "Public read-only sample fleet" : state.demo ? "Simulated tailnet" :
     active ? "Tailscale active" : "Tailscale unavailable";
@@ -143,7 +143,7 @@ function chartPalette() {
       nodeFill: "rgba(255,255,255,0.88)",
       nodeText: "#0B1B33",
       nodeSub: "#334155",
-      online: "#10B981",
+      online: "#0057C2",
       idle: "#0284C7",
       offline: "#64748B",
     };
@@ -165,8 +165,8 @@ function chartPalette() {
     nodeFill: "rgba(255,255,255,0.14)",
     nodeText: "#fff",
     nodeSub: "rgba(255,255,255,0.65)",
-    online: "#4ade80",
-    idle: "#87cdff",
+    online: "#91dfff",
+    idle: "#c4d5eb",
     offline: "#9ca3af",
   };
 }
@@ -221,7 +221,7 @@ function switchTab(tabName) {
 
 /* ---------- CONNECTIONS HOME (Apple Liquid Glass Squircle Cards) ---------- */
 function dotClassFor(status) {
-  if (status === "online") return "dot-green";
+  if (status === "online") return "dot-online";
   if (status === "idle" || status === "degraded") return "dot-info";
   return "dot-gray";
 }
@@ -509,16 +509,16 @@ async function fetchFleet() {
       if (!isCurrent()) return;
       // A timed-out config read says nothing about removal. Keep only
       // previously displayed values for the same devices until we know.
-      if (fleet.helpers_pending && lastFleet?.mode === "live") {
+      if (fleet.mode === "live" && fleet.helpers_pending && lastFleet?.mode === "live") {
         const previous = new Map(lastFleet.devices.map(d => [d.id, d.helper]));
         for (const device of fleet.devices) {
           const helper = previous.get(device.id);
-          if (helper) device.helper = {...helper, state: "offline"};
+          if (helper && device.history_available !== false) device.helper = {...helper, state: "offline"};
         }
       }
       const lostDiscovery = fleet.tailnet === "unavailable" &&
         (retryDelay || lastFleet?.devices.some(d => d.helper));
-      if (fleet.helpers_pending || lostDiscovery) retryFleet();
+      if (fleet.mode === "live" && (fleet.helpers_pending || fleet.helpers_unavailable || lostDiscovery)) retryFleet();
       else retryDelay = 0;
       renderFleet(fleet, started);
       return;
@@ -696,7 +696,7 @@ function renderLocalAI(data) {
   qs("local-ai-status-badge").textContent = data.reachable ? "Healthy" : "Unreachable";
   qs("local-ai-model-name").textContent = model.name || "No active model";
   qs("local-ai-model-sub").textContent = [model.accelerator, model.quant].filter(Boolean).join(" · ") || "—";
-  qs("side-local-ai-block").querySelector(".status-dot").className = "status-dot " + (data.reachable ? "dot-green" : "dot-gray");
+  qs("side-local-ai-block").querySelector(".status-dot").className = "status-dot " + (data.reachable ? "dot-online" : "dot-gray");
   qs("local-ai-offline-banner").classList.toggle("hidden", data.reachable || isDemo);
 
   qs("kpi-gen-tps").textContent = formatMetric(perf.gen_tps);

@@ -49,7 +49,7 @@ html, body {
   inset: 0;
   z-index: 0;
   background-image:
-    linear-gradient(180deg, rgba(8, 22, 36, 0.24) 0%, rgba(9, 28, 34, 0.14) 50%, rgba(6, 16, 28, 0.42) 100%),
+    linear-gradient(180deg, rgba(8, 22, 36, 0.24) 0%, rgba(9, 22, 38, 0.14) 50%, rgba(6, 16, 28, 0.42) 100%),
     url("/static/wallpapers/dusk-mountains.jpg");
   background-size: cover;
   background-position: center;
@@ -159,7 +159,7 @@ body.theme-slate .wallpaper-layer {
   display: inline-block;
   flex-shrink: 0;
 }
-.dot-green { background: #4ade80; box-shadow: 0 0 8px rgba(74, 222, 128, 0.75); }
+.dot-online { background: #91dfff; box-shadow: 0 0 8px rgba(145, 223, 255, 0.75); }
 .dot-info { background: var(--info); box-shadow: 0 0 6px rgba(135, 205, 255, 0.6); }
 .dot-gray { background: #9ca3af; border: 1px solid rgba(255,255,255,0.45); }
 
@@ -891,10 +891,10 @@ body.theme-slate .wallpaper-layer {
     backdrop-filter: none !important;
   }
   .glass-card {
-    background: linear-gradient(160deg, rgba(22, 64, 72, 0.72) 0%, rgba(13, 36, 52, 0.78) 100%);
+    background: linear-gradient(160deg, rgba(22, 50, 82, 0.72) 0%, rgba(13, 36, 52, 0.78) 100%);
   }
   .glass-pill {
-    background: rgba(17, 48, 60, 0.82);
+    background: rgba(17, 38, 65, 0.82);
   }
   .cmd-backdrop {
     background: rgba(4, 12, 22, 0.84);
@@ -970,7 +970,7 @@ body.theme-glacier .top-pill[aria-pressed="true"] {
   color: #004AAD;
 }
 
-body.theme-glacier .dot-green { background: #10B981; box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.18); }
+body.theme-glacier .dot-online { background: var(--blue-strong); box-shadow: 0 0 0 3px rgba(0, 87, 194, 0.18); }
 body.theme-glacier .dot-info { background: var(--info); box-shadow: 0 0 0 3px rgba(0, 102, 214, 0.16); }
 body.theme-glacier .dot-gray { background: #64748B; border: 1px solid rgba(255, 255, 255, 0.9); }
 
@@ -1877,14 +1877,14 @@ body.theme-glacier #clipboard-sheet {
   --tx-track: rgba(255, 255, 255, 0.18);
   --tx-well: rgba(255, 255, 255, 0.05);
   --tx-row: rgba(255, 255, 255, 0.07);
-  --tx-danger: #ff9f9a;
+  --tx-danger: #fff;
 }
 body.theme-glacier #transfers-card {
   --tx-accent: #007aff;
   --tx-track: #d6e6f7;
   --tx-well: rgba(255, 255, 255, 0.55);
   --tx-row: rgba(255, 255, 255, 0.62);
-  --tx-danger: #c4322b;
+  --tx-danger: #003C8F;
 }
 #transfers-card .card-head-row { margin-bottom: 12px; }
 .tx-dropzone {
@@ -1920,7 +1920,7 @@ body.theme-glacier #transfers-card {
 .tx-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; min-width: 0; }
 .tx-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .tx-state { flex: none; font-size: 13px; color: var(--text-soft); }
-.tx-state[data-state="failed"], .tx-state[data-state="expired"] { color: var(--tx-danger); }
+.tx-state[data-state="failed"], .tx-state[data-state="expired"] { color: var(--tx-danger); font-weight: 700; }
 .tx-state[data-state="done"] { color: var(--tx-accent); }
 .tx-bar {
   appearance: none;

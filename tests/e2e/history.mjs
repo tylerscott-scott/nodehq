@@ -54,6 +54,10 @@ export async function verifyHistoryRefresh(browser, url) {
     extraHTTPHeaders: {"Tailscale-User-Login": "operator@example.test"}, reducedMotion: "reduce",
   });
   try {
+    // The host-only grid must bind both paths even on older WebKit.
+    await page.addInitScript(() => {
+      Object.defineProperty(AbortSignal, "any", {value: undefined});
+    });
     const point = {ts: 50000, cpu_percent: 24, memory_percent: 50, disk_percent: 60, gpu_percent: null};
     const stats = value => ({min: value, max: value, avg: value});
     let count = 0;

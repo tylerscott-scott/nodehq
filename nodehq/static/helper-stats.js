@@ -1,4 +1,5 @@
 import { showHistory } from "./history-charts.js";
+import { fetchStats } from "./stats-request.js";
 
 // Live cards update in place so a poll never replaces focused actions or open menus.
 const notes = {pending: "Checking helper…", stale: "Stale", offline: "Helper offline", simulated: "Simulated"};
@@ -47,10 +48,7 @@ function watchHost(card, signal) {
     if (!document.hidden && card.getClientRects().length) {
       let point;
       try {
-        const response = await fetch("/api/telemetry/host", {
-          signal: AbortSignal.any([signal, AbortSignal.timeout(9000)]),
-        });
-        if (response.ok) point = await response.json();
+        point = (await fetchStats("/api/telemetry/host", signal)).data;
       } catch { /* Clear unavailable readings below. */ }
       if (signal.aborted) return;
       for (const row of card.querySelectorAll("[data-counter]")) {
@@ -135,17 +133,22 @@ let activePoll;
 export function watchHelpers(grid, fleet, reloadFleet, started = startStatsRequest()) {
   activePoll?.abort();
   const devices = new Map((fleet.devices || []).map(d => [d.id, d]));
-  for (const id of observations.keys()) if (!devices.has(id)) observations.delete(id);
+  const retryAttachment = fleet.mode === "live" && fleet.helpers_unavailable;
   const restored = new Set();
-  for (const device of devices.values()) {
-    const incoming = device.helper;
-    remember(device, started);
-    if (device.helper !== incoming) restored.add(device.id);
+  if (!retryAttachment) {
+    for (const id of observations.keys()) if (!devices.has(id)) observations.delete(id);
+    for (const device of devices.values()) {
+      const incoming = device.helper;
+      remember(device, started);
+      if (device.helper !== incoming) restored.add(device.id);
+    }
   }
   if (grid.dataset.view !== "live") return;
   activePoll = new AbortController();
   const {signal} = activePoll;
   bindHistory(grid, devices, fleet.mode, signal);
+  // The dashboard owns the single capped retry timer for incomplete fleets.
+  if (retryAttachment) return;
   if (!grid.querySelector(".helper-stats")) return;
   preserveLiveRows(grid, signal);
   if (fleet.mode !== "live") return;

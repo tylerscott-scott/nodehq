@@ -1,3 +1,5 @@
+import { fetchStats } from "./stats-request.js";
+
 const durations = {"15m": 900, "1h": 3600, "6h": 21600};
 const labels = {cpu: "CPU", memory: "Memory", disk: "Disk", gpu: "GPU"};
 const clock = new Intl.DateTimeFormat([], {hour: "2-digit", minute: "2-digit"});
@@ -145,14 +147,10 @@ export function showHistory(device, demo, signal) {
     request = current;
     const path = "/api/fleet/" + encodeURIComponent(device.id) + "/history";
     try {
-      const response = await fetch(path + "?window=" + period + "&demo=" + Number(demo), {
-        signal: AbortSignal.any([current.signal, AbortSignal.timeout(9000)]),
-      });
-      if (!response.ok) throw new Error();
-      const data = await response.json();
+      const {data, headers} = await fetchStats(path + "?window=" + period + "&demo=" + Number(demo), current.signal);
       if (current.signal.aborted || !sheet.open) return;
       if (data.device_id !== device.id || data.window !== period || !Array.isArray(data.points)) throw new Error();
-      const end = Number(response.headers.get("X-History-End")) || data.points.at(-1)?.ts || Date.now() / 1000;
+      const end = Number(headers.get("X-History-End")) || data.points.at(-1)?.ts || Date.now() / 1000;
       const seconds = durations[period];
       // Keep an active touch selection or keyboard cursor stable during live updates.
       if (data.points.length && plots.querySelector(".history-tip:not([hidden])")) return;

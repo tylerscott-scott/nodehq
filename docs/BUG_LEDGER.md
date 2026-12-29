@@ -1,5 +1,20 @@
 # Bug ledger
 
+## 2026-12-28 · CC-390 · History chart review round 2
+
+Local fixes on `cc390-stats-history-charts` after rebasing onto `a2f1292`. No pull request opened.
+
+| Symptom | Cause and fix | Regression |
+| --- | --- | --- |
+| A timeout could erase targets or let an earlier config read authorize dispatch | Keep confirmed pairs separate from dispatch permission. Require a new successful read and retain both socket checks. | `tests/test_stats_history.py::test_older_config_read_cannot_lift_timeout`, `tests/test_stats_history.py::test_config_uncertainty_suspends_polling_without_forgetting`, `tests/test_remote_helper.py::test_recheck_after_delayed_connect` |
+| The Live grid lost ordering and its test fixture lacked a view | Retain the base request clocks, restore newer readings, and give the grid fixture the Live view. Bind History on host-only grids. | `tests/helper-stats.test.mjs::newestObservation`, `tests/helper-stats.test.mjs::overlappingExpiry`, `tests/e2e/history.mjs::verifyHistoryRefresh` |
+| Old samples could roll back the current value or reappear after identical re-pairing | Reject older timestamps and require the pairing generation to match from dispatch through acceptance. | `tests/test_stats_history.py::test_helper_replay_and_identical_repair` |
+| A Tailscale outage emptied both histories | Pause access, sampling and dispatch until the fleet and configuration recover. Discard changed identities before restoring access. | `tests/test_stats_history.py::test_fleet_outage_hides_and_reconciles_history` |
+| A failed configuration read removed the helper cards and stopped polling | Return HTTP 503 for temporary failure. Retry missing attachments and refresh the fleet on confirmed removal. | `tests/test_stats_history.py::test_config_outage_and_removal_have_distinct_responses`, `tests/helper-stats.test.mjs::retryHelpers`, `tests/helper-stats.test.mjs::retryAttachment` |
+| An arbitrary host ID exposed early local readings | Keep provisional readings outside the public ID lookup until identification. | `tests/test_stats_history.py::test_provisional_host_is_private_until_identified` |
+| Older browsers lost charts and host counters | Fall back to a cancellable controller and clean up timers and listeners after body parsing. | `tests/helper-stats.test.mjs::legacyDeadline`, `tests/e2e/history.mjs::verifyHistoryRefresh` |
+| The palette check missed teal, green and red | Check blue and neutral values across CSS, JS, SVG and the Swift theme. | `tests/test_assets_and_routes.py::test_dashboard_palette_only_blues_and_neutrals` |
+
 ## 2026-12-28 · CC-390 · History chart review
 
 Local fixes on `cc390-stats-history-charts`. No pull request opened.
@@ -14,7 +29,7 @@ Local fixes on `cc390-stats-history-charts`. No pull request opened.
 | Concurrent host polls filled six hours of storage in about 2.4 hours | Keep the latest available value per counter in each five-second interval. | `tests/test_stats_history.py::test_six_hours_of_overlapping_host_polls`, `tests/test_stats_history.py::test_host_bucket_keeps_latest_available_value_per_metric` |
 | Pen hover blocked subsequent chart updates | Dismiss non-touch hover selections on exit while retaining keyboard focus and touch selection. | `tests/e2e/history.mjs::verifyHistoryRefresh` |
 | Unpaired host counters stayed translucent | Apply opaque surfaces and disable backdrop filters on Live cards with counters. | `tests/e2e/regressions.mjs::verifyOpaqueLiveCards` |
-| Gradients, charts and indicators used colors outside the dashboard palette | Use blues and neutrals for the affected surfaces and status indicators. | `tests/test_assets_and_routes.py::test_dashboard_palette_excludes_orange_and_purple` |
+| Gradients, charts and indicators used colors outside the dashboard palette | Use blues and neutrals for the affected surfaces and status indicators. | `tests/test_assets_and_routes.py::test_dashboard_palette_only_blues_and_neutrals` |
 | Demo screens and notes used a model-specific name | Use Alienware PC in fleet cards, topology and hosted demo files. | `tests/test_fleet.py::test_demo_fleet_ignores_local_device_config`, `tests/test_hosted_demo.py::test_hosted_demo_is_public_read_only_and_sanitized` |
 | Removing a helper paired to the host could leave old samples visible | Store readings under the fleet ID once known so pairing changes clear the correct ring. | `tests/test_stats_history.py::test_self_pairing_removal_and_host_identity_changes` |
 | Charts could stop updating after a mouse click | Release pointer focus on exit and pause redraw only for a visible selection. | `tests/e2e/history.mjs::verifyHistoryRefresh` |

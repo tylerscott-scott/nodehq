@@ -508,6 +508,7 @@ def get_fleet_status(
     return {
         "mode": "live",
         "tailnet": "unavailable",
+        "fleet_unavailable": True,
         "updated_at": round(time.time(), 2),
         "notice": "Tailscale unavailable on this host — no live fleet data",
         "summary": {

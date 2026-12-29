@@ -398,27 +398,49 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # --- Fleet & Constellation & WoL ---
     history = MetricsHistory()
     helpers = HelperStats(cfg.file_browser_root, STATIC_DIR, history=history)
+    last_fleet_start = 0
 
     @app.get("/api/fleet")
     async def api_fleet(demo: bool | None = Query(default=None)) -> dict[str, Any]:
+        nonlocal last_fleet_start
+        started = time.monotonic_ns()
         fleet = await asyncio.to_thread(
             get_fleet_status,
             demo=_is_demo(demo),
             windows_hostname=app.state.settings.windows_agent_hostname,
             wol_allowlist=cfg.wol_allowlist,
         )
-        if not _is_demo(demo):
+        if _is_demo(demo):
+            return fleet
+        # A delayed status lookup must not restore an older fleet after a
+        # newer request has suspended or replaced its associations.
+        if started < last_fleet_start:
+            fleet["helpers_unavailable"] = True
+            return fleet
+        last_fleet_start = started
+        available = not fleet.get("fleet_unavailable") and fleet.get("tailnet") != "unavailable"
+        if not available:
+            history.suspend()
+        if not await helpers.attach(fleet["devices"], discovery_available=available):
+            fleet["helpers_pending"] = True
+        if helpers.suspended or started != last_fleet_start:
+            fleet["helpers_unavailable"] = True
+        if available and started == last_fleet_start:
             host_id = next((device["id"] for device in fleet["devices"]
                             if device.get("is_self") and device.get("history_available", True)), None)
-            history.set_host_id(host_id)
-            available = fleet.get("tailnet") != "unavailable"
-            if not await helpers.attach(fleet["devices"], discovery_available=available):
-                fleet["helpers_pending"] = True
+            history.set_host_id(host_id, resume=not helpers.suspended)
         return fleet
 
     @app.get("/api/fleet/helpers")
-    async def api_helpers(demo: bool | None = Query(default=None)) -> dict[str, Any]:
-        return {} if _is_demo(demo) else await helpers.poll()
+    async def api_helpers(response: Response, demo: bool | None = Query(default=None)) -> dict[str, Any]:
+        if _is_demo(demo):
+            return {}
+        samples = await helpers.poll()
+        if helpers.suspended:
+            # Only a successful empty response confirms removal to Live cards.
+            response.status_code = 503
+            response.headers["Retry-After"] = "5"
+        return samples
 
     @app.get("/api/fleet/{device_id}/history")
     def api_history(device_id: str, response: Response, window: str = "1h",

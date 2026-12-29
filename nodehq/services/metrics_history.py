@@ -126,12 +126,20 @@ class MetricsHistory:
         self._rings: OrderedDict[str | None, _Series] = OrderedDict()
         self._host_id: str | None = None
         self._awaiting_fleet = True
+        self._suspended = False
         self.demo_end = int(time.time() // 60) * 60
 
-    def set_host_id(self, device_id: str | None) -> None:
+    def suspend(self) -> None:
+        """Retain the last confirmed rings privately until fleet reconciliation."""
+        with self._lock:
+            self._suspended = True
+
+    def set_host_id(self, device_id: str | None, *, resume: bool = True) -> None:
         if not valid_id(device_id):
             device_id = None
         with self._lock:
+            if resume:
+                self._suspended = False
             if not self._awaiting_fleet and device_id == self._host_id:
                 return
             previous = self._rings.pop(self._host_id, None)
@@ -151,6 +159,8 @@ class MetricsHistory:
         if not 0 < point.ts < 2**53 or all(value is None for value in point[1:]):
             return
         with self._lock:
+            if self._suspended:
+                return
             key = self._host_id if device_id is None else device_id
             if key is None and not self._awaiting_fleet:
                 # Never transfer readings from an unidentified host to a later fleet.
@@ -182,8 +192,7 @@ class MetricsHistory:
         else:
             end = time.time() if now is None else now
             with self._lock:
-                key = None if self._awaiting_fleet and device_id == "host" and None in self._rings else device_id
-                series = self._rings.get(key)
+                series = None if self._suspended else self._rings.get(device_id)
                 snapshot = series.points.copy() if series else []
             points = [p for p in snapshot if end - seconds <= p.ts <= end]
         return {"device_id": device_id, "window": window,

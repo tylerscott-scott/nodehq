@@ -107,7 +107,7 @@
   color: var(--muted);
   font-size: 13px;
 }
-.history-metric[data-metric="memory"] { --trace: #00827e; }
+.history-metric[data-metric="memory"] { --trace: #0369a1; }
 .history-metric[data-metric="disk"] { --trace: #526e91; }
 .history-metric[data-metric="gpu"] { --trace: #0068bd; }
 .history-metric h3 {
