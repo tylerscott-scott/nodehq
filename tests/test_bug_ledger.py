@@ -838,7 +838,24 @@ def test_readme_serve_ports_match() -> None:
     examples = re.findall(r"tailscale serve --bg [^`\n]+", (ROOT / "README.md").read_text())
     assert len(examples) >= 2
     for command in examples:
-        assert re.search(r"--https=(\d+) http://[^ ]+:\1$", command)
+        assert _serve_ports_match(command), command
+    # The helper uses raw TCP because the dashboard connects to numeric Tailscale addresses.
+    assert any(command.startswith("tailscale serve --bg --tcp=") for command in examples)
+    assert _serve_ports_match("tailscale serve --bg --tcp=8841 tcp://127.0.0.1:8841")
+    assert not _serve_ports_match("tailscale serve --bg --tcp=8841 tcp://127.0.0.1:8842")
+    assert not _serve_ports_match("tailscale serve --bg --https=8840 http://127.0.0.1:8842")
+    assert not _serve_ports_match("tailscale serve --bg --tcp=8841 http://127.0.0.1:8841")
+
+
+def _serve_ports_match(command: str) -> bool:
+    match = re.fullmatch(
+        r"tailscale serve --bg --(https|tcp)=(\d+) (https?|tcp)://[^ ]+:(\d+)", command
+    )
+    if not match:
+        return False
+    listener, port, target, target_port = match.groups()
+    expected = "http" if listener == "https" else "tcp"
+    return target == expected and port == target_port
 
 
 def test_local_demo_documentation() -> None:

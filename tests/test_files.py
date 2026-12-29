@@ -430,11 +430,17 @@ def test_upload_publication_stays_inside_share(client, tmp_path, monkeypatch):
     assert not outside.exists()
 
 
+@pytest.fixture
+def posix_filenames() -> None:
+    # Check platform support at setup so the ledger can verify this regression.
+    if os.name != "posix":
+        pytest.skip("POSIX filenames")
+
+
+@pytest.mark.usefixtures("posix_filenames")
 def test_posix_upload_names_round_trip(client):
     import hashlib
 
-    if os.name != "posix":
-        pytest.skip("POSIX filenames")
     digest = hashlib.sha256(b"").hexdigest()
     for name in ("my log 12:30.txt", "NUL.txt", "untitled.", "x:report.txt"):
         uid = client.post("/api/files/upload/init", json={"filename": name, "total_size": 0}).json()["upload_id"]
