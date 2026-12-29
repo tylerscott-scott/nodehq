@@ -4,7 +4,6 @@ import dataclasses
 import httpx
 import pytest
 
-from nodehq.config import Settings
 from nodehq.main import create_app
 from nodehq.services.local_ai import LocalAITelemetryService
 from fastapi.testclient import TestClient
