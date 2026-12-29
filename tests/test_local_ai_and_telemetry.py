@@ -156,6 +156,44 @@ def test_local_ai_demo_snapshot_clearly_labeled_demo(client: TestClient) -> None
 
 
 @pytest.mark.anyio
+async def test_local_ai_fallback_shares_poll_deadline(monkeypatch):
+    paths = []
+
+    async def stalled(request):
+        paths.append(request.url.path)
+        if request.url.path == "/health":
+            await asyncio.sleep(1.5)
+            raise httpx.ReadTimeout("health timed out")
+        await asyncio.Event().wait()
+
+    service = LocalAITelemetryService("http://localhost:8080")
+    monkeypatch.setattr(service, "_hardware", lambda: {"smart_status": "failing"})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(stalled)) as http:
+        async with asyncio.timeout(2.75):
+            snap = await service.get_snapshot(client=http)
+    assert paths == ["/health", "/api/tags"]
+    assert snap["status"] == "unreachable" and not snap["reachable"]
+    assert snap["performance"]["gen_tps"] is None
+    assert snap["hardware"]["smart_status"] == "failing"
+
+
+def test_local_ai_snapshot_does_not_reprobe_unknown_model(client, monkeypatch):
+    paths = []
+
+    def backend(request):
+        paths.append(request.url.path)
+        return httpx.Response(200, json={})
+
+    factory = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: factory(transport=httpx.MockTransport(backend), **kw))
+    monkeypatch.setattr("nodehq.services.telemetry.collect_host_telemetry", lambda: {"smart_status": "healthy"})
+    snap = client.get("/api/local-ai").json()
+    assert snap["reachable"] and not snap["models"]["models"]
+    assert paths.count("/props") == 1 and "/api/ps" not in paths
+    assert snap["hardware"]["instance_id"] == client.get("/api/telemetry/host").json()["instance_id"]
+
+
+@pytest.mark.anyio
 async def test_local_ai_unreachable_live_degrades_gracefully(monkeypatch) -> None:
     monkeypatch.setattr("nodehq.helper.gpu.gpu_details", lambda: {})
     def _fail(_request: httpx.Request) -> httpx.Response:

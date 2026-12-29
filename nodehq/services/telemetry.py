@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import platform
 import re
+import secrets
 import threading
 import time
 from typing import Any
@@ -61,6 +62,7 @@ class HostReadings:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._instance_id = secrets.token_hex(16)
         self._updated = float("-inf")
         self._wall_updated = float("-inf")
         self._generation = 0
@@ -78,8 +80,8 @@ class HostReadings:
         with self._lock:
             self._sample = sample
             self._updated, self._wall_updated = mono, wall
-            # Epoch microseconds stay JS-safe and comparable across restarts.
-            self._generation = max(self._generation + 1, int(wall * 1_000_000))
+            # Generations are ordered only within this dashboard instance.
+            self._generation += 1
             self._pending = None
             ready.set()
 
@@ -87,7 +89,8 @@ class HostReadings:
         return max(time.monotonic() - self._updated, time.time() - self._wall_updated)
 
     def _cached(self, age: float) -> dict[str, Any]:
-        return {**self._sample, "generation": self._generation, "fresh_ms": int((self.MAX_AGE - age) * 1000)}
+        return {**self._sample, "instance_id": self._instance_id, "generation": self._generation,
+                "fresh_ms": int((self.MAX_AGE - age) * 1000)}
 
     def snapshot(self, *, wait: bool = False) -> dict[str, Any]:
         with self._lock:
@@ -100,7 +103,7 @@ class HostReadings:
                     threading.Thread(target=self._refresh, args=(self._pending,), daemon=True).start()
                 except RuntimeError:
                     self._pending = None
-                    return {**empty_health(), "source": "live", "unavailable": True}
+                    return {**empty_health(), "source": "live", "instance_id": self._instance_id, "unavailable": True}
             ready = self._pending
         if wait:
             ready.wait(metrics.PROVIDER_TIMEOUT + 0.1)
@@ -108,7 +111,7 @@ class HostReadings:
             age = self._age()
             if age < self.MAX_AGE:
                 return self._cached(age)
-        return {**empty_health(), "source": "live", "pending": True}
+        return {**empty_health(), "source": "live", "instance_id": self._instance_id, "pending": True}
 
 
 def demo_hardware(now: float | None = None) -> dict[str, Any]:

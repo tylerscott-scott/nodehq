@@ -18,6 +18,9 @@ from nodehq.services.token_store import TokenUsageStore
 
 _PLACEHOLDER_MODEL_NAMES = {"Not connected", "Not configured", "No model loaded", "Unknown model", "llama-server model", ""}
 
+# The dashboard aborts at 3 s. Reserve 750 ms for host readings and room for transit.
+_POLL_BUDGET = 1.8
+
 # Handles quoted label values containing spaces/braces, optional trailing timestamp,
 # and rejects NaN/Inf/+Inf via _safe_float.
 PROM_LINE_RE = re.compile(
@@ -487,10 +490,16 @@ class LocalAITelemetryService:
             "history": list(self._live_history),
         }, generating)
 
-    async def _ollama_snapshot(self, http: httpx.AsyncClient) -> dict[str, Any] | None:
+    async def _poll(self, http: httpx.AsyncClient, path: str, deadline: float | None) -> httpx.Response:
+        if deadline is not None and asyncio.get_running_loop().time() >= deadline:
+            raise TimeoutError
+        async with asyncio.timeout_at(deadline):
+            return await http.get(self.base_url + path)
+
+    async def _ollama_snapshot(self, http: httpx.AsyncClient, deadline: float | None = None) -> dict[str, Any] | None:
         """Fallback for Ollama endpoints, which have no llama.cpp /health or /metrics."""
         try:
-            r = await http.get(f"{self.base_url}/api/tags")
+            r = await self._poll(http, "/api/tags", deadline)
             if r.status_code != 200:
                 return None
             if not isinstance(r.json().get("models"), list):
@@ -499,7 +508,7 @@ class LocalAITelemetryService:
             return None
         running: list[dict[str, Any]] | None = None
         try:
-            r = await http.get(f"{self.base_url}/api/ps")
+            r = await self._poll(http, "/api/ps", deadline)
             if r.status_code == 200:
                 models = r.json().get("models")
                 if isinstance(models, list):
@@ -594,10 +603,11 @@ class LocalAITelemetryService:
         if not self.base_url:
             return await asyncio.to_thread(self.not_configured_snapshot)
 
+        deadline = asyncio.get_running_loop().time() + _POLL_BUDGET
         close_client = client is None
         http = client or httpx.AsyncClient(timeout=1.5)
         try:
-            health_res = await http.get(f"{self.base_url}/health")
+            health_res = await self._poll(http, "/health", deadline)
             health_res.raise_for_status()
             health_data = health_res.json()
 
@@ -606,14 +616,14 @@ class LocalAITelemetryService:
             metrics_text = None
 
             try:
-                r = await http.get(f"{self.base_url}/props")
+                r = await self._poll(http, "/props", deadline)
                 if r.status_code == 200:
                     props_data = r.json()
             except Exception:
                 pass
 
             try:
-                r = await http.get(f"{self.base_url}/slots")
+                r = await self._poll(http, "/slots", deadline)
                 if r.status_code == 200:
                     slots_data = r.json()
             except Exception:
@@ -621,7 +631,7 @@ class LocalAITelemetryService:
 
             metrics_started_at = time.time()
             try:
-                r = await http.get(f"{self.base_url}/metrics")
+                r = await self._poll(http, "/metrics", deadline)
                 if r.status_code == 200:
                     metrics_text = r.text
             except Exception:
@@ -632,7 +642,7 @@ class LocalAITelemetryService:
                                             host_telemetry=await asyncio.to_thread(self._hardware),
                                             now=metrics_finished_at, metrics_started_at=metrics_started_at)
         except Exception as exc:
-            ollama = await self._ollama_snapshot(http)
+            ollama = await self._ollama_snapshot(http, deadline)
             if ollama is not None:
                 return ollama
             hw = await asyncio.to_thread(self._hardware)

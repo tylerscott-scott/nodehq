@@ -180,6 +180,57 @@ test("announce each device's outage and recovery once", async function statusTra
 });
 
 const healthy = generation => ({generation, smart_status: "healthy", fresh_ms: 30000});
+const failing = generation => ({...healthy(generation), smart_status: "failing", smart_warnings: ["disk7 failing"]});
+
+test("Live and Local AI share samples and expiry but recover separately", function hostPanels(t) {
+  fixture(t);
+  let mono = 100;
+  t.mock.method(performance, "now", () => mono);
+  t.mock.method(Date, "now", () => 100000);
+  const live = element(), local = element();
+  const showLive = createHostDisplay(live), showLocal = createHostDisplay(local);
+  showLocal(healthy(1), startStatsRequest());
+  const delayed = startStatsRequest();
+  showLive(failing(3), startStatsRequest());
+  assert.match(local.textContent, /disk7 failing/);
+  showLocal(healthy(2), delayed);
+  assert.match(local.textContent, /disk7 failing/);
+  showLocal({...failing(3), fresh_ms: 500}, startStatsRequest());
+  showLive(failing(3), startStatsRequest());
+  mono += 501;
+  window.dispatchEvent(new Event("pageshow"));
+  for (const panel of [live, local]) assert.match(panel.textContent, /unavailable/);
+
+  showLocal(healthy(4), startStatsRequest());
+  assert.match(live.textContent, /Healthy/);
+  showLocal(null, startStatsRequest());
+  showLive(failing(5), startStatsRequest());
+  assert.match(live.textContent, /disk7 failing/);
+  assert.match(local.textContent, /unavailable/);
+  showLive(null, startStatsRequest());
+  showLocal(failing(5), startStatsRequest());
+  assert.match(local.textContent, /disk7 failing/);
+  assert.match(live.textContent, /unavailable/);
+});
+
+test("a restarted host supersedes higher generations from old servers", function hostRestart(t) {
+  fixture(t);
+  const live = element(), local = element();
+  const showLive = createHostDisplay(live), showLocal = createHostDisplay(local);
+  const unseen = startStatsRequest();
+  showLocal({...healthy(100), instance_id: "before"}, startStatsRequest());
+  const delayed = startStatsRequest();
+  showLive({...failing(1), instance_id: "after"}, startStatsRequest());
+  assert.match(local.textContent, /disk7 failing/);
+  showLocal({...healthy(101), instance_id: "before"}, delayed);
+  showLive({...healthy(102), instance_id: "older"}, unseen);
+  showLocal({...healthy(103), instance_id: "before"}, startStatsRequest());
+  for (const panel of [live, local]) assert.match(panel.textContent, /disk7 failing/);
+  showLocal({instance_id: "next", pending: true}, startStatsRequest());
+  assert.match(live.textContent, /Checking host/);
+  showLive({...healthy(1), instance_id: "next"}, startStatsRequest());
+  assert.match(local.textContent, /Healthy/);
+});
 
 for (const event of ["pageshow", "visibilitychange"]) {
   test("host expires across sleep on " + event, function hostSleep(t) {
@@ -229,7 +280,7 @@ test("late fleet cannot replace a newer host disk failure", async function hostO
   };
   const fleet = {mode: "live", hardware: healthy(1)};
   const delayed = startStatsRequest();
-  responses.push({...healthy(3), smart_status: "failing", smart_warnings: ["disk7 failing"]});
+  responses.push(failing(3));
   watchHost(panel, fleet, true, startStatsRequest());
   await setImmediate();
   assert.match(target.textContent, /disk7 failing/);

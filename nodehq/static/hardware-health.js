@@ -76,63 +76,91 @@ export function showHealth(target, hw, host = false) {
   target.append(list);
 }
 
-// Keep the observation across view changes. Each panel has its own failure
-// state so an unrelated success cannot hide a failed or stalled refresh.
-export function createHostDisplay(target) {
-  let current, timer, lastOrder = 0;
-  const unavailable = {unavailable: true};
-  let sample = unavailable;
+// Live and Local AI observe one host. Only a panel's own request can clear
+// its transport failure. Demo readings never enter the live sample cache.
+const dashboards = new WeakMap();
+const unavailable = {unavailable: true};
+
+function hostDashboard() {
+  const panels = new Set();
+  const retired = new Set();
+  let instance, lastSeen = 0, current, timer;
 
   function display() {
     clearTimeout(timer);
-    if (current && sample === current.hw) {
+    if (current && !current.hw.pending && !current.hw.unavailable) {
       const ms = remainingMs(current);
       if (ms > 0) {
         timer = setTimeout(display, Math.ceil(ms));
       } else {
-        current.mono = -Infinity; // Clock corrections cannot revive the sample.
-        sample = unavailable;
+        // Keep the generation so a repeat cannot revive an expired sample.
+        current.hw = unavailable;
       }
     }
-    showHealth(target, sample, true);
+    for (const panel of panels) {
+      const sample = panel.override ?? current?.hw ?? unavailable;
+      showHealth(panel.target, sample, true);
+      panel.onDisplay?.(sample);
+    }
   }
   document.addEventListener("visibilitychange", display);
   window.addEventListener("pageshow", display);
 
-  return (hw, started, simulated = false) => {
-    if (simulated) {
+  function observe(hw, started) {
+    const id = hw.instance_id;
+    if (id !== instance) {
+      // Only a newer request can confirm an unseen server. Once replaced,
+      // even a higher generation from the old process must stay retired.
+      if (!id || typeof id !== "string" || retired.has(id) || started.order <= lastSeen) return false;
+      if (instance) retired.add(instance);
+      instance = id;
       current = null;
-      sample = hw || unavailable;
-    } else if (started) {
-      const generation = hw?.generation;
-      const numbered = Number.isSafeInteger(generation);
-      if (current && numbered && generation < current.generation) return display();
-      const newer = numbered && (!current || generation > current.generation);
-      const late = started.order < lastOrder;
-      if (late && !newer) {
-        if (numbered && numeric(hw.fresh_ms)) {
-          current.mono = Math.min(current.mono, started.mono + hw.fresh_ms);
-          current.wall = Math.min(current.wall, started.wall + hw.fresh_ms);
-        }
-        return display();
-      }
-      lastOrder = Math.max(lastOrder, started.order);
-      if (hw?.pending || hw?.unavailable || !numbered || !numeric(hw.fresh_ms)) {
-        sample = hw?.pending ? hw : unavailable;
-        if (newer) current = {generation, mono: -Infinity, wall: -Infinity};
-      } else {
-        const ms = Math.min(hw.fresh_ms, 30000);
-        // A cached repeat from either endpoint may shorten the deadline only.
-        current = {
-          generation, hw,
-          mono: Math.min(started.mono + ms, newer ? Infinity : current.mono),
-          wall: Math.min(started.wall + ms, newer ? Infinity : current.wall),
-        };
-        sample = hw;
-      }
     }
-    display();
+    lastSeen = Math.max(lastSeen, started.order);
+    if (hw.pending || hw.generation == null) {
+      current ??= {hw, generation: -1};
+      return true;
+    }
+    const {generation} = hw;
+    if (current && generation < current.generation) return true;
+    const ms = !hw.unavailable && numeric(hw.fresh_ms) ? Math.min(hw.fresh_ms, 30000) : -Infinity;
+    const mono = started.mono + ms, wall = started.wall + ms;
+    if (current?.generation === generation) {
+      // Repeats from either endpoint may shorten the deadline only.
+      current.mono = Math.min(current.mono, mono);
+      current.wall = Math.min(current.wall, wall);
+    } else {
+      current = {generation, hw, mono, wall};
+    }
+    return true;
+  }
+
+  return (target, onDisplay) => {
+    const panel = {target, onDisplay, lastOrder: 0};
+    panels.add(panel);
+    return (hw, started, simulated = false) => {
+      if (simulated) {
+        panel.override = hw || unavailable;
+      } else if (started) {
+        const numbered = Number.isSafeInteger(hw?.generation);
+        if ((numbered || hw?.pending || hw?.unavailable) && !observe(hw, started)) {
+          display();
+          return false;
+        }
+        if (started.order >= panel.lastOrder) {
+          panel.lastOrder = started.order;
+          panel.override = numbered || hw?.pending ? null : unavailable;
+        }
+      }
+      display();
+      return true;
+    };
   };
+}
+
+export function createHostDisplay(target, onDisplay) {
+  if (!dashboards.has(document)) dashboards.set(document, hostDashboard());
+  return dashboards.get(document)(target, onDisplay);
 }
 
 let stopHost, liveDisplay;

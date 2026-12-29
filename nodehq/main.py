@@ -447,13 +447,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         block = app.state.v2.get_models(effective_demo)
         if effective_demo or block.get("models"):
             return block
-        name = ""
-        if snap is not None:
+        if snap is None:
+            name = str(await app.state.local_ai.active_model_name() or "").strip()
+        else:
+            # The snapshot already probed the backend within the dashboard deadline.
             if not snap.get("reachable"):
                 return block
             name = str((snap.get("model") or {}).get("name") or "").strip()
-        if name in _PLACEHOLDER_MODELS:
-            name = str(await app.state.local_ai.active_model_name() or "").strip()
         if name in _PLACEHOLDER_MODELS:
             return block
         return {

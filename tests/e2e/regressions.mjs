@@ -415,7 +415,8 @@ async function verifyHostExpiry(page) {
       if (polls === 2) return new Response(null, {status: 503});
       if (polls === 3) return new Promise((resolve, reject) =>
         options.signal.addEventListener("abort", () => reject(options.signal.reason), {once: true}));
-      return Response.json({source: "live", generation: Number.MAX_SAFE_INTEGER - 10 + polls, smart_status: "healthy", fresh_ms: polls === 1 ? 30000 : 2000});
+      return Response.json({source: "live", instance_id: "expiry", generation: polls,
+        smart_status: "healthy", fresh_ms: polls === 1 ? 30000 : 2000});
     };
   });
   await view("live");
@@ -449,7 +450,8 @@ export async function verifyLocalHardware(browser, url) {
       }
       return Response.json({
         mode: "live", configured: true, reachable: true, model: {name: "Lab model"},
-        hardware: {source: "live", generation: ++generation, smart_status: "healthy",
+        performance: {gen_tps: 31.5, prompt_tps: 101, draft_accept_pct: 75},
+        hardware: {source: "live", instance_id: "local", generation: ++generation, smart_status: "healthy",
           fresh_ms: window.scenario === "short" ? 1000 : 30000},
       });
     };
@@ -458,25 +460,37 @@ export async function verifyLocalHardware(browser, url) {
   await page.click("#tab-btn-local-ai");
   const healthy = () => visibleText(page, "#hw-metrics", /Healthy/);
   const unavailable = () => visibleText(page, "#hw-metrics", /Host readings unavailable/);
+  const checkAI = async reachable => {
+    await visibleText(page, "#local-ai-status-badge", reachable ? /^Healthy$/ : /^Unreachable$/);
+    assert.equal(await page.textContent("#kpi-gen-tps"), reachable ? "31.5" : "—");
+    assert.equal(await page.textContent("#side-gen-tps"), reachable ? "31.5 tok/s" : "—");
+    assert.equal(await page.textContent("#kpi-prompt-tps"), reachable ? "101.0" : "—");
+    assert.equal(await page.textContent("#kpi-draft-pct"), reachable ? "75.0%" : "N/A");
+  };
   const poll = async scenario => {
     await page.evaluate(value => { window.scenario = value; }, scenario);
     await page.clock.fastForward(2600);
   };
   await healthy();
+  await checkAI(true);
   await poll("failed");
   await unavailable();
+  await checkAI(false);
   await poll("short");
   await healthy();
   await page.clock.fastForward(1100);
   await unavailable();
+  await checkAI(true);
   await poll("healthy");
   await healthy();
   await poll("stalled");
   await page.waitForFunction(() => !!window.stalledSignal);
   await page.clock.fastForward(3100);
   await unavailable();
+  await checkAI(false);
   assert.ok(await page.evaluate(() => window.stalledSignal.aborted));
   await poll("healthy");
   await healthy();
+  await checkAI(true);
   await page.close();
 }

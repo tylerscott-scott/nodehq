@@ -471,7 +471,8 @@ def test_fleet_does_not_wait_for_host(client, monkeypatch):
     monkeypatch.setattr(telemetry, "collect_host_telemetry", probe)
     monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: {"Peer": {}})
     try:
-        assert client.get("/api/fleet").json()["hardware"]["pending"]
+        pending = client.get("/api/fleet").json()["hardware"]
+        assert pending["pending"]
         assert started.wait(1)
         assert client.get("/api/fleet").json()["hardware"]["pending"]
         probe.assert_called_once()
@@ -481,6 +482,7 @@ def test_fleet_does_not_wait_for_host(client, monkeypatch):
     fleet = client.get("/api/fleet").json()["hardware"]
     assert fleet["smart_status"] == direct["smart_status"] == "healthy"
     assert 0 < fleet["generation"] == direct["generation"] < 2**53
+    assert pending["instance_id"] == fleet["instance_id"] == direct["instance_id"]
 
 
 @pytest.mark.parametrize("forced", [True, False])
@@ -499,6 +501,7 @@ def test_demo_isolated(settings, monkeypatch, forced):
         local = client.get("/api/local-ai", params=params).json()
         host = client.get("/api/telemetry/host", params=params).json()
         for sample in (fleet["hardware"], local["hardware"], host):
+            assert "instance_id" not in sample
             assert sample["source"] == "demo" and sample["chip"] == "Apple M2 Max"
             assert sample["smart_status"] == "healthy" and sample["memory_pressure_level"] == "normal"
             assert sample["swap_percent"] == 12.5 and sample["thermal_state"] == "nominal"
@@ -553,6 +556,19 @@ def test_host_generation_survives_clock_correction(monkeypatch):
     second = cache.snapshot(wait=True)
     assert second["generation"] > first["generation"]
     assert second["smart_status"] == "failing"
+    assert second["instance_id"] == first["instance_id"]
+
+
+def test_host_restart_after_clock_rollback(monkeypatch):
+    clock = SimpleNamespace(monotonic=Mock(return_value=10), time=Mock(return_value=100))
+    monkeypatch.setattr(telemetry, "time", clock)
+    probe = Mock(side_effect=[{"smart_status": "healthy"}, {"smart_status": "failing"}])
+    monkeypatch.setattr(telemetry, "collect_host_telemetry", probe)
+    before = telemetry.HostReadings().snapshot(wait=True)
+    clock.time.return_value -= 80
+    after = telemetry.HostReadings().snapshot(wait=True)
+    assert before["instance_id"] != after["instance_id"]
+    assert after["smart_status"] == "failing"
 
 
 def test_demo_routes_share_hardware_sample(client, monkeypatch):

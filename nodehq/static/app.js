@@ -711,24 +711,29 @@ function renderLocalAI(data) {
       );
     })
     .join("");
+}
 
-  const hw = data.hardware || {};
+function renderHostLabel(hw) {
   qs("hw-host-label").textContent = hw.host || "Host telemetry";
-  qs("hw-source-badge").textContent = hw.source === "demo" ? "Demo" : "Live";
+  qs("hw-source-badge").textContent = hw.source === "demo" || state.demo ? "Demo" : "Live";
 }
 
 let localHardware;
 async function fetchLocalAI() {
   if (state.localAIHidden || state.fetchingLocalAI) return;
   state.fetchingLocalAI = true;
-  localHardware ??= createHostDisplay(qs("hw-metrics"));
+  localHardware ??= createHostDisplay(qs("hw-metrics"), renderHostLabel);
   const started = startStatsRequest();
   try {
     const data = await requestHardware(signal => apiFetch(apiUrl("/api/local-ai"), {signal}), started);
-    renderLocalAI(data);
-    localHardware(data.hardware, started, data.mode === "demo");
+    if (localHardware(data.hardware, started, data.mode === "demo")) renderLocalAI(data);
   } catch {
-    localHardware(null, started);
+    localHardware(null, started, state.demo);
+    renderLocalAI({
+      mode: state.demo ? "demo" : "live",
+      label: state.lastLocalAI?.label || qs("side-model-label").textContent,
+      reachable: false,
+    });
   } finally {
     state.fetchingLocalAI = false;
   }
