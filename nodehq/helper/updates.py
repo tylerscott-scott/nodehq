@@ -130,10 +130,17 @@ def tailscale_info(node: dict[str, Any], status: dict[str, Any] | None = None) -
     """Only Self may use the top-level daemon version and ClientVersion advice."""
     host = node.get("Hostinfo") or node.get("HostInfo")
     sources = [node, host if isinstance(host, dict) else {}, status or {}]
-    version = next((v for src in sources for key in ("TailscaleVersion", "Version", "IPNVersion")
-                    if (v := _version(src.get(key)))), None)
+    versions = [
+        next((v for key in ("TailscaleVersion", "Version", "IPNVersion")
+              if (v := _version(src.get(key)))), None)
+        for src in sources
+    ]
+    version = next((v for v in versions if v), None)
     flag = latest = None
-    for src in sources:
+    for src, installed in zip(sources, versions):
+        # A daemon or Hostinfo record can lag behind the selected node version.
+        if installed is not None and installed != version:
+            continue
         client = src.get("ClientVersion")
         client = client if isinstance(client, dict) else {}
         flag = next((v for v in (src.get("UpdateAvailable"), client.get("UpdateAvailable"))

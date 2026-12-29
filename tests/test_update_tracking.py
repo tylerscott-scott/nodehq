@@ -97,6 +97,13 @@ def test_windows_build_number(machine):
     ({"HostInfo": {"TailscaleVersion": "v1.88.1"}}, {"LatestVersion": "1.80.2"}, "1.88.1", False),
     ({}, {"Version": "1.88.1-tbuild+gabc", "ClientVersion": {"RunningLatest": True}}, "1.88.1", False),
     ({"Version": "1.80.2", "UpdateAvailable": True}, {}, "1.80.2", True),
+    ({"Version": "1.80.2", "Hostinfo": {"IPNVersion": "1.78.1", "UpdateAvailable": True}},
+     {}, "1.80.2", None),
+    ({"HostInfo": {"TailscaleVersion": "1.80.2"}},
+     {"Version": "1.78.1", "ClientVersion": {"UrgentSecurityUpdate": True}}, "1.80.2", None),
+    ({"Version": "1.80.2"}, {"Version": "1.78.1", "LatestVersion": "1.88.0"}, "1.80.2", None),
+    ({"Version": "1.80.2", "Hostinfo": {"Version": "1.78.1", "ClientVersion": {"RunningLatest": True}}},
+     {"Version": "v1.80.2-tbuild", "ClientVersion": {"UpdateAvailable": True}}, "1.80.2", True),
     ({"Version": "1.80.2"}, {}, "1.80.2", None),
     ({"Version": "1.2.3 private", "UpdateAvailable": "yes", "Hostinfo": []}, {}, None, None),
 ])
@@ -292,9 +299,13 @@ def test_live_peer_ownership_badges_and_unpairing(client, monkeypatch, tmp_path,
     assert peer["helper"]["state"] == "live" and 0 < peer["helper"]["fresh_ms"] <= 30000
     assert token not in str(peer)
     devices = client.get("/api/fleet").json()["devices"]
-    assert next(d for d in devices if d["id"] == "peer")["update_count"] == 1
+    card = next(d for d in devices if d["id"] == "peer")
+    assert card["update_count"] == 1
+    assert peer["helper"]["series"] == card["helper"]["series"]
+    assert peer["helper"]["series"]
     path.write_text("{}")
     unpaired = client.get("/api/fleet/peer/updates").json()
+    assert unpaired["helper"] is None
     assert unpaired["boot_time"] is None and unpaired["tailscale"]["version"] is None
     assert writes == ["127.0.0.1"]
 

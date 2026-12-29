@@ -4,7 +4,9 @@ Added cached, read-only OS, Tailscale, container and reboot readings to the help
 
 Review fixes on base `33952d7` bound daemon I/O, isolate demo Windows telemetry, validate uptime and client advice, and keep only current badges on unique cards. The device sheet respects reduced transparency and increased contrast. See the [regression ledger](docs/BUG_LEDGER.md).
 
-The Mac handoff allows Python and JavaScript syntax checks only. Next, run the Linux suite including `tests/test_update_tracking.py`, privacy and ledger checks, then the browser suite with desktop and 390px screenshots. Native macOS and Windows collectors and real daemon responses remain unverified.
+Round 2 rebased the branch onto `a2f1292`. Helper stats and update badges share request ordering and expiry rules. Detail responses identify the pairing, fleet reloads retain newer counts, and repeated samples keep the earliest deadline. Tailscale advice now skips records for other installed versions.
+
+The Mac handoff allows lightweight syntax checks only. Next, run `bash scripts/test.sh` on Linux, including the ledger, privacy, update tracking and new badge regressions, then review desktop and 390px browser proof. Native macOS and Windows collectors and real daemon responses remain unverified.
 
 ## CC-382 · Live stats helper
 

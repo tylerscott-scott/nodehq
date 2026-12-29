@@ -1,3 +1,5 @@
+import { observe, remainingMs, startStatsRequest } from "./stats-observation.js";
+
 // Use text nodes throughout. A helper can report numbers, never markup.
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -35,61 +37,81 @@ export function showUpdateBadges(grid, devices) {
       card.querySelector(".update-count")?.remove();
       continue;
     }
+    // Rebind the timer and its accepted count to the new card. The incoming
+    // helper still has to pass the same ordering check as a poll or detail.
+    const paired = device.helper && !device.is_self && device.helper.state !== "simulated";
     const previous = targets.get(device.id);
-    const target = previous?.device === device ? previous : {device};
-    if (previous?.timestamp != null && device.helper?.timestamp === previous.timestamp) {
-      target.timestamp = previous.timestamp;
-      target.until = previous.until;
+    const target = previous && (paired || previous.device === device) ? previous : {};
+    let count = device.update_count;
+    if (paired && target.observation) {
+      count = target.timer != null ? target.device.update_count : fleetCount(device);
     }
+    target.device = device;
     target.card = card;
     next.set(device.id, target);
-    badge(card, device, device.update_count);
+    badge(card, device, count);
   }
   for (const [id, target] of targets) {
     if (next.get(id) !== target) clearTimeout(target.timer);
   }
   targets = next;
+  checkBadges();
+  document.addEventListener("visibilitychange", checkBadges);
+  window.addEventListener("pageshow", checkBadges);
 }
 
 function fleetCount(device) {
   return Number(device.tailscale?.update_available === true);
 }
 
-function timedBadge(target, sample, count, started) {
-  const {device} = target;
-  const {timestamp, fresh_ms = 0} = sample;
-  if (!Number.isFinite(timestamp) || !Number.isFinite(fresh_ms) || timestamp < target.timestamp) return false;
-  let until = started + fresh_ms;
-  if (timestamp === target.timestamp) until = Math.min(until, target.until);
-  // Even an expired poll establishes a lower bound for delayed responses.
-  target.timestamp = timestamp;
-  target.until = until;
-  const remaining = until - performance.now();
-  if (remaining <= 0) return false;
+function expireBadge(target) {
   clearTimeout(target.timer);
-  badge(target.card, device, count);
-  target.timer = setTimeout(() => badge(target.card, device, fleetCount(device)), Math.ceil(remaining));
+  target.timer = null;
+  target.observation.mono = 0; // A clock correction cannot revive this sample.
+  badge(target.card, target.device, fleetCount(target.device));
+}
+
+function checkBadges() {
+  for (const target of targets.values()) {
+    if (target.timer != null && remainingMs(target.observation) <= 0) expireBadge(target);
+  }
+}
+
+function applyBadge(target, sample, count, started) {
+  const live = sample.state === "live";
+  if (live && (!Number.isFinite(sample.timestamp) || !Number.isFinite(sample.fresh_ms ?? 0))) return false;
+  const observation = observe(target.observation, sample, started);
+  if (observation === target.observation) return false;
+  target.observation = observation;
+  clearTimeout(target.timer);
+  target.timer = null;
+  if (observation.helper.state === "live") {
+    const remaining = remainingMs(observation);
+    if (remaining <= 0) {
+      expireBadge(target);
+      return false;
+    }
+    target.timer = setTimeout(() => expireBadge(target), Math.ceil(remaining));
+  }
+  if (observation.helper === sample) badge(target.card, target.device, count);
   return true;
 }
 
-export function refreshHelperBadge(device, started) {
+export function refreshHelperBadge(device, started, sample = device.helper) {
   const target = targets.get(device.id);
-  const sample = device.helper;
   if (target?.device !== device || !sample || device.is_self || sample.state === "simulated") return;
-  if (target.sample === sample) return; // The same fleet was repainted. Keep the original timer.
-  target.sample = sample;
+  if (target.sample === sample) return; // Local redraw.
+  target.sample = device.helper;
+  let count = fleetCount(device);
   if (sample.state === "live") {
     const info = sample.updates;
     const client = info?.tailscale;
     const fallback = device.tailscale;
     const matches = !client?.version || client.version === fallback?.version;
     const advice = client?.update_available ?? (matches && fallback?.update_available);
-    const count = (info?.os.pending_updates ?? 0) + Number(advice === true);
-    if (timedBadge(target, sample, count, started)) return;
-    if (sample.timestamp < target.timestamp) return;
+    count = (info?.os.pending_updates ?? 0) + Number(advice === true);
   }
-  clearTimeout(target.timer);
-  badge(target.card, device, fleetCount(device));
+  applyBadge(target, sample, count, started);
 }
 
 function relative(seconds) {
@@ -143,8 +165,9 @@ export async function showUpdates(device, apiUrl) {
   body.replaceChildren();
   if (!device) return;
 
-  const started = performance.now();
-  const initial = device.helper;
+  const started = startStatsRequest();
+  const target = targets.get(device.id);
+  const initial = target?.observation;
   const request = new AbortController();
   current = request;
   body.textContent = "Checking updates…";
@@ -156,17 +179,14 @@ export async function showUpdates(device, apiUrl) {
     const info = await response.json();
     if (info.device_id !== device.id) throw new Error();
     if (request.signal.aborted) return;
-    const target = targets.get(device.id);
-    if (target?.device !== device) throw new Error();
-    if (info.helper?.timestamp < target.timestamp) throw new Error();
-    if (initial !== device.helper && (device.helper?.state !== "live"
-        || !(info.helper?.timestamp > device.helper.timestamp))) throw new Error();
-    if (info.helper?.state === "live") {
-      if (!timedBadge(target, info.helper, info.update_count, started)) throw new Error();
-    } else {
-      clearTimeout(target.timer);
-      badge(target.card, device, info.update_count);
-    }
+    if (!target || targets.get(device.id) !== target) throw new Error();
+    const sample = info.helper ?? {state: "unpaired"};
+    // A concurrent poll may have discovered a new pairing or an outage.
+    // A matching live sample can still provide details and shorten expiry.
+    const latest = target.observation;
+    if (latest !== initial && (latest.helper.series !== sample.series
+        || latest.helper.state !== "live" || sample.state !== "live")) throw new Error();
+    if (!applyBadge(target, sample, info.update_count, started)) throw new Error();
     body.replaceChildren(readings(info));
   } catch {
     if (current === request) body.textContent = "Update information unavailable.";

@@ -432,7 +432,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 device["helper"] = (await helpers.poll()).get(device_id, {})
         info = await asyncio.to_thread(updates.for_device, device, demo=simulated, timeout=1.5)
         helper = device.get("helper", {}) if not simulated and not device.get("is_self") else {}
-        freshness = {key: helper[key] for key in ("state", "timestamp", "fresh_ms") if key in helper}
+        freshness = {key: helper[key] for key in ("state", "series", "timestamp", "fresh_ms") if key in helper}
         return {"mode": fleet["mode"], "device_id": device_id,
                 "helper": freshness or None, "update_count": updates.update_count(info), **info}
 

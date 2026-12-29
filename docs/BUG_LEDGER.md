@@ -1,5 +1,18 @@
 # Bug ledger
 
+## 2026-12-28 · CC-390 · Update tracking review round 2
+
+Local fixes on `cc390-update-tracking` against `a2f1292`.
+
+| Symptom | Cause and fix | Regression |
+| --- | --- | --- |
+| Helper tracking and update badges conflicted, and badge timers could fire immediately | Keep both imports, refresh paths and ledger histories. Use the request's monotonic and wall clocks to compute remaining time. | `tests/updates-panel.test.mjs::badgeClocks`, `tests/e2e/regressions.mjs::verifyUpdateBadges`, `tests/test_bug_ledger.py::test_bug_ledger_references` |
+| An older fleet response displaced a newer detail count | Replacing the card discarded its timestamp. Keep the accepted observation and timer when rebinding the card. | `tests/updates-panel.test.mjs::delayedFleetBadge` |
+| A replacement helper inherited the previous helper's count | Detail metadata omitted the pairing series. Return it and start a new observation when the pairing changes. | `tests/test_update_tracking.py::test_live_peer_ownership_badges_and_unpairing`, `tests/updates-panel.test.mjs::badgePairing` |
+| A shortened deadline left expired updates visible | An early return left the old timer running. Cancel it and restore the fleet count immediately. | `tests/updates-panel.test.mjs::expiredDetailBadge` |
+| Details appeared unavailable when a concurrent poll returned the same sample | Equal timestamps were rejected. Accept a fresh repeat in the same series and keep the earlier deadline. | `tests/updates-panel.test.mjs::matchingDetailBadge` |
+| A current Tailscale client showed an older client's update warning | Version and advice were selected separately. Skip advice from records that identify a different installed version. | `tests/test_update_tracking.py::test_tailscale_advice` |
+
 ## 2026-12-28 · CC-390 · Update tracking review
 
 Local fixes on `cc390-update-tracking` against `33952d7`.

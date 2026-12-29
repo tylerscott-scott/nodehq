@@ -1,4 +1,6 @@
 import { refreshHelperBadge } from "./updates-panel.js";
+import { observe, remainingMs, startStatsRequest } from "./stats-observation.js";
+export { startStatsRequest };
 
 // Live cards update in place so a poll never replaces focused actions or open menus.
 const notes = {pending: "Checking helper…", stale: "Stale", offline: "Helper offline", simulated: "Simulated"};
@@ -61,13 +63,6 @@ function preserveLiveRows(grid, signal) {
   measure();
 }
 
-let sequence = 0;
-export function startStatsRequest() {
-  return {order: ++sequence, mono: performance.now(), wall: Date.now()};
-}
-
-// Both endpoints carry the same cached observations. Compare timestamps only
-// within one pairing, and count time in transit against both local clocks.
 const observations = new Map();
 function remember(device, started) {
   const {id, helper} = device;
@@ -77,21 +72,9 @@ function remember(device, started) {
     return;
   }
   if (previous?.helper === helper) return; // Local redraw.
-  const sameSeries = previous && previous.helper.series === helper.series;
-  const repeat = sameSeries && previous.helper.timestamp === helper.timestamp;
-  // A pending response may have been captured before the first successful poll.
-  const newer = sameSeries && helper.timestamp > (previous.helper.timestamp ?? 0);
-  const older = sameSeries && (helper.timestamp ?? 0) < previous.helper.timestamp;
-  if (older || (!newer && previous?.order > started.order)) {
-    device.helper = previous.helper;
-    if (!repeat) return;
-  }
-  const ms = helper.state === "live" ? helper.fresh_ms ?? 0 : Infinity;
-  observations.set(id, {
-    helper: device.helper, order: Math.max(started.order, previous?.order ?? 0),
-    mono: Math.min(started.mono + ms, repeat ? previous.mono : Infinity),
-    wall: Math.min(started.wall + ms, repeat ? previous.wall : Infinity),
-  });
+  const observation = observe(previous, helper, started);
+  observations.set(id, observation);
+  device.helper = observation.helper;
 }
 
 let activePoll;
@@ -104,7 +87,7 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
     const incoming = device.helper;
     remember(device, started);
     if (device.helper !== incoming) restored.add(device.id);
-    if (fleet.mode === "live") refreshHelperBadge(device, started);
+    if (fleet.mode === "live") refreshHelperBadge(device, started, incoming);
   }
   if (!grid.querySelector(".helper-stats")) return;
   activePoll = new AbortController();
@@ -124,7 +107,7 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
     const {block, device} = card;
     if (device.helper.state === "live") {
       const deadline = observations.get(device.id);
-      const ms = Math.min(deadline.mono - performance.now(), deadline.wall - Date.now());
+      const ms = remainingMs(deadline);
       if (ms > 0) {
         card.expiry = setTimeout(() => showStatus(card), Math.ceil(ms));
       } else {
@@ -170,9 +153,10 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
       for (const card of cards) {
         const {block, device} = card;
         if (samples && !Object.hasOwn(samples, device.id)) return reloadFleet();
-        device.helper = samples?.[device.id] ?? {...device.helper, state: "offline"};
+        const incoming = samples?.[device.id] ?? {...device.helper, state: "offline"};
+        device.helper = incoming;
         remember(device, started);
-        refreshHelperBadge(device, started);
+        refreshHelperBadge(device, started, incoming);
         block.querySelector(".helper-values").innerHTML = rows(device.helper);
         showStatus(card);
       }
