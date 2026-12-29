@@ -17,6 +17,9 @@ fi
 "$python" -m pytest -q
 
 node --check nodehq/static/app.js
+node --check nodehq/static/alerts-timeline.js
+node --check nodehq/static/alert-worker.js
+node --test tests/alert-ui.test.mjs
 node --check nodehq/static/clipboard.js
 node --check nodehq/static/transfers.js
 node --check nodehq/static/sha256.js

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import http.client
 import json
 import logging
 import os
@@ -11,16 +10,23 @@ import re
 import shutil
 import threading
 import time
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, AsyncIterator, Iterator
 from urllib.parse import urlsplit
 
+import httpx
+
 from nodehq.config import Settings, numeric_env
-from nodehq.services.activity import Activity, DEVICE_ID, Event
+from nodehq.services.activity import Activity, DEVICE_ID, Event, LIMIT
 from nodehq.services.fleet import get_fleet_status
 from nodehq.services.v2_services import inspect_render_progress
 
 POLL_SECONDS = 30
+DEVICE_TTL = 3600
+DELIVERY_LIMIT = 64
+DELIVERY_SECONDS = 8
+logger = logging.getLogger(__name__)
 
 
 def _endpoint(name: str) -> str:
@@ -69,67 +75,177 @@ class AlertConfig:
                 "disk_percent": self.disk_percent, "stall_seconds": self.stall_seconds}
 
 
-def _post(url: str, body: bytes, headers: dict[str, str]) -> bool:
-    # No redirects, proxy inheritance or request logging (even the path can be a secret).
+async def _post(transport: httpx.AsyncHTTPTransport, url: str, body: bytes, headers: dict[str, str]) -> bool:
+    # Use the transport directly. No redirects, cookies, proxy inheritance or
+    # client request logging (even the path can be a secret).
     parts = urlsplit(url)
-    connection = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
-    conn = connection(parts.hostname, parts.port, timeout=4)
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    target = httpx.URL(url, port=port)
+    request = httpx.Request("POST", target, content=body, headers=headers)
+    response = await transport.handle_async_request(request)
     try:
-        target = parts.path or "/"
-        if parts.query:
-            target += "?" + parts.query
-        conn.request("POST", target, body=body, headers=headers)
-        with conn.getresponse() as response:
-            return 200 <= response.status < 300
+        return 200 <= response.status_code < 300
     finally:
-        conn.close()
+        await response.aclose()
 
 
-def deliver(cfg: AlertConfig, alert: Event) -> dict[str, bool]:
+def _payload(channel: str, cfg: AlertConfig, alert: Event) -> tuple[bytes, dict[str, str]]:
     # Use only fixed copy on lock screens and third-party receivers.
     message = alert["message"] + ". Open NodeHQ for details."
-    result = {}
-    for channel, url in (("ntfy", cfg.ntfy), ("webhook", cfg.webhook)):
-        if not url:
-            continue
-        if channel == "ntfy":
-            headers = {"Title": "NodeHQ", "Content-Type": "text/plain; charset=utf-8"}
-            if cfg.token:
-                headers["Authorization"] = "Bearer " + cfg.token
-            body = message.encode()
-        else:
-            headers = {"Content-Type": "application/json"}
-            body = json.dumps({"text": message, "content": message, "event": alert["code"]}).encode()
+    if channel == "ntfy":
+        headers = {"Title": "NodeHQ", "Content-Type": "text/plain; charset=utf-8"}
+        if cfg.token:
+            headers["Authorization"] = "Bearer " + cfg.token
+        return message.encode(), headers
+    body = json.dumps({"text": message, "content": message, "event": alert["code"]}).encode()
+    return body, {"Content-Type": "application/json"}
+
+
+Delivery = tuple[float, Event, asyncio.Future[bool]]
+
+
+class Deliveries:
+    """One bounded FIFO per receiver. A slow receiver cannot stall the other or sampling."""
+
+    def __init__(self, config: AlertConfig):
+        self.config = config
+        self.queues: dict[str, asyncio.Queue[Delivery]] = {}
+
+    @asynccontextmanager
+    async def running(self) -> AsyncIterator[None]:
+        workers = []
         try:
-            result[channel] = _post(url, body, headers)
-        except (OSError, http.client.HTTPException, ValueError, OverflowError):
-            result[channel] = False
-        if not result[channel]:
-            logging.getLogger(__name__).warning("Alert delivery failed for %s", channel)
-    return result
+            for channel in ("ntfy", "webhook"):
+                if getattr(self.config, channel):
+                    queue: asyncio.Queue[Delivery] = asyncio.Queue(DELIVERY_LIMIT)
+                    self.queues[channel] = queue
+                    workers.append(asyncio.create_task(self._worker(channel, queue)))
+            yield
+        finally:
+            for worker in workers:
+                worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+            for queue in self.queues.values():
+                while not queue.empty():
+                    _, _, result = queue.get_nowait()
+                    if not result.done():
+                        result.set_result(False)
+                    queue.task_done()
+            self.queues.clear()
+
+    def enqueue(self, event: Event) -> dict[str, asyncio.Future[bool]]:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + DELIVERY_SECONDS
+        results = {}
+        for channel, queue in self.queues.items():
+            result = results[channel] = loop.create_future()
+            try:
+                queue.put_nowait((deadline, event, result))
+            except asyncio.QueueFull:
+                result.set_result(False)
+                logger.warning("Alert queue full for %s", channel)
+        return results
+
+    async def _worker(self, channel: str, queue: asyncio.Queue[Delivery]) -> None:
+        url = getattr(self.config, channel)
+        async with httpx.AsyncHTTPTransport(trust_env=False) as transport:
+            while True:
+                deadline, event, result = await queue.get()
+                ok = False
+                try:
+                    if asyncio.get_running_loop().time() < deadline:
+                        async with asyncio.timeout_at(deadline):
+                            ok = await _post(transport, url, *_payload(channel, self.config, event))
+                except Exception:
+                    # Never log exception text, which may include the private URL.
+                    pass
+                finally:
+                    if not result.done():
+                        result.set_result(ok)
+                    queue.task_done()
+                if not ok:
+                    logger.warning("Alert delivery failed for %s", channel)
 
 
 class Alerts:
     def __init__(self, activity: Activity, config: AlertConfig):
         self.activity = activity
         self.config = config
+        self.deliveries = Deliveries(config)
+        self._collection_lock = threading.Lock()
         self._lock = threading.Lock()
+        self._seen: dict[str, float] = {}
+        self._links: dict[str, str] = {}
         self._online: dict[str, bool] = {}
         self._pending: dict[str, float] = {}
         self._reported: dict[str, bool] = {}
-        self._full: set[str] = set()
-        self._last = {(a["code"], a["device_id"]): a["time"] for a in reversed(activity.alerts())}
-        self._render: tuple[int, float] | None = None
-        self._stalled = False
+        state = activity.checkpoint
+        self._full = set(state.get("full", ()))
+        self._render: tuple[int, float] | None = state.get("stalled")
+        self._stalled = self._render is not None
+        if state:
+            self._last = {(code, device): when for code, device, when in state["cooldowns"]}
+        else:
+            # Legacy event-only history.
+            self._last = {(a["code"], a["device_id"]): a["time"] for a in reversed(activity.alerts())
+                          if a["code"] != "alert.test"}
+
+    @contextmanager
+    def _observation(self, now: float) -> Iterator[None]:
+        with self._lock, self.activity.observation() as state:
+            self._last = {key: t for key, t in self._last.items() if now - t < self.config.cooldown_seconds}
+            try:
+                yield
+            finally:
+                if state or self._full or self._stalled or self._last:
+                    state.update(full=sorted(self._full), stalled=self._render if self._stalled else None,
+                                 cooldowns=[(*key, t) for key, t in self._last.items()])
+
+    def _expire_devices(self, now: float) -> None:
+        # Give restored disk conditions a full observation window after startup.
+        for device in self._full - {"host"}:
+            self._seen.setdefault(device, now)
+        for device, seen in list(self._seen.items()):
+            if now - seen < DEVICE_TTL:
+                continue
+            del self._seen[device]
+            self._online.pop(device, None)
+            self._reported.pop(device, None)
+            self._pending.pop(device, None)
+            if device != "host":
+                self._full.discard(device)
+        self._links = {alias: device for alias, device in self._links.items() if device in self._seen}
+
+    def wake_id(self, device: str) -> str:
+        with self._lock:
+            return self._links.get(device, device)
+
+    def timeline(self, limit: int, kind: str | None, device_id: str | None) -> list[Event]:
+        # A wake may predate the first linked fleet sample. Resolve its original
+        # LAN ID before applying filters and limits, without rewriting history.
+        with self._lock:
+            links = self._links.copy()
+        if not links:
+            return self.activity.recent(limit, kind, device_id)
+        selected = links.get(device_id, device_id) if device_id else device_id
+        events = self.activity.recent(LIMIT, kind)
+        for event in events:
+            if event["code"] == "wake.sent":
+                event["device_id"] = links.get(event["device_id"], event["device_id"])
+        return [e for e in events if selected is None or selected == e["device_id"]][:limit]
 
     def summary(self) -> dict[str, Any]:
         alerts = self.activity.alerts()
         count = sum(not a["acked"] for a in alerts)
         return {"alerts": alerts, "unread_count": count, "active_count": count, "config": self.config.summary()}
 
-    def send_test(self) -> dict[str, Any]:
-        alert = self.activity.add("alert.test")
-        return {"alert": alert, "delivery": deliver(self.config, alert)}
+    async def send_test(self) -> dict[str, Any]:
+        alert = await asyncio.to_thread(self.activity.add, "alert.test")
+        results = self.deliveries.enqueue(alert)
+        if results:
+            await asyncio.wait(results.values(), timeout=DELIVERY_SECONDS)
+        delivery = {key: result.done() and result.result() for key, result in results.items()}
+        return {"alert": alert, "delivery": delivery}
 
     def _trigger(self, code: str, device: str, now: float, out: list[Event]) -> bool:
         last = self._last.get((code, device))
@@ -152,7 +268,8 @@ class Alerts:
             return []
         now = time.time() if now is None else now
         out: list[Event] = []
-        with self._lock:
+        with self._observation(now):
+            self._expire_devices(now)
             observed = set()
             for row in snapshot.get("devices") or ():
                 if not isinstance(row, dict):
@@ -160,6 +277,10 @@ class Alerts:
                 device = row.get("id")
                 if not isinstance(device, str) or not DEVICE_ID.fullmatch(device):
                     continue
+                self._seen[device] = now
+                for alias in (row.get("lan_id"), row.get("wol_id")):
+                    if alias != device and isinstance(alias, str) and DEVICE_ID.fullmatch(alias):
+                        self._links[alias] = device
                 self._disk(device, row.get("disk_percent"), now, out)
                 if row.get("status") not in ("online", "offline"):
                     continue
@@ -189,54 +310,69 @@ class Alerts:
         out: list[Event] = []
         done, total = progress["frames_done"], progress["frames_total"]
         last = progress.get("last_frame_mtime")
-        with self._lock:
-            if not done or done >= total or last is None:
-                if self._render and done >= total:
+        with self._observation(now):
+            if done >= total:
+                if self._render:
                     self.activity.add("job.complete", now=now)
                 self._render = None
                 self._stalled = False
                 return out
-            if self._render != (done, last):
+            if not done or last is None:
+                return out
+            # Deleting frames can lower both counters. Keep the last real
+            # progress watermark until a new frame or a newer write appears.
+            if self._render is None or done > self._render[0] or last > self._render[1]:
                 if self._render is None:
                     self.activity.add("job.started", now=now)
                 elif self._stalled:
                     self.activity.add("job.resumed", now=now)
                 self._render = (done, last)
                 self._stalled = False
-            if not self._stalled and now - last >= self.config.stall_seconds:
+            if not self._stalled and now - self._render[1] >= self.config.stall_seconds:
                 self._stalled = self._trigger("alert.stalled", "host", now, out)
         return out
 
-    def sample(self, settings: Settings) -> None:
-        if settings.demo_mode:
-            return
+    def collect_fleet(self, settings: Settings) -> tuple[dict[str, Any], list[Event]]:
+        # Serialize the read itself, not just mutation of detector state.
+        with self._collection_lock:
+            try:
+                snapshot = get_fleet_status(wol_allowlist=settings.wol_allowlist)
+                return snapshot, self.observe_fleet(snapshot)
+            except Exception:
+                self.observe_fleet({"devices": []})
+                raise
+
+    def sample(self, settings: Settings) -> list[Event]:
         out: list[Event] = []
+        if settings.demo_mode or settings.hosted_demo:
+            return out
         try:
             disk = shutil.disk_usage(settings.fleet_db_path.parent)
             if disk.total:
-                with self._lock:
-                    self._disk("host", 100 * (disk.total - disk.free) / disk.total, time.time(), out)
+                now = time.time()
+                with self._observation(now):
+                    self._disk("host", 100 * (disk.total - disk.free) / disk.total, now, out)
         except OSError:
             pass
         try:
-            snapshot = get_fleet_status(wol_allowlist=settings.wol_allowlist)
-            out.extend(self.observe_fleet(snapshot))
-        except (OSError, ValueError, TypeError, AttributeError):
-            logging.getLogger(__name__).warning("Fleet sample unavailable")
+            _, events = self.collect_fleet(settings)
+            out.extend(events)
+        except Exception:
+            logger.warning("Fleet sample unavailable")
         if settings.blender_render_dir:
             try:
                 progress = inspect_render_progress(str(settings.blender_render_dir), settings.blender_total_frames)
                 out.extend(self.observe_render(progress))
             except (OSError, ValueError, TypeError, KeyError):
-                logging.getLogger(__name__).warning("Render sample unavailable")
-        for event in out:
-            deliver(self.config, event)
+                logger.warning("Render sample unavailable")
+        return out
 
     async def monitor(self, settings: Settings) -> None:
-        while not settings.demo_mode:
+        while not (settings.demo_mode or settings.hosted_demo):
             await asyncio.sleep(POLL_SECONDS)
             try:
-                await asyncio.to_thread(self.sample, settings)
+                for event in await asyncio.to_thread(self.sample, settings):
+                    self.deliveries.enqueue(event)
             except Exception:
                 # A broken adapter must not terminate monitoring or expose its details.
-                logging.getLogger(__name__).warning("Alert sampling interrupted")
+                logger.warning("Alert sampling interrupted")

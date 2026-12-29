@@ -207,6 +207,45 @@ async function verifyPreview(page) {
   await visibleText(page, "#preview-content", "sample text");
 }
 
+async function verifyDeepAlertFocus(page, width, screenshot) {
+  const events = Array.from({length: 50}, (_, index) => ({
+    id: "fixture-" + index, time: 1700000000 - index, device_id: "lab",
+    kind: "alert", message: "Disk nearly full", acked: false,
+  }));
+  const routes = /\/api\/(alerts|timeline)(\/|\?|$)/;
+  const respond = route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("/ack")) {
+      const event = events.find(item => item.id === path.split("/")[3]);
+      event.acked = true;
+      return route.fulfill({json: {alert: event}});
+    }
+    return route.fulfill({json: path.endsWith("/alerts")
+      ? {mode: "live", config: {}, alerts: events} : {mode: "live", events}});
+  };
+  await page.route(routes, respond);
+  try {
+    await page.click("#activity-open");
+    await page.selectOption("#activity-kind", "unread");
+    const button = index => page.locator('[data-ack="fixture-' + index + '"]');
+    for (const [current, next] of [[38, 39], [49, 48]]) {
+      await button(current).focus();
+      await page.keyboard.press("Enter");
+      await page.waitForSelector('[data-ack="fixture-' + next + '"]:focus');
+      assert.ok(await button(next).evaluate(el => {
+        const viewport = el.closest(".activity-body").getBoundingClientRect();
+        const rect = el.getBoundingClientRect();
+        return rect.top >= viewport.top && rect.bottom <= viewport.bottom;
+      }), "Focused acknowledgement must remain visible");
+    }
+    await screenshot(page, "activity-scrolled-" + width + ".png");
+    await page.keyboard.press("Escape");
+    await page.waitForSelector("#activity-open:focus");
+  } finally {
+    await page.unroute(routes, respond);
+  }
+}
+
 export async function verifyLive(browser, url, screenshot, checkWidth) {
   const setup = await fetch(url);
   assert.ok(setup.ok && (await setup.text()).includes("serve --bg --https=" + new URL(url).port));
@@ -293,6 +332,7 @@ export async function verifyLive(browser, url, screenshot, checkWidth) {
     await testRow.waitFor({state: "detached"});
     await page.keyboard.press("Escape");
     await page.waitForSelector("#activity-open:focus");
+    await verifyDeepAlertFocus(page, width, screenshot);
     await tab("files");
     if (!mobile) {
       await verifyClipboard(page);

@@ -14,7 +14,7 @@ from urllib.parse import quote
 from pathlib import Path
 from typing import Any
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.exceptions import RequestValidationError
 from fastapi.exception_handlers import request_validation_exception_handler
@@ -28,7 +28,7 @@ from nodehq.audit import configure_audit, record
 from nodehq.config import Settings, enabled, load_settings, validate_bind
 from nodehq.security import PathTraversalError, is_denied_path_segment, verify_host, verify_mutating_origin, verify_request_access, verify_ws_access
 from nodehq.services.activity import Activity, ActivityHandler, DEVICE_ID, LIMIT
-from nodehq.services.alerts import AlertConfig, Alerts, deliver
+from nodehq.services.alerts import AlertConfig, Alerts
 from nodehq.services.clipboard import ClipNotFound, Kind
 from nodehq.services.files import list_directory, preview_file, open_shared_file
 from nodehq.services.fleet import get_fleet_status
@@ -197,7 +197,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         raise ValueError("Launch the no-auth preview with python -m nodehq or nodehq")
     docs = enabled("NODEHQ_ENABLE_DOCS")
     demo_alerts = Alerts(Activity.demo(), AlertConfig())
-    alerts = demo_alerts if cfg.demo_mode else Alerts(Activity.live(cfg), AlertConfig.from_env())
+    alerts = demo_alerts if cfg.demo_mode or cfg.hosted_demo else Alerts(Activity.live(cfg), AlertConfig.from_env())
     audit = configure_audit(cfg)
     if not cfg.demo_mode:
         audit.addHandler(ActivityHandler(alerts.activity))
@@ -227,7 +227,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         transfer_sweep = asyncio.create_task(sweep_transfers())
         monitor = asyncio.create_task(alerts.monitor(cfg))
         try:
-            yield
+            async with alerts.deliveries.running():
+                yield
         finally:
             for task in (sweep, transfer_sweep, monitor):
                 task.cancel()
@@ -242,10 +243,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.audit = audit
     app.state.alerts = alerts
     app.state.settings = cfg
-    app.state.token_store = TokenUsageStore(":memory:" if cfg.demo_mode else cfg.fleet_db_path)
+    demo_tokens = TokenUsageStore(":memory:")
+    app.state.token_store = demo_tokens if cfg.demo_mode or cfg.hosted_demo else TokenUsageStore(cfg.fleet_db_path)
     app.state.local_ai = LocalAITelemetryService(
         cfg.llama_server_url,
         token_store=app.state.token_store,
+        cloud_input_usd_per_1m=cfg.cloud_input_usd_per_1m,
+        cloud_output_usd_per_1m=cfg.cloud_output_usd_per_1m,
+    )
+    demo_ai = LocalAITelemetryService(
+        "", token_store=demo_tokens,
         cloud_input_usd_per_1m=cfg.cloud_input_usd_per_1m,
         cloud_output_usd_per_1m=cfg.cloud_output_usd_per_1m,
     )
@@ -341,10 +348,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"mode": "demo" if _is_demo(demo) else "live", **feed.summary()}
 
     @app.post("/api/alerts/test")
-    def api_alert_test(demo: bool = False):
+    async def api_alert_test(demo: bool = False):
         if _is_demo(demo):
             raise HTTPException(403, "Read-only demo")
-        return alerts.send_test()
+        return await alerts.send_test()
 
     @app.post("/api/alerts/{id}/ack")
     def api_alert_ack(id: str, demo: bool = False):
@@ -360,19 +367,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                      device_id: str | None = None, demo: bool = False):
         feed = demo_alerts if _is_demo(demo) else alerts
         return {"mode": "demo" if _is_demo(demo) else "live",
-                "events": feed.activity.recent(limit, kind, device_id)}
+                "events": feed.timeline(limit, kind, device_id)}
 
     # --- Fleet & Constellation & WoL ---
     @app.get("/api/fleet")
-    def api_fleet(background: BackgroundTasks, demo: bool | None = Query(default=None)) -> dict[str, Any]:
-        snapshot = get_fleet_status(
-            demo=_is_demo(demo),
-            windows_hostname=app.state.settings.windows_agent_hostname,
-            wol_allowlist=cfg.wol_allowlist,
-        )
-        if not _is_demo(demo):
-            for event in alerts.observe_fleet(snapshot):
-                background.add_task(deliver, alerts.config, event)
+    async def api_fleet(demo: bool | None = Query(default=None)) -> dict[str, Any]:
+        if _is_demo(demo):
+            return get_fleet_status(demo=True)
+        snapshot, events = await asyncio.to_thread(alerts.collect_fleet, cfg)
+        for event in events:
+            alerts.deliveries.enqueue(event)
         return snapshot
 
     @app.get("/api/fleet/topology")
@@ -385,17 +389,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             result = app.state.v2.wake_device(device_id=device_id, demo=_is_demo(demo))
             if not _is_demo(demo):
-                alerts.activity.add("wake.sent", device_id if DEVICE_ID.fullmatch(device_id) else "host")
+                linked = alerts.wake_id(device_id)
+                alerts.activity.add("wake.sent", linked if DEVICE_ID.fullmatch(linked) else "host")
             return result
         except (UnknownDeviceError, NodeHQError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/telemetry/windows")
     def api_windows_telemetry(demo: bool | None = Query(default=None)) -> dict[str, Any]:
-        return get_windows_telemetry(
-            demo=_is_demo(demo),
-            hostname=app.state.settings.windows_agent_hostname,
-        )
+        if _is_demo(demo):
+            return get_windows_telemetry(demo=True)
+        return get_windows_telemetry(hostname=cfg.windows_agent_hostname)
 
     # --- Local AI + Models + Throughput Test + 24h Tokens ---
     _PLACEHOLDER_MODELS = {"Not connected", "Not configured", "No model loaded", "Unknown model", "llama-server model", ""}
@@ -425,7 +429,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/local-ai")
     async def api_local_ai(demo: bool | None = Query(default=None)) -> dict[str, Any]:
         effective = _is_demo(demo)
-        snap = await app.state.local_ai.get_snapshot(
+        service = demo_ai if effective else app.state.local_ai
+        snap = await service.get_snapshot(
             demo=effective, demo_model=app.state.v2.demo_model() if effective else None
         )
         snap["models"] = await _models_with_active(effective, snap)
@@ -436,9 +441,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/local-ai/tokens-24h")
     def api_local_ai_tokens_24h(demo: bool | None = Query(default=None)) -> dict[str, Any]:
         mode = "demo" if _is_demo(demo) else "live"
+        store = demo_tokens if mode == "demo" else app.state.token_store
         if mode == "demo":
-            app.state.token_store.ensure_demo_seed()
-        return app.state.token_store.get_24h_summary(
+            store.ensure_demo_seed()
+        return store.get_24h_summary(
             mode=mode,
             input_usd_per_1m=app.state.settings.cloud_input_usd_per_1m,
             output_usd_per_1m=app.state.settings.cloud_output_usd_per_1m,
@@ -725,7 +731,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if demo or terminal.mode != "tmux":
             yield
             if not demo:
-                alerts.activity.add(event.replace("tmux.", "terminal."))
+                alerts.activity.add_terminal(event.replace("tmux.", "terminal."))
             return
         try:
             yield
@@ -773,14 +779,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         default_session = terminal.default_session(effective)
         live_tmux = not effective and terminal.mode == "tmux"
 
+        def run_action(event, action, *args):
+            # Keep the command, audit projection and history I/O on the same worker.
+            with tmux_action(websocket, event, effective):
+                return action(*args, demo=effective)
+
         async def attach(name):
             if cfg.hosted_demo:
                 known = {item["name"] for item in terminal.list_sessions(True)}
                 clean = "".join(ch for ch in str(name).strip() if ch.isalnum() or ch in {"-", "_"})[:32]
                 if clean not in known:
                     name = default_session
-            with tmux_action(websocket, "tmux.attach", effective):
-                attached = await asyncio.to_thread(terminal.attach, name, demo=effective)
+            attached = await asyncio.to_thread(run_action, "tmux.attach", terminal.attach, name)
             await websocket.send_json({"type": "attached", "session": attached["session"], "mode": attached["mode"],
                                        "host": "mac-studio.tailnet.ts.net" if effective else socket.gethostname(),
                                        "cwd": attached["cwd"], "lines": attached["banner"],
@@ -821,7 +831,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     close_code = 1008
                 if close_code:
                     if not effective and terminal.mode == "tmux":
-                        record(websocket, "tmux.message", "rejected")
+                        await asyncio.to_thread(record, websocket, "tmux.message", "rejected")
                     await websocket.close(code=close_code, reason="Terminal message limit exceeded or unsupported frame")
                     return
                 received.append(now)
@@ -836,13 +846,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 elif cfg.hosted_demo:
                     await websocket.send_json({"type": "error", "detail": "Read-only demo"})
                 elif msg.get("type") == "create":
-                    with tmux_action(websocket, "tmux.create", effective):
-                        created = await asyncio.to_thread(terminal.create_session, str(msg.get("name", "")), demo=effective)
+                    created = await asyncio.to_thread(run_action, "tmux.create", terminal.create_session,
+                                                      str(msg.get("name", "")))
                     session, last_pane = await attach(created["name"])
                 elif msg.get("type", "input") == "input":
                     cmd = str(msg.get("data", ""))
-                    with tmux_action(websocket, "tmux.input", effective):
-                        lines = await asyncio.to_thread(terminal.execute_command, session, cmd, demo=effective)
+                    lines = await asyncio.to_thread(run_action, "tmux.input", terminal.execute_command, session, cmd)
                     if live_tmux:
                         if cmd.strip():
                             await websocket.send_json({"type": "snapshot", "session": session, "lines": lines})

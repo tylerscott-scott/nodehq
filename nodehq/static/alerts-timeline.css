@@ -149,7 +149,8 @@
   color: var(--secondary);
 }
 #activity-list time { font-variant-numeric: tabular-nums; }
-#activity-list button { padding-inline: 6px; }
+#activity-list button { padding-inline: 6px; scroll-margin-block: 8px; }
+#activity-list button[aria-disabled="true"] { color: var(--secondary); cursor: progress; }
 @media (max-width: 640px) {
   #activity-open { min-height: 44px; padding: 0 8px; }
   #activity-open span:first-of-type { display: none; }

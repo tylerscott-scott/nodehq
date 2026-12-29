@@ -101,3 +101,18 @@ def test_assets_and_routes(client):
         assert mime in types, (path, mime)
         assert response.content.startswith(magic), path
         assert response.content == file.read_bytes(), path
+
+
+def test_dashboard_palette_excludes_orange_and_purple():
+    import colorsys
+
+    for filename in ("styles.css", "alerts-timeline.css", "app.js"):
+        source = (STATIC_DIR / filename).read_text()
+        colors = [tuple(bytes.fromhex(value)) for value in re.findall(r"#([a-fA-F0-9]{6})(?:[a-fA-F0-9]{2})?\b", source)]
+        colors.extend(tuple(map(int, rgb)) for rgb in re.findall(
+            r"rgba?\(\s*(\d+),\s*(\d+),\s*(\d+)", source))
+        assert colors
+        for color in colors:
+            hue, saturation, _ = colorsys.rgb_to_hsv(*(value / 255 for value in color))
+            if saturation > 0.08:
+                assert not (15 <= hue * 360 <= 55 or 245 <= hue * 360 <= 320), (filename, color)

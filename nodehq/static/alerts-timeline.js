@@ -20,14 +20,23 @@ export function initActivity({ apiUrl, demo, fleetDevices }) {
   let previous = null;
   let events = [];
   let unread = new Set();
-  let revision = 0;
+  let timer;
+  let refreshing;
+  let refreshAgain = false;
+  const acknowledging = new Set();
   let rendering = "";
   let sending = false;
 
   async function request(path, method = "GET") {
-    const response = await fetch(apiUrl(path), { method, cache: "no-store" });
-    if (!response.ok) throw new Error("Request failed");
-    return response.json();
+    const controller = new AbortController();
+    const deadline = setTimeout(() => controller.abort(), 30000);
+    try {
+      const response = await fetch(apiUrl(path), { method, cache: "no-store", signal: controller.signal });
+      if (!response.ok) throw new Error("Request failed");
+      return await response.json();
+    } finally {
+      clearTimeout(deadline);
+    }
   }
 
   function updateToggle() {
@@ -91,6 +100,7 @@ export function initActivity({ apiUrl, demo, fleetDevices }) {
     if (key === rendering) return;
     rendering = key;
     const focused = document.activeElement?.dataset.ack;
+    const oldIndex = focused ? Array.from(list.children).indexOf(document.activeElement.closest("li")) : -1;
     const rows = filtered.map(event => {
       const row = document.createElement("li");
       const text = document.createElement("div");
@@ -109,6 +119,7 @@ export function initActivity({ apiUrl, demo, fleetDevices }) {
           button.type = "button";
           button.textContent = "Acknowledge";
           button.dataset.ack = event.id;
+          if (acknowledging.has(event.id)) button.setAttribute("aria-disabled", "true");
           button.setAttribute("aria-label", "Acknowledge " + event.message + " for " + deviceName(event.device_id));
           row.append(button);
         }
@@ -116,14 +127,45 @@ export function initActivity({ apiUrl, demo, fleetDevices }) {
       return row;
     });
     list.replaceChildren(...rows);
-    if (focused) (list.querySelector('[data-ack="' + focused + '"]') || kind).focus({ preventScroll: true });
+    if (oldIndex >= 0 && sheet.open) {
+      // Prefer the same alert, then the closest actionable row, looking
+      // forward first on ties. The unread filter can remove the whole row.
+      let target = list.querySelector('[data-ack="' + focused + '"]');
+      for (let offset = 0; !target && offset <= rows.length; offset++) {
+        target = rows[oldIndex + offset]?.querySelector("[data-ack]") ||
+          rows[oldIndex - offset]?.querySelector("[data-ack]");
+      }
+      target ||= kind;
+      target.focus({ preventScroll: true });
+      target.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
   }
 
-  async function refresh() {
-    const current = ++revision;
+  // Coalesce manual refreshes during a poll, including actions that need
+  // fresh data after a write. Never invalidate a slow successful response.
+  function refresh() {
+    clearTimeout(timer);
+    if (refreshing) {
+      refreshAgain = true;
+      return refreshing;
+    }
+    refreshing = (async () => {
+      try {
+        do {
+          refreshAgain = false;
+          await refreshOnce();
+        } while (refreshAgain);
+      } finally {
+        refreshing = null;
+        timer = setTimeout(refresh, 15000);
+      }
+    })();
+    return refreshing;
+  }
+
+  async function refreshOnce() {
     try {
       const data = await request("/api/alerts");
-      if (current !== revision) return;
       unread = new Set(data.alerts.filter(a => !a.acked).map(a => a.id));
       byId("badge").hidden = !unread.size;
       byId("badge").textContent = unread.size;
@@ -139,7 +181,6 @@ export function initActivity({ apiUrl, demo, fleetDevices }) {
       previous = new Set(data.alerts.map(a => a.id));
       if (!sheet.open) return;
       const timeline = await request("/api/timeline?limit=500");
-      if (current !== revision) return;
       events = timeline.events;
       const devices = new Set(events.map(event => event.device_id));
       if (device.value) devices.add(device.value);
@@ -150,7 +191,6 @@ export function initActivity({ apiUrl, demo, fleetDevices }) {
       byId("error").textContent = "";
       render();
     } catch {
-      if (current !== revision) return;
       byId("empty").textContent = "";
       byId("error").textContent = "Couldn’t refresh activity. Retrying shortly.";
       open.setAttribute("aria-label", "Activity & Alerts, refresh failed");
@@ -176,16 +216,21 @@ export function initActivity({ apiUrl, demo, fleetDevices }) {
 
   list.addEventListener("click", async event => {
     const button = event.target.closest("[data-ack]");
-    if (demo || !button || button.disabled) return;
-    button.disabled = true;
+    if (demo || !button || acknowledging.has(button.dataset.ack)) return;
+    // Keep the button focusable while the POST is in flight.
+    const id = button.dataset.ack;
+    acknowledging.add(id);
+    button.setAttribute("aria-disabled", "true");
+    button.focus({ preventScroll: true });
     try {
       await request("/api/alerts/" + encodeURIComponent(button.dataset.ack) + "/ack", "POST");
       result.textContent = "Alert acknowledged.";
       await refresh();
-      if (sheet.open) (list.querySelector("[data-ack]") || kind).focus({ preventScroll: true });
     } catch {
-      button.disabled = false;
       byId("error").textContent = "Couldn’t acknowledge this alert. Try again.";
+    } finally {
+      acknowledging.delete(id);
+      list.querySelector('[data-ack="' + id + '"]')?.removeAttribute("aria-disabled");
     }
   });
 
@@ -202,5 +247,4 @@ export function initActivity({ apiUrl, demo, fleetDevices }) {
   window.addEventListener("storage", updateToggle);
   updateToggle();
   refresh();
-  setInterval(refresh, 15000);
 }

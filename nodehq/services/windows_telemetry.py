@@ -297,6 +297,7 @@ def collect_telemetry(
 def get_windows_telemetry(demo: bool = False, hostname: str = DEFAULT_HOSTNAME) -> dict[str, Any]:
     """Return clearly labeled Demo Windows telemetry or live collector snapshot."""
     if demo:
+        hostname = DEFAULT_HOSTNAME
         now = time.time()
         wave = math.sin(now / 9.0)
         demo_providers = Providers(

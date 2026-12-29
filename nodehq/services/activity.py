@@ -11,10 +11,10 @@ import tempfile
 import threading
 import time
 from collections import deque
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from itertools import islice
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from uuid import uuid4
 
 from nodehq.config import Settings
@@ -57,6 +57,9 @@ class Activity:
         self.path = path
         self._events: deque[Event] = deque(maxlen=LIMIT)
         self._lock = threading.RLock()
+        self._last_input: float | None = None
+        self._batch = False
+        self._checkpoint: dict[str, Any] = {}
         if path is not None:
             self._restore(path)
 
@@ -88,6 +91,15 @@ class Activity:
                 info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                     raise ValueError("Activity requires a single-link regular file")
+                os.fchmod(fd, 0o600)
+                # A private checkpoint precedes the bounded event tail. Older files
+                # contain events only. Never expose checkpoint data through recent().
+                header = stream.readline(1024 * 1024)
+                if header.startswith(b'{"monitor":') and header.endswith(b"\n"):
+                    try:
+                        self._restore_checkpoint(json.loads(header)["monitor"])
+                    except (ValueError, TypeError, KeyError, RecursionError):
+                        pass
                 stream.seek(max(0, info.st_size - LIMIT * 512))
                 for line in stream:
                     try:
@@ -110,6 +122,42 @@ class Activity:
             self.path = None
             logging.getLogger(__name__).warning("Activity history unavailable. Using memory.")
 
+    def _restore_checkpoint(self, state: dict[str, Any]) -> None:
+        full, stalled, cooldowns = state["full"], state["stalled"], state["cooldowns"]
+        if not isinstance(full, list) or not all(DEVICE_ID.fullmatch(device) for device in full):
+            return
+        if stalled is not None:
+            done, last = stalled
+            if type(done) is not int or done <= 0 or type(last) not in (int, float) or not 0 <= last < 1e12:
+                return
+            stalled = (done, last)
+        restored = []
+        for code, device, when in cooldowns:
+            if (code not in ("alert.disk", "alert.stalled", "alert.online", "alert.offline")
+                    or not DEVICE_ID.fullmatch(device) or type(when) not in (int, float) or not 0 <= when < 1e12):
+                return
+            restored.append((code, device, when))
+        self._checkpoint = {"full": full, "stalled": stalled, "cooldowns": restored}
+
+    @property
+    def checkpoint(self) -> dict[str, Any]:
+        return self._checkpoint
+
+    @contextmanager
+    def observation(self) -> Iterator[dict[str, Any]]:
+        """Commit events and their detector state together, including silent recoveries."""
+        with self._lock:
+            latest = self._events[-1] if self._events else None
+            state = self._checkpoint.copy()
+            self._batch = True
+            try:
+                yield state
+            finally:
+                self._batch = False
+                if state != self._checkpoint or (self._events and self._events[-1] is not latest):
+                    self._checkpoint = state
+                    self._save()
+
     def _save(self) -> None:
         if self.path is None:
             return
@@ -120,6 +168,8 @@ class Activity:
                 raise OSError
             with tempfile.NamedTemporaryFile("w", dir=self.path.parent, delete=False, encoding="utf-8") as stream:
                 tmp = Path(stream.name)
+                if self._checkpoint:
+                    stream.write(json.dumps({"monitor": self._checkpoint}, separators=(",", ":")) + "\n")
                 for event in self._events:
                     stream.write(json.dumps(event, separators=(",", ":")) + "\n")
             os.replace(tmp, self.path)
@@ -137,8 +187,18 @@ class Activity:
                  "code": code, "device_id": device_id, "alert_id": alert_id}
         with self._lock:
             self._events.append(event)
-            self._save()
+            if not self._batch:
+                self._save()
         return self._public(event)
+
+    def add_terminal(self, code: str) -> None:
+        with self._lock:
+            if code == "terminal.input":
+                now = time.monotonic()
+                if self._last_input is not None and now - self._last_input < 30:
+                    return
+                self._last_input = now
+            self.add(code)
 
     @staticmethod
     def _public(event: Event) -> Event:
