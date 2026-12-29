@@ -11,6 +11,7 @@ from unittest.mock import Mock
 from urllib.parse import quote
 
 from fastapi.testclient import TestClient
+from PIL import ImageColor
 import pytest
 
 from nodehq.config import load_settings
@@ -22,7 +23,10 @@ from nodehq.services.v2_services import inspect_render_progress
 
 SESSIONS = "/api/terminal/sessions"
 HEADERS = {"Tailscale-User-Login": "operator", "Origin": "http://localhost"}
-LISTING = "build_1|2|0|$3|100|200 300 401\nbuild_10|1|1|$4|100|400 399\n"
+GENERATION = "42-90-100"
+IDENTITY = {"session_id": "$3", "generation": GENERATION}
+LISTING = "build_1|2|0|$3|42-90-100|%6|200 300 401\nbuild_10|1|1|$4|42-90-100|%7|400 399\n"
+OK = "nodehq-ok\n"
 
 
 def result(output="", code=0, error=""):
@@ -46,7 +50,7 @@ def live(settings, tmux, tmp_path):
 
 
 def stop(client, name="build_1", **kwargs):
-    kwargs.setdefault("params", {"session_id": "$3"})
+    kwargs.setdefault("params", IDENTITY)
     return client.post(f"{SESSIONS}/{quote(name, safe='')}/stop", headers=HEADERS, **kwargs)
 
 
@@ -62,12 +66,15 @@ def test_invalid_names_are_rejected_before_tmux(live, tmux, name):
 
 
 def test_one_exact_session_only_and_private_audit(live, tmux):
-    response = stop(live, params={"session_id": "$3"})
+    tmux.side_effect = [result(LISTING), result(OK)]
+    response = stop(live)
     assert response.status_code == 200
     assert response.json() == {"ok": True, "session": "build_1", "stopped": True}
     listing, kill = tmux.call_args_list
     assert listing.args[0][:3] == ["tmux", "list-sessions", "-F"]
-    assert kill.args[0] == ["tmux", "kill-session", "-t", "$3"]
+    assert kill.args[0][1:5] == ["if-shell", "-F", "-t", "$3:"]
+    assert kill.args[0][5] == "#{==:#{session_id}|#{pid}-#{start_time}-#{session_created}|#{session_name},$3|42-90-100|build_1}"
+    assert kill.args[0][6].endswith("kill-session -t '$3'")
     assert all(call.kwargs["shell"] is False and call.kwargs["timeout"] == 2 for call in (listing, kill))
     audit = live.app.state.settings.audit_log.read_text()
     event = json.loads(audit)
@@ -83,7 +90,7 @@ def test_replacement_between_listing_and_kill_is_untouched(live, tmux):
             sessions.clear()
             sessions["$9"] = "build_1"
             return result(LISTING)
-        assert argv[1:] == ["kill-session", "-t", "$3"]
+        assert argv[1] == "if-shell" and argv[-1].endswith("kill-session -t '$3'")
         return result(code=1, error="can't find session: $3")
 
     tmux.side_effect = replace_before_kill
@@ -92,7 +99,8 @@ def test_replacement_between_listing_and_kill_is_untouched(live, tmux):
 
 
 def test_stop_requires_valid_client_and_listed_ids(live, tmux):
-    for params in ({}, {"session_id": ""}, {"session_id": "=build_1"}):
+    for params in ({}, {"session_id": "$3"}, {**IDENTITY, "session_id": ""},
+                   {**IDENTITY, "session_id": "=build_1"}, {**IDENTITY, "generation": "42-90-100;"}):
         assert stop(live, params=params).status_code == 400
     tmux.assert_not_called()
     for listing in ("build_1|1|0\n", LISTING.replace("$3", ""), LISTING.replace("$3", "build*")):
@@ -114,45 +122,90 @@ def test_failed_listing_is_unavailable_not_empty(live, tmux, failure):
 
 
 def test_explicit_create_keeps_the_id_returned_by_tmux(live, tmux):
-    tmux.side_effect = [result("$3\n"), result(LISTING.replace("$3", "$9"))]
+    tmux.side_effect = [result("$3|42-90-100\n"), result(LISTING.replace("$3", "$9"))]
     response = live.post(SESSIONS, headers=HEADERS, json={"name": "build_1"})
     assert response.is_success
     assert response.json()["session"]["session_id"] == "$3"
     assert response.json()["sessions"][0]["session_id"] == "$9"
     assert tmux.call_args_list[0].args[0][1:] == [
-        "new-session", "-d", "-P", "-F", "#{session_id}", "-s", "build_1",
+        "new-session", "-d", "-P", "-F", "#{session_id}|#{pid}-#{start_time}-#{session_created}", "-s", "build_1",
     ]
 
 
 def test_live_reconnect_never_creates_or_attaches_replacement(live, tmux):
     for name in ("gone", "build_1"):
-        with live.websocket_connect(f"ws://localhost/ws/terminal?session={name}&session_id=$9",
+        with live.websocket_connect(f"ws://localhost/ws/terminal?session={name}&session_id=$9&generation=42-90-100",
                                     headers=HEADERS) as socket:
             assert socket.receive_json()["type"] == "error"
     assert [call.args[0][1] for call in tmux.call_args_list] == ["list-sessions"] * 2
 
 
+@pytest.mark.parametrize("replacement", ["43-90-100", "42-91-100", "42-90-101"])
+def test_reused_id_cannot_stop_replacement(live, tmux, replacement):
+    tmux.return_value = result(LISTING.replace(GENERATION, replacement))
+    assert stop(live).status_code == 404
+    assert tmux.call_count == 1
+    # A restart after validation makes if-shell skip its command (exit 0,
+    # no success marker). Never retry against the replacement.
+    tmux.side_effect = [result(LISTING), result()]
+    assert stop(live).status_code == 404
+    assert tmux.call_count == 3
+
+
+def test_confirmed_creation_survives_listing_failure(live, tmux):
+    tmux.side_effect = [result("$3|42-90-100\n"), result(code=1, error="private-path")]
+    response = live.post(SESSIONS, headers=HEADERS, json={"name": "build_1"})
+    assert response.is_success and "private-path" not in response.text
+    assert response.json()["sessions"] is None
+    assert response.json()["session"] == {**IDENTITY, "name": "build_1", "windows": 1,
+                                           "attached": False, "mode": "tmux"}
+    assert json.loads(live.app.state.settings.audit_log.read_text())["result"] == "ok"
+
+
 def test_live_pane_and_key_use_attached_identity(live, tmux):
-    tmux.side_effect = [result(LISTING), result("Building"), result(LISTING), result(LISTING), result()]
-    with live.websocket_connect("ws://localhost/ws/terminal?session=build_1&session_id=$3",
+    switched = LISTING.replace("%6", "%8")
+    tmux.side_effect = [result(LISTING), result(OK + "Building"), result(switched), result(switched), result(OK)]
+    with live.websocket_connect("ws://localhost/ws/terminal?session=build_1&session_id=$3&generation=42-90-100",
                                 headers=HEADERS) as socket:
-        assert socket.receive_json()["session_id"] == "$3"
-    assert tmux.call_args_list[1].args[0][1:4] == ["capture-pane", "-t", "$3:"]
-    response = live.post("/api/terminal/key", headers=HEADERS,
-                         json={"session": "build_1", "session_id": "$3", "key": "C-c"})
+        attached = socket.receive_json()
+        assert attached["session_id"] == "$3" and attached["generation"] == GENERATION
+        assert attached["pane_id"] == "%6" and attached["lines"] == ["Building"]
+    capture = tmux.call_args_list[1].args[0]
+    assert capture[1:5] == ["if-shell", "-F", "-t", "$3:.%6"]
+    assert "capture-pane -t '%6'" in capture[-1]
+    key = {**IDENTITY, "session": "build_1", "pane_id": "%6", "key": "C-c"}
+    response = live.post("/api/terminal/key", headers=HEADERS, json=key)
     assert response.is_success
-    assert tmux.call_args.args[0][1:] == ["send-keys", "-t", "$3:", "C-c"]
+    send = tmux.call_args.args[0]
+    assert send[1:5] == capture[1:5]
+    assert "#{pane_synchronized},$3|42-90-100|%6|0}" in send[5]
+    assert send[-1].endswith("send-keys -t '%6' C-c")
     tmux.side_effect = [result(LISTING.replace("$3", "$9"))]
-    response = live.post("/api/terminal/key", headers=HEADERS,
-                         json={"session": "build_1", "session_id": "$3", "key": "C-c"})
-    assert response.status_code == 400
+    assert live.post("/api/terminal/key", headers=HEADERS, json=key).status_code == 400
     assert tmux.call_args.args[0][1] == "list-sessions"
+    tmux.side_effect = [result(LISTING), result()]
+    assert live.post("/api/terminal/key", headers=HEADERS, json=key).status_code == 400
+
+
+@pytest.mark.parametrize("name", ["build prod", "b" * 80, "build|test"])
+def test_toolbar_accepts_exact_listed_names_without_stop_permission(live, tmux, name):
+    listing = LISTING.replace("build_1|", name + "|")
+    tmux.side_effect = [result(listing), result(listing), result(OK), result(listing)]
+    assert not live.get(SESSIONS, headers=HEADERS).json()["sessions"][0]["can_stop"]
+    key = {**IDENTITY, "session": name, "pane_id": "%6", "key": "Up"}
+    assert live.post("/api/terminal/key", headers=HEADERS, json=key).is_success
+    assert name not in tmux.call_args.args[0][-1]
+    assert live.post("/api/terminal/key", headers=HEADERS, json={**key, "session": name[:-1]}).status_code == 400
+    assert stop(live, name).status_code == 400
+    for field in ("pane_id", "generation", "session_id"):
+        assert live.post("/api/terminal/key", headers=HEADERS, json={**key, field: None}).status_code == 400
+    assert tmux.call_count == 4
 
 
 def test_missing_prefix_or_replaced_session_does_not_kill(live, tmux):
     assert stop(live, "build").status_code == 404
     assert stop(live, "missing").status_code == 404
-    assert stop(live, params={"session_id": "$8"}).status_code == 404
+    assert stop(live, params={**IDENTITY, "session_id": "$8"}).status_code == 404
     assert [call.args[0][1] for call in tmux.call_args_list] == ["list-sessions"] * 3
 
 
@@ -189,7 +242,8 @@ def test_stop_requires_auth_origin_and_live_tmux(live, tmux, client):
 @pytest.mark.parametrize(("forced", "hosted"), [(False, False), (True, False), (True, True)])
 def test_demo_progress_and_stop_are_isolated(settings, tmux, forced, hosted):
     cfg = replace(settings, demo_mode=forced, hosted_demo=hosted, terminal_mode="tmux",
-                  tailscale_allowed_users=("operator",), job_stall_seconds=1800)
+                  tailscale_allowed_users=("operator",), job_stall_seconds=1800,
+                  cloud_input_usd_per_1m=123.45, cloud_output_usd_per_1m=678.90)
     params = {"demo": int(not forced)}
     app = create_app(cfg)
     if not forced:
@@ -210,10 +264,15 @@ def test_demo_progress_and_stop_are_isolated(settings, tmux, forced, hosted):
         assert snapshot["progress_state"] == "working"
         summary = client.get("/api/local-ai/tokens-24h", params=params).json()
         assert summary == snapshot["token_usage_24h"] and summary["samples_24h"] > 12
+        assert (summary["input_usd_per_1m"], summary["output_usd_per_1m"]) == (3.0, 15.0)
+        sample_cost = (summary["prompt_tokens_24h"] * 3 + summary["gen_tokens_24h"] * 15) / 1_000_000
+        assert summary["cloud_saved_usd_24h"] == round(sample_cost, 2)
         if forced:
             assert not cfg.fleet_db_path.exists()
         else:
             assert cfg.fleet_db_path.read_bytes() == before
+            rates = client.get("/api/local-ai/tokens-24h").json()
+            assert (rates["input_usd_per_1m"], rates["output_usd_per_1m"]) == (123.45, 678.90)
             assert app.state.token_store.get_24h_summary("demo")["samples_24h"] == 0
     tmux.assert_not_called()
 
@@ -325,11 +384,12 @@ def test_live_inference_progress_per_slot_and_idle_reset():
     assert sample(20, [1, 3])["idle_seconds"] == 0
 
 
-def test_inference_without_slots_uses_token_counters():
+@pytest.mark.parametrize("counter", ["predicted_tokens_total", "tokens_predicted_total"])
+def test_inference_without_slots_uses_token_counters(counter):
     service = LocalAITelemetryService("http://localhost:8080", job_stall_seconds=2)
 
     def sample(now, count):
-        metrics = f"llamacpp:requests_processing 1\nllamacpp:predicted_tokens_total {count}\n"
+        metrics = f"llamacpp:requests_processing 1\nllamacpp:{counter} {count}\n"
         return service.build_live_snapshot({}, {}, None, metrics, host_telemetry={}, now=now)
 
     assert sample(10, 42)["idle_seconds"] == 0
@@ -383,12 +443,18 @@ def test_stop_and_progress_ui_contract():
     assert "prefers-reduced-transparency" in css and "prefers-reduced-motion" in css
 
 
-@pytest.mark.parametrize("asset", ["styles.css", "job-controls.css", "app.js"])
-def test_dashboard_palette_excludes_orange_and_purple(asset):
+@pytest.mark.parametrize("asset", ["styles.css", "job-controls.css", "app.js", "index.html"])
+def test_dashboard_palette_only_blue_and_neutrals(asset):
     source = (STATIC_DIR / asset).read_text()
-    for color in re.findall(r"#[0-9a-fA-F]{6}|rgba?\(\d+,\s*\d+,\s*\d+", source):
-        rgb = bytes.fromhex(color[1:]) if color.startswith("#") else map(int, re.findall(r"\d+", color))
-        hue, saturation, _ = colorsys.rgb_to_hsv(*(channel / 255 for channel in rgb))
-        degrees = hue * 360
-        if saturation > 0.05:
-            assert not (8 < degrees < 65 or 235 < degrees < 345), color
+    source = re.sub(r"/\*.*?\*/", "", source, flags=re.S)
+    colors = re.findall(r"#[0-9a-f]{3,8}\b|rgba?\([^)]*\)", source, re.I)
+    names = re.findall(r"(?<![\w-])[a-z]+(?![\w-])", source.lower())
+    colors.extend(name for name in names if name in ImageColor.colormap)
+    for color in colors:
+        if color.startswith("rgb"):
+            rgb = list(map(int, re.findall(r"\d+", color)[:3]))
+        else:
+            rgb = ImageColor.getrgb(color)[:3]
+        hue, saturation, _ = colorsys.rgb_to_hsv(*rgb)
+        assert saturation == 0 or 195 <= hue * 360 <= 230, color
+    assert not re.search(r"\b(?:hsl|hsla|hwb|lab|lch|oklab|oklch|color)\(", source, re.I)

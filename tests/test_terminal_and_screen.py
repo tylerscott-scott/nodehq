@@ -117,27 +117,35 @@ def test_terminal_limits_and_live_key_allowlist(settings, monkeypatch, tmp_path)
 
     def tmux(args, **kwargs):
         argv.append(args)
-        stdout = {"list-sessions": "demo|1|1|$1|100|100\n", "capture-pane": pane}.get(args[1], "")
+        if args[1] == "list-sessions":
+            stdout = "demo|1|1|$1|42-90-100|%3|100\n"
+        else:
+            assert args[1:5] == ["if-shell", "-F", "-t", "$1:.%3"]
+            stdout = "nodehq-ok\n" + (pane if "capture-pane" in args[-1] else "")
         return subprocess.CompletedProcess(args, 0, stdout=stdout)
 
     monkeypatch.setattr(subprocess, "run", tmux)
     headers = {"Tailscale-User-Login": "operator@example.test", "Origin": "http://localhost"}
     with (ThreadPoolExecutor(max_workers=1) as reader,
           TestClient(create_app(cfg), base_url="http://localhost", headers=headers) as client):
+        target = {"session": "demo", "session_id": "$1", "generation": "42-90-100", "pane_id": "%3"}
         for key in ["C-c", "C-l", "Escape", "Tab", "Up", "Down"]:
-            assert client.post("/api/terminal/key", json={"session": "demo", "key": key}).is_success
-            assert Path(argv[-1][0]).name == "tmux" and argv[-1][1:] == ["send-keys", "-t", "=demo:", key]
+            assert client.post("/api/terminal/key", json={**target, "key": key}).is_success
+            assert Path(argv[-1][0]).name == "tmux" and argv[-1][-1].endswith(f"send-keys -t '%3' {key}")
         before = len(argv)
-        assert client.post("/api/terminal/key", json={"session": "demo", "key": "Enter"}).status_code == 400
+        assert client.post("/api/terminal/key", json={**target, "key": "Enter"}).status_code == 400
         assert client.post("/api/terminal/key?demo=1", json={"session": "demo", "key": "Up"}).status_code == 403
         assert len(argv) == before
         with client.websocket_connect("ws://localhost/ws/terminal?session=demo") as ws:
             assert ws.receive_json()["mode"] == "tmux"
             ws.send_json({"type": "input", "data": "sample private input"})
-            assert ws.receive_json() == {"type": "snapshot", "session": "demo", "lines": ["ready"]}
+            assert ws.receive_json() == {"type": "snapshot", "session": "demo", "pane_id": "%3", "lines": ["ready"]}
+            sends = [args[-1] for args in argv if " -H " in args[-1]]
+            assert len(sends) == 1 and "send-keys -t '%3'" in sends[0]
+            assert bytes.fromhex(sends[0].split(" -H ")[1]) == b"sample private input\r"
             pane += "later\n\n"
             assert reader.submit(ws.receive_json).result(timeout=3) == {
-                "type": "snapshot", "session": "demo", "lines": ["ready", "", "later"],
+                "type": "snapshot", "session": "demo", "pane_id": "%3", "lines": ["ready", "", "later"],
             }
             ws.send_text("x" * (TERMINAL_MAX_BYTES + 1))
             with pytest.raises(WebSocketDisconnect) as oversized:
@@ -174,11 +182,19 @@ def test_real_tmux_immediate_and_delayed_output(settings, monkeypatch):
                        check=True, timeout=5)
         try:
             app = create_app(cfg)
-            lines = app.state.terminal.execute_command("polish", "expr 295 + 410", demo=False)
-            assert any("705" in line for line in lines) and lines[-1].strip()
             with ThreadPoolExecutor(max_workers=1) as reader, TestClient(app, headers=headers) as client:
                 with client.websocket_connect("ws://localhost/ws/terminal?session=polish") as ws:
-                    assert any("705" in line for line in ws.receive_json()["lines"])
+                    attached = ws.receive_json()
+                    original = attached["pane_id"]
+                    # Switch active panes after the snapshot. The command and all
+                    # subsequent snapshots must still use the displayed pane.
+                    subprocess.run(["tmux", "split-window", "-t", "polish:", "/bin/sh"], check=True, timeout=5)
+                    ws.send_json({"type": "input", "data": "expr 295 + 410"})
+                    frame = ws.receive_json()
+                    assert frame["pane_id"] == original and any("705" in line for line in frame["lines"])
+                    other = subprocess.run(["tmux", "capture-pane", "-p", "-t", "polish:"],
+                                           capture_output=True, text=True, check=True, timeout=5)
+                    assert "705" not in other.stdout
                     ws.send_json({"type": "input", "data": "sleep 2; echo late-output-marker"})
                     first = ws.receive_json()
                     assert first["type"] == "snapshot" and "late-output-marker" not in first["lines"]
@@ -191,6 +207,10 @@ def test_real_tmux_immediate_and_delayed_output(settings, monkeypatch):
                                 return
 
                     reader.submit(wait_for_delayed_output).result(timeout=6)
+                    subprocess.run(["tmux", "set-window-option", "-t", "polish:", "synchronize-panes", "on"],
+                                   check=True, timeout=5)
+                    target = {k: attached[k] for k in ("session", "session_id", "generation", "pane_id")}
+                    assert client.post("/api/terminal/key", json={**target, "key": "C-c"}).status_code == 400
         finally:
             subprocess.run(["tmux", "kill-server"], timeout=5, check=False)
 
@@ -209,3 +229,46 @@ def test_demo_session_paths_match_attach_and_pwd(client: TestClient) -> None:
             assert ws.receive_json()["cwd"] == cwd
             ws.send_json({"type": "input", "data": "pwd"})
             assert ws.receive_json()["lines"] == [cwd]
+
+
+@pytest.mark.skipif(not shutil.which("tmux"), reason="tmux is not installed")
+def test_stop_checks_generation_inside_disposable_tmux_server(monkeypatch):
+    from nodehq.services.terminal import TerminalManager
+
+    with TemporaryDirectory() as root:
+        # Point the same client at a fresh server after validation. Both servers
+        # have a $0 named build, even when created in the very same second.
+        sockets = [str(Path(root) / name) for name in ("first", "replacement")]
+        current = sockets[0]
+
+        def isolated_tmux(args, **kwargs):
+            assert Path(args[0]).name == "tmux"
+            return _HOST_POPEN([args[0], "-S", current, "-f", "/dev/null", *args[1:]], **kwargs)
+
+        monkeypatch.delenv("TMUX", raising=False)
+        monkeypatch.setattr(subprocess, "Popen", isolated_tmux)
+        terminal = TerminalManager("tmux", allowlist_configured=True)
+        try:
+            original = terminal.create_session("build")
+            current = sockets[1]
+            replacement = terminal.create_session("build")
+            assert original["session_id"] == replacement["session_id"] == "$0"
+            assert original["generation"] != replacement["generation"]
+            current = sockets[0]
+            listing = terminal._tmux_sessions
+
+            def switch_server():
+                nonlocal current
+                rows = listing()
+                current = sockets[1]
+                return rows
+
+            monkeypatch.setattr(terminal, "_tmux_sessions", switch_server)
+            with pytest.raises(LookupError):
+                terminal.stop_session("build", "$0", original["generation"])
+            assert listing()[0]["generation"] == replacement["generation"]
+            terminal.stop_session("build", "$0", replacement["generation"])
+            assert listing() == []
+        finally:
+            for current in sockets:
+                subprocess.run(["tmux", "kill-server"], capture_output=True, timeout=5, check=False)

@@ -1,6 +1,7 @@
 """Progress metadata shared by the job strip and its detail views."""
 
 import threading
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
@@ -16,6 +17,14 @@ def progress(last: float, now: float, threshold: float) -> dict[str, Any]:
     }
 
 
+@dataclass
+class _SlotProgress:
+    task: int | None
+    last: float
+    past: int | None = None
+    decoded: int | None = None
+
+
 class InferenceProgress:
     """One previous sample per active slot, scoped to a live telemetry service."""
 
@@ -26,27 +35,29 @@ class InferenceProgress:
         self._model: str | None = None
         self._last: float | None = None
         self._counters: tuple[float | None, ...] = (None, None)
-        self._slots: dict[int, tuple[float | None, float]] = {}
+        self._slots: dict[int, _SlotProgress] = {}
 
-    def observe(self, slots: list[dict[str, Any]], generating: bool | None, model: str,
+    def observe(self, slots: list[dict[str, Any]], generating: bool | None, model: str | None,
                 counters: tuple[float | None, float | None], now: float,
-                *, started_at: float | None = None) -> dict[str, Any]:
+                *, started_at: float | None = None) -> dict[str, Any] | None:
         with self._lock:
             # An older request can finish after a newer one (including an idle
             # observation). It must not change baselines or restart a job.
             if now < self._observed_at or (started_at is not None and started_at < self._observed_at):
-                return {}
+                return None
             self._observed_at = now
             if generating is None:
                 # A missing /slots and /metrics sample is not evidence of idle.
                 return {}
-            if not generating or model != self._model:
-                self._model = model
+            if not generating or (model is not None and self._model not in (None, model)):
                 self._last = None
                 self._counters = (None, None)
                 self._slots.clear()
             if not generating:
+                self._model = None
                 return {}
+            if model is not None:
+                self._model = model
 
             # Global metrics are evidence for the aggregate only. A missing
             # reading is not zero, and a restored baseline is not growth.
@@ -65,14 +76,25 @@ class InferenceProgress:
                 if slot["state"] != "generating":
                     continue
                 key = slot["id"]
-                previous, last = self._slots.get(key, (None, now))
-                tokens = slot["tokens_used"]
-                if tokens is None or tokens < 0:
-                    tokens = previous
-                elif previous is not None and tokens > previous:
-                    self._last = last = now
-                current[key] = (tokens, last)
-                slot.update(progress(last, now, self.threshold))
+                task = slot.get("id_task")
+                sample = self._slots.get(key)
+                if sample is None or (task is not None and sample.task not in (None, task)):
+                    sample = _SlotProgress(task, now)
+                    self._last = now
+                if task is not None:
+                    sample.task = task
+                # Context use can stay constant while generation advances. Keep
+                # independent baselines so a missing reading never becomes zero.
+                past, decoded = slot["n_past"], slot["n_decoded"]
+                if ((past is not None and sample.past is not None and past > sample.past)
+                        or (decoded is not None and sample.decoded is not None and decoded > sample.decoded)):
+                    self._last = sample.last = now
+                if past is not None:
+                    sample.past = past
+                if decoded is not None:
+                    sample.decoded = decoded
+                current[key] = sample
+                slot.update(progress(sample.last, now, self.threshold))
             # A metrics-only poll has no information about individual slots.
             if slots:
                 self._slots = current

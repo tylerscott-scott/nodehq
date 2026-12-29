@@ -192,8 +192,8 @@ async function verifyDemo(BASE_URL) {
   await page.waitForFunction(() => document.querySelectorAll(".hw-card").length === 6);
   const title = await page.title();
   assert.equal(await page.textContent("#mode-label"), "Demo");
-  assert.ok(await page.locator("#mode-dot.dot-amber").count());
-  assert.ok(await page.locator("#tailnet-dot.dot-amber").count());
+  assert.ok(await page.locator("#mode-dot.dot-info").count());
+  assert.ok(await page.locator("#tailnet-dot.dot-info").count());
   assert.ok(title.includes("NodeHQ"), `Expected NodeHQ title, got ${title}`);
   assert.ok((await page.textContent("#fleet-grid")).includes("Alienware PC"));
   assert.ok((await page.textContent("#fleet-grid")).includes("Mac Studio"));
@@ -400,7 +400,7 @@ async function verifyDemo(BASE_URL) {
   } }));
   await page.click("#tab-btn-services");
   await page.waitForFunction(() => document.querySelector("#services-grid").textContent.includes("unreachable"));
-  assert.equal(await page.locator("#services-grid .badge-mint").count(), 0);
+  assert.equal(await page.locator("#services-grid .badge-active").count(), 0);
   await page.route("**/api/files/list?*", route => route.fulfill({ status: 500, json: { detail: "Directory unavailable" } }));
   await page.click("#tab-btn-files");
   await page.waitForFunction(() => document.querySelector("#connection-message").textContent.includes("Directory unavailable"));
@@ -439,13 +439,13 @@ async function verifyDemo(BASE_URL) {
   await page.route("**/api/meta", route => route.fulfill({ json: {
     demo_mode: false, terminal_mode: "tmux", local_ai_configured: false, screen_control_enabled: false
   } }));
-  const sessions = [{ name: "example", session_id: "$4", mode: "tmux", can_stop: true, windows: 1 }];
+  const sessions = [{ name: "example", session_id: "$4", generation: "42-90-100", mode: "tmux", can_stop: true, windows: 1 }];
   await page.route("**/api/terminal/sessions?*", route => route.fulfill({ json: { sessions } }));
   await page.routeWebSocket("**/ws/terminal?*", ws => {
-    ws.send(JSON.stringify({ type: "attached", session: "example", session_id: "$4", sessions,
+    ws.send(JSON.stringify({ type: "attached", session: "example", session_id: "$4", generation: "42-90-100", pane_id: "%3", sessions,
       mode: "tmux", host: "localhost" }));
     for (const lines of [["immediate"], ["immediate", "late-output-marker"]]) {
-      ws.send(JSON.stringify({ type: "snapshot", session: "example", lines }));
+      ws.send(JSON.stringify({ type: "snapshot", session: "example", pane_id: "%3", lines }));
     }
   });
   const sentKeys = [];

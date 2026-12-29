@@ -31,9 +31,10 @@
   box-shadow: inset 0 1px 0 #fff;
 }
 .job-progress[data-state="stalled"] {
-  color: #971d24;
-  background: rgba(255, 240, 241, .97);
-  border-color: #f2c2c6;
+  color: #07162e;
+  background: #fff;
+  border-color: #0057c2;
+  font-weight: 700;
 }
 #panel-services .card-head-row, #slot-list .card-head-row { flex-wrap: wrap; gap: 8px; }
 #panel-services .card-head-row > * { min-width: 0; overflow-wrap: anywhere; }
@@ -74,7 +75,6 @@ body.theme-glacier #panel-terminal .term-output { background: #f8fbff; color: #0
   touch-action: manipulation;
   transition: transform 200ms ease-out;
 }
-.session-stop { color: #aa202a; }
 .session-stop:disabled { color: #526279; cursor: default; background: #eff3f8; }
 .session-stop:enabled:active, .stop-actions button:enabled:active { transform: scale(.96); }
 :is(#stop-sheet, #term-session-list, #jobs-strip) button:focus-visible {
@@ -100,7 +100,7 @@ body.theme-glacier #panel-terminal .term-output { background: #f8fbff; color: #0
 #stop-description { margin: 8px 0 20px; color: #344d6b; font-size: 15px; line-height: 1.45; }
 .stop-actions { display: flex; flex-wrap: wrap; gap: 10px; }
 .stop-actions button { flex: 1 0 auto; }
-#stop-confirm { border-color: transparent; color: white; background: #bb202a; }
+#stop-confirm { border-color: transparent; color: white; background: #0057c2; }
 #stop-sheet[aria-busy] button { cursor: wait; }
 
 @media (max-width: 640px) {

@@ -16,6 +16,10 @@ from nodehq.services.job_progress import progress
 MAX_SANDBOX_SESSIONS = 12
 STOP_NAME = re.compile(r"\w[\w-]{0,31}")
 TMUX_ID = re.compile(r"\$[0-9]+")
+TMUX_PANE = re.compile(r"%[0-9]+")
+TMUX_GENERATION = re.compile(r"[0-9]+-[0-9]+-[0-9]+")
+GENERATION_FORMAT = "#{pid}-#{start_time}-#{session_created}"
+IDENTITY_FORMAT = "#{session_id}|" + GENERATION_FORMAT
 TMUX_KEYS = frozenset({"C-c", "C-l", "Escape", "Tab", "Up", "Down"})
 TMUX_FALLBACKS = ("/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "/usr/bin/tmux")
 
@@ -24,8 +28,48 @@ class TmuxListingError(RuntimeError):
     """No reliable session list is available."""
 
 
-def _pane_target(session: str) -> str:
-    return f"{session}:" if TMUX_ID.fullmatch(session) else f"={session}:"
+@dataclass(frozen=True)
+class LivePane:
+    session_id: str
+    generation: str
+    pane_id: str
+
+    def __post_init__(self) -> None:
+        if not (TMUX_ID.fullmatch(self.session_id) and TMUX_GENERATION.fullmatch(self.generation)
+                and TMUX_PANE.fullmatch(self.pane_id)):
+            raise ValueError("Invalid tmux target")
+
+    def run(self, command: str, *, sending: bool = False) -> str:
+        # Qualify the pane within the session, even if a different pane is active.
+        fields = IDENTITY_FORMAT + "|#{pane_id}"
+        expected = f"{self.session_id}|{self.generation}|{self.pane_id}"
+        if sending:
+            # Even a pane-specific send can be broadcast by synchronize-panes.
+            fields += "|#{pane_synchronized}"
+            expected += "|0"
+        try:
+            return _guarded_tmux(f"{self.session_id}:.{self.pane_id}", fields, expected, command)
+        except (LookupError, RuntimeError) as exc:
+            raise ValueError("Pane unavailable. Select a session again.") from exc
+
+
+def _guarded_tmux(target: str, fields: str, expected: str, command: str) -> str:
+    # -F evaluates a tmux format without a shell. Check and act on one server
+    # connection: a restart between list and action can reuse both $N and %N.
+    try:
+        proc = subprocess.run(
+            [tmux_bin(), "if-shell", "-F", "-t", target, "#{==:" + fields + "," + expected + "}",
+             "display-message -p nodehq-ok ; " + command],
+            shell=False, capture_output=True, text=True, errors="replace", timeout=2, check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("tmux unavailable") from exc
+    if proc.returncode and not _no_session(proc.stderr):
+        raise RuntimeError("tmux operation failed")
+    marker, _, output = proc.stdout.partition("\n")
+    if proc.returncode or marker != "nodehq-ok":
+        raise LookupError("Session not found")
+    return output
 
 
 def _no_session(stderr: str | None) -> bool:
@@ -111,7 +155,7 @@ class TerminalManager:
     def _tmux_sessions(self) -> list[dict[str, Any]]:
         # One read for every window, including detached jobs. No pane text.
         fmt = ("#{session_name}|#{session_windows}|#{session_attached}|"
-               "#{session_id}|#{session_created}|#{session_activity} #{W:#{window_activity} }")
+               + IDENTITY_FORMAT + "|#{pane_id}|#{session_activity} #{W:#{window_activity} }")
         proc = subprocess.run([tmux_bin(), "list-sessions", "-F", fmt], shell=False,
                               capture_output=True, text=True, errors="replace", timeout=2, check=False)
         if proc.returncode:
@@ -121,17 +165,19 @@ class TerminalManager:
         now = time.time()
         out = []
         for line in proc.stdout.splitlines():
-            parts = line.rsplit("|", 5)
-            if len(parts) not in (3, 6) or not all(v.isdecimal() for v in parts[1:3]):
+            parts = line.rsplit("|", 6)
+            if len(parts) not in (3, 7) or not all(v.isdecimal() for v in parts[1:3]):
                 raise TmuxListingError("Invalid tmux session listing")
             name, windows, attached, *metadata = parts
             row = {"name": name, "windows": int(windows), "attached": int(attached) > 0,
                    "mode": "tmux", "can_stop": False}
             if metadata:
-                session_id, created, activity = metadata
-                if TMUX_ID.fullmatch(session_id):
-                    row["session_id"] = session_id
-                    row["can_stop"] = bool(STOP_NAME.fullmatch(name))
+                session_id, generation, pane_id, activity = metadata
+                created = generation.rsplit("-", 1)[-1]
+                if TMUX_ID.fullmatch(session_id) and TMUX_GENERATION.fullmatch(generation):
+                    row.update(session_id=session_id, generation=generation, can_stop=bool(STOP_NAME.fullmatch(name)))
+                    if TMUX_PANE.fullmatch(pane_id):
+                        row["pane_id"] = pane_id
                 timestamps = [int(v) for v in [created, *activity.split()] if v.isdecimal()]
                 if timestamps:
                     row.update(progress(max(timestamps), now, self.job_stall_seconds))
@@ -139,26 +185,19 @@ class TerminalManager:
         return out
 
     @synchronized
-    def stop_session(self, name: str, expected_id: str | None = None) -> None:
+    def stop_session(self, name: str, expected_id: str | None, generation: str | None) -> None:
         if self.mode != "tmux":
             raise PermissionError("Live tmux required")
         if not STOP_NAME.fullmatch(name):
             raise ValueError("Invalid session name")
         if not TMUX_ID.fullmatch(expected_id or ""):
             raise ValueError("Invalid session ID")
-        try:
-            target = next((s for s in self._tmux_sessions() if s["name"] == name), None)
-            if target is None or target.get("session_id") != expected_id:
-                raise LookupError("Session not found")
-            # A name can be reused between these calls. Pin the listed tmux ID.
-            proc = subprocess.run([tmux_bin(), "kill-session", "-t", expected_id], shell=False,
-                                  capture_output=True, text=True, errors="replace", timeout=2, check=False)
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise RuntimeError("tmux unavailable") from exc
-        if proc.returncode:
-            if _no_session(proc.stderr):
-                raise LookupError("Session not found")
-            raise RuntimeError("Could not stop session")
+        if not TMUX_GENERATION.fullmatch(generation or ""):
+            raise ValueError("Invalid session generation")
+        self._listed_session(name, expected_id, generation)
+        # STOP_NAME excludes tmux format syntax. Never interpolate unrestricted names.
+        _guarded_tmux(f"{expected_id}:", IDENTITY_FORMAT + "|#{session_name}",
+                      f"{expected_id}|{generation}|{name}", f"kill-session -t '{expected_id}'")
 
     @synchronized
     def list_sessions(self, demo: bool = False) -> list[dict[str, Any]]:
@@ -195,7 +234,7 @@ class TerminalManager:
         if not demo and self.mode == "tmux":
             try:
                 proc = subprocess.run(
-                    [tmux_bin(), "new-session", "-d", "-P", "-F", "#{session_id}", "-s", clean],
+                    [tmux_bin(), "new-session", "-d", "-P", "-F", IDENTITY_FORMAT, "-s", clean],
                     shell=False,
                     capture_output=True,
                     text=True,
@@ -204,10 +243,11 @@ class TerminalManager:
                 )
                 if proc.returncode != 0:
                     raise ValueError("tmux could not create the session")
-                session_id = proc.stdout.strip()
-                if not TMUX_ID.fullmatch(session_id):
+                session_id, _, generation = proc.stdout.strip().partition("|")
+                if not TMUX_ID.fullmatch(session_id) or not TMUX_GENERATION.fullmatch(generation):
                     raise ValueError("tmux did not confirm the session ID")
-                return {"name": clean, "session_id": session_id, "windows": 1, "attached": False, "mode": "tmux"}
+                return {"name": clean, "session_id": session_id, "generation": generation,
+                        "windows": 1, "attached": False, "mode": "tmux"}
             except (OSError, subprocess.TimeoutExpired) as exc:
                 raise ValueError("tmux unavailable") from exc
 
@@ -230,21 +270,29 @@ class TerminalManager:
         s = sessions[clean]
         return {"name": s.name, "windows": s.windows, "attached": s.attached, "mode": "demo" if demo else "sandbox", "cwd": s.cwd}
 
-    def _live_session_id(self, name: str, expected_id: str | None) -> str:
+    def _listed_session(self, name: str, expected_id: str | None, generation: str | None) -> dict[str, Any]:
         target = next((s for s in self.list_sessions() if s["name"] == name), None)
-        if (not target or not target.get("session_id") or
-                (expected_id is not None and target["session_id"] != expected_id)):
-            raise ValueError("Session no longer available. Select or create a session.")
-        return target["session_id"]
+        if not target or not target.get("session_id"):
+            raise LookupError("Session not found")
+        if (expected_id, generation) != (None, None) and (
+            target["session_id"] != expected_id or target["generation"] != generation
+        ):
+            raise LookupError("Session replaced")
+        return target
 
     @synchronized
-    def attach(self, name: str, demo: bool = True, expected_id: str | None = None) -> dict[str, Any]:
+    def attach(self, name: str, demo: bool = True, expected_id: str | None = None,
+               generation: str | None = None) -> dict[str, Any]:
         sessions = self._demo_sessions if demo else self._sandbox_sessions
         clean = "".join(ch for ch in name.strip() if ch.isalnum() or ch in {"-", "_"})[:32] or self.default_session(demo)
         if not demo and self.mode == "tmux":
-            session_id = self._live_session_id(name, expected_id)
-            return {"session": name, "session_id": session_id, "mode": "tmux", "cwd": None,
-                    "banner": self.capture_pane(session_id)}
+            try:
+                row = self._listed_session(name, expected_id, generation)
+                pane = LivePane(row["session_id"], row["generation"], row["pane_id"])
+            except LookupError as exc:
+                raise ValueError("Session no longer available. Select or create a session.") from exc
+            return {"session": name, "session_id": pane.session_id, "generation": pane.generation,
+                    "pane_id": pane.pane_id, "mode": "tmux", "cwd": None, "banner": self.capture_pane(pane)}
         if clean not in sessions:
             self.create_session(clean, demo=demo)
         s = sessions[clean]
@@ -302,34 +350,26 @@ class TerminalManager:
         return None
 
     @synchronized
-    def send_key(self, session: str, key: str, session_id: str | None = None) -> None:
+    def send_key(self, session: str, key: str, session_id: str | None,
+                 generation: str | None, pane_id: str | None) -> None:
         if self.mode != "tmux" or key not in TMUX_KEYS:
             raise ValueError("Unsupported terminal key")
-        if not re.fullmatch(r"[\w-]{1,32}", session):
-            raise ValueError("Invalid session name")
-        if session_id is not None:
-            session = self._live_session_id(session, session_id)
-        target = _pane_target(session)
+        pane = LivePane(session_id or "", generation or "", pane_id or "")
         try:
-            subprocess.run([tmux_bin(), "send-keys", "-t", target, key],
-                           capture_output=True, timeout=2, check=True)
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise ValueError("tmux could not send the key") from exc
+            self._listed_session(session, session_id, generation)
+        except LookupError as exc:
+            raise ValueError("Session no longer available.") from exc
+        pane.run(f"send-keys -t '{pane.pane_id}' {key}", sending=True)
 
-    def capture_pane(self, session: str) -> list[str]:
-        target = _pane_target(session)
-        try:
-            pane = subprocess.run([tmux_bin(), "capture-pane", "-t", target, "-p", "-S", "-20"],
-                                  capture_output=True, text=True, errors="replace", timeout=2, check=True)
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise ValueError("tmux could not read the pane") from exc
-        lines = pane.stdout.splitlines()
+    def capture_pane(self, pane: LivePane) -> list[str]:
+        lines = pane.run(f"capture-pane -t '{pane.pane_id}' -p -S -20").splitlines()
         while lines and not lines[-1].strip():
             lines.pop()
         return lines
 
     @synchronized
-    def execute_command(self, session_name: str, raw_cmd: str, demo: bool = True) -> list[str]:
+    def execute_command(self, session_name: str, raw_cmd: str, demo: bool = True,
+                        *, pane: LivePane | None = None) -> list[str]:
         sessions = self._demo_sessions if demo else self._sandbox_sessions
         cmd = raw_cmd.strip()
         clean = "".join(ch for ch in session_name.strip() if ch.isalnum() or ch in {"-", "_"})[:32] or self.default_session(demo)
@@ -338,21 +378,18 @@ class TerminalManager:
             return []
 
         if not demo and self.mode == "tmux":
-            if TMUX_ID.fullmatch(session_name):
-                clean = session_name
-            target = _pane_target(clean)
-            try:
-                for keys in (["-l", "--", cmd], ["C-m"]):
-                    subprocess.run([tmux_bin(), "send-keys", "-t", target, *keys],
-                                   capture_output=True, timeout=2, check=True)
-            except (OSError, subprocess.SubprocessError) as exc:
-                raise ValueError("tmux command failed") from exc
-            lines = self.capture_pane(clean)
+            if pane is None:
+                raise ValueError("Attach to a pane before sending input.")
+            # if-shell parses a tmux command. Encode literal input (including
+            # Enter) as bytes so quotes and separators can never become syntax.
+            keys = (cmd + "\r").encode().hex(" ")
+            pane.run(f"send-keys -t '{pane.pane_id}' -H {keys}", sending=True)
+            lines = self.capture_pane(pane)
             changed_at = time.monotonic()
             deadline = changed_at + 1.5
             while time.monotonic() < deadline:
                 time.sleep(0.05)
-                current = self.capture_pane(clean)
+                current = self.capture_pane(pane)
                 if current != lines:
                     lines = current
                     changed_at = time.monotonic()

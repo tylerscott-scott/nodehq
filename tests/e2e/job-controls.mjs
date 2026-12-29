@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 // the browser, including the attached socket and the entire mutation boundary.
 export async function verifyJobControls(browser, baseUrl, screenshot, checkWidth) {
   await verifyPolling(browser, baseUrl);
+  await verifySessionRaces(browser, baseUrl);
   for (const width of [390, 1440]) {
     await verifyOpaqueSurfaces(browser, baseUrl, screenshot, checkWidth, width);
     const phone = width === 390;
@@ -15,7 +16,7 @@ export async function verifyJobControls(browser, baseUrl, screenshot, checkWidth
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
     let sessions = ["build", "build-next"].map((name, i) => ({
-      name, session_id: "$" + i, mode: "tmux", windows: 1, can_stop: true,
+      name, session_id: "$" + i, generation: "42-90-100", mode: "tmux", windows: 1, can_stop: true,
       progress_state: i ? "working" : "stalled", idle_seconds: i ? 12 : 1080,
       last_progress_at: new Date(Date.now() - (i ? 12000 : 1080000)).toISOString(),
     }));
@@ -34,6 +35,7 @@ export async function verifyJobControls(browser, baseUrl, screenshot, checkWidth
       const session = params.get("session");
       const session_id = params.get("session_id");
       acknowledge = () => ws.send(JSON.stringify({ type: "attached", session, session_id,
+        generation: params.get("generation"), pane_id: "%3",
         mode: "tmux", host: "localhost", lines: ["Building " + session], sessions }));
       if (sockets === 1) acknowledge();
       else secondSocketReady();
@@ -58,12 +60,12 @@ export async function verifyJobControls(browser, baseUrl, screenshot, checkWidth
     await page.route("**/api/terminal/sessions/*/stop?*", async route => {
       const request = route.request();
       const url = new URL(request.url());
-      stops.push([request.method(), url.pathname, url.searchParams.get("session_id")]);
+      stops.push([request.method(), url.pathname, url.searchParams.get("session_id"), url.searchParams.get("generation")]);
       if (stops.length === 1) return route.fulfill({ status: 503, json: { detail: "Unavailable" } });
       if (stops.length === 3) {
         // The server completed Stop. Exercise network loss with an empty
         // listing and timeout with immediate reuse of the same name.
-        sessions = phone ? [] : [{ ...sessions[0], session_id: "$7", windows: 3 }];
+        sessions = phone ? [] : [{ ...sessions[0], generation: "43-90-100", windows: 3 }];
         if (phone) return route.abort();
         return; // deliberately leave fetch pending until its abort deadline
       }
@@ -107,7 +109,7 @@ export async function verifyJobControls(browser, baseUrl, screenshot, checkWidth
     finish();
     await page.waitForSelector("#stop-sheet", { state: "hidden" });
     await stop.waitFor({ state: "detached" });
-    const expected = ["POST", "/api/terminal/sessions/build/stop", "$0"];
+    const expected = ["POST", "/api/terminal/sessions/build/stop", "$0", "42-90-100"];
     assert.deepEqual(stops, [expected, expected]);
     assert.equal(await page.locator(".session-name").textContent(), "build-next");
     assert.ok(await page.isDisabled("#term-input"));
@@ -135,7 +137,7 @@ export async function verifyJobControls(browser, baseUrl, screenshot, checkWidth
     const keySent = page.waitForResponse(r => r.url().includes("/api/terminal/key?"));
     await page.click('[data-tmux-key="C-c"]');
     await keySent;
-    assert.deepEqual(keys, [{ session: "build-next", session_id: "$1", key: "C-c" }]);
+    assert.deepEqual(keys, [{ session: "build-next", session_id: "$1", generation: "42-90-100", pane_id: "%3", key: "C-c" }]);
 
     failListing = true;
     await tab("terminal");
@@ -252,5 +254,88 @@ async function verifyPolling(browser, baseUrl) {
   assert.equal(await badge.textContent(), "COMPLETE");
   assert.equal(await badge.getAttribute("title"), null);
   assert.equal(await badge.getAttribute("data-state"), null);
+  await page.close();
+}
+
+// Keep the old socket list in flight until a different session is stopped.
+// Exercise a lost Create and a confirmed Create with no follow-up listing.
+async function verifySessionRaces(browser, baseUrl) {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  await page.clock.install();
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  const one = { name: "one", mode: "tmux", session_id: "$0", generation: "42-90-100",
+    can_stop: true, windows: 1 };
+  const featured = { ...one, name: "build prod", session_id: "$1", can_stop: false,
+    progress_state: "stalled", idle_seconds: 900, last_progress_at: new Date().toISOString() };
+  let sessions = [one, featured];
+  let onSocket;
+  const delayed = new Promise(resolve => { onSocket = resolve; });
+  const keys = [];
+  await page.route("**/api/meta", route => route.fulfill({ json: {
+    demo_mode: false, terminal_mode: "tmux", local_ai_configured: false,
+  } }));
+  await page.routeWebSocket("**/ws/terminal?*", ws => {
+    const params = new URL(ws.url()).searchParams;
+    const session = params.get("session");
+    const payload = JSON.stringify({ type: "attached", host: "localhost", mode: "tmux", session,
+      session_id: params.get("session_id"), generation: params.get("generation"), sessions,
+      pane_id: session === "one" ? "%1" : "%9", lines: [session] });
+    if (session === "one") ws.send(payload);
+    else onSocket(() => ws.send(payload));
+  });
+  await page.route("**/api/terminal/key?*", route => {
+    keys.push(route.request().postDataJSON());
+    return route.fulfill({ json: { ok: true } });
+  });
+  await page.route("**/api/terminal/sessions?*", route => {
+    if (route.request().method() === "GET") return route.fulfill({ json: { sessions } });
+    const { name } = route.request().postDataJSON();
+    const session = { ...one, name, session_id: "$" + (sessions.length + 4) };
+    sessions = [...sessions, session];
+    if (name === "timeout") return;
+    return route.fulfill({ json: { session, sessions: null } });
+  });
+  await page.route("**/api/terminal/sessions/one/stop?*", route => {
+    sessions = [{ ...featured, windows: 2 }];
+    return route.fulfill({ json: { ok: true, stopped: true, session: "one" } });
+  });
+  await page.goto(baseUrl);
+  await page.waitForSelector('#job-coding [data-state="stalled"]');
+  await page.click("#tab-btn-terminal");
+  await page.click('[data-session="one"]');
+  await page.waitForSelector("#term-input:enabled");
+  await page.click("#tab-btn-connections");
+  await page.click("#job-coding");
+  await page.waitForSelector("#term-input:disabled");
+  const acknowledge = await delayed;
+  assert.ok(await page.isDisabled('[data-tmux-key="C-c"]'));
+  assert.ok(await page.isDisabled("#term-input-form button"));
+  assert.ok(await page.getByRole("button", { name: "Stop session build prod" }).isDisabled());
+  await page.getByRole("button", { name: "Stop session one" }).click();
+  await page.click("#stop-confirm");
+  await page.waitForFunction(() => document.querySelector(".session-windows")?.textContent === "2w");
+  acknowledge();
+  await page.waitForSelector('.session-btn.active[data-session="build prod"]');
+  assert.deepEqual(await page.locator(".session-name").allTextContents(), ["build prod"]);
+  assert.equal(await page.textContent(".session-windows"), "2w");
+  const sent = page.waitForResponse(r => r.url().includes("/api/terminal/key?"));
+  await page.click('[data-tmux-key="C-c"]');
+  await sent;
+  assert.deepEqual(keys, [{ session: "build prod", session_id: "$1", generation: "42-90-100",
+    pane_id: "%9", key: "C-c" }]);
+
+  for (const name of ["timeout", "confirmed"]) {
+    await page.fill("#new-session-name", name);
+    const post = page.waitForRequest(r => r.method() === "POST" &&
+      new URL(r.url()).pathname === "/api/terminal/sessions");
+    await page.click("#new-session-form button");
+    await post;
+    if (name === "timeout") await page.clock.fastForward(10100);
+    await page.waitForSelector("#new-session-form button:enabled");
+    await page.waitForSelector('.session-btn[data-session="' + name + '"]');
+    assert.match(await page.textContent("#deck-toast"), name === "timeout" ? /confirm creation/ : /Session created/);
+  }
+  assert.deepEqual(errors, []);
   await page.close();
 }

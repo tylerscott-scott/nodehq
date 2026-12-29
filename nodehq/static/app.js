@@ -2,7 +2,7 @@ import { initClipboard } from "./clipboard.js";
 import { liveDeviceSlug, showDeviceQR } from "./qr.js";
 import { initTransfers } from "./transfers.js";
 import { Sha256 } from "./sha256.js";
-import { createPoll, initJobControls, paintJobRows, paintProgress, sameSession } from "./job-controls.js";
+import { createPoll, initJobControls, liveIdentity, paintJobRows, paintProgress, sameSession } from "./job-controls.js";
 
 const state = {
   activeTab: "connections",
@@ -113,7 +113,7 @@ function syncDemoUI() {
     [...requestErrors.values()].some(message => message.startsWith("Access denied"));
   const active = lastFleet?.tailnet && lastFleet.tailnet !== "unavailable" &&
     lastFleet.devices?.some(device => device.is_self && device.status === "online");
-  const dot = disconnected ? "dot-gray" : state.demo ? "dot-amber" : active ? "dot-green" : "dot-gray";
+  const dot = disconnected ? "dot-gray" : state.demo ? "dot-info" : active ? "dot-online" : "dot-gray";
   const label = disconnected ? "Disconnected" : state.readOnly ? "Read-only demo" : state.demo ? "Demo" : "Live";
   const detail = disconnected ? "Disconnected" : state.readOnly ? "Public read-only sample fleet" : state.demo ? "Simulated tailnet" :
     active ? "Tailscale active" : "Tailscale unavailable";
@@ -145,21 +145,21 @@ function chartPalette() {
       nodeFill: "rgba(255,255,255,0.88)",
       nodeText: "#0B1B33",
       nodeSub: "#334155",
-      online: "#10B981",
+      online: "#0066D6",
       idle: "#0284C7",
       offline: "#64748B",
     };
   }
   return {
-    line: "#6ee7b7",
-    fill: "#6ee7b7",
+    line: "#78c7ff",
+    fill: "#78c7ff",
     dotStroke: "#10253c",
     grid: "rgba(255,255,255,0.12)",
     axis: "rgba(255,255,255,0.55)",
     waiting: "rgba(255,255,255,0.6)",
     baseline: "#8dceff",
     baselineText: "#e2f2ff",
-    direct: "#6ee7b7",
+    direct: "#78c7ff",
     relay: "#8dceff",
     labelBg: "rgba(8,24,42,0.82)",
     labelText: "#fff",
@@ -167,7 +167,7 @@ function chartPalette() {
     nodeFill: "rgba(255,255,255,0.14)",
     nodeText: "#fff",
     nodeSub: "rgba(255,255,255,0.65)",
-    online: "#4ade80",
+    online: "#78c7ff",
     idle: "#8dceff",
     offline: "#9ca3af",
   };
@@ -189,7 +189,7 @@ function cycleTheme() {
   state.themeIdx = (state.themeIdx + 1) % state.themes.length;
   document.body.classList.add(state.themes[state.themeIdx]);
   if (state.lastLocalAI) {
-    renderMintSpark(qs("side-spark-gen"), state.lastLocalAI.history || []);
+    renderSpark(qs("side-spark-gen"), state.lastLocalAI.history || []);
     const perf = state.lastLocalAI.performance || {};
     renderHistoryChart(state.lastLocalAI.history || [], perf.baseline_tps);
   }
@@ -224,8 +224,8 @@ function switchTab(tabName) {
 
 /* ---------- CONNECTIONS HOME (Apple Liquid Glass Squircle Cards) ---------- */
 function dotClassFor(status) {
-  if (status === "online") return "dot-green";
-  if (status === "idle" || status === "degraded") return "dot-amber";
+  if (status === "online") return "dot-online";
+  if (status === "idle" || status === "degraded") return "dot-info";
   return "dot-gray";
 }
 
@@ -500,7 +500,7 @@ function formatMetric(value, decimals = 1, unit = "") {
   return Number.isFinite(value) ? value.toFixed(decimals) + unit : "—";
 }
 
-function renderMintSpark(svgEl, points, width = 180, height = 28) {
+function renderSpark(svgEl, points, width = 180, height = 28) {
   if (!svgEl) return;
   const vals = points.map(p => p.gen_tps ?? p).filter(Number.isFinite);
   if (vals.length < 2) { svgEl.replaceChildren(); return; }
@@ -564,10 +564,10 @@ function renderHistoryChart(history, baselineTps) {
   const lastX = toX(pts.length - 1).toFixed(1), lastY = toY(pts[pts.length - 1].gen_tps).toFixed(1);
 
   svg.innerHTML =
-    '<defs><linearGradient id="mintGrad" x1="0" y1="0" x2="0" y2="1">' +
+    '<defs><linearGradient id="sparkGrad" x1="0" y1="0" x2="0" y2="1">' +
     '<stop offset="0%" stop-color="' + chartPalette().fill + '" stop-opacity="0.30"/><stop offset="100%" stop-color="' + chartPalette().fill + '" stop-opacity="0.01"/>' +
     "</linearGradient></defs>" + grid + baseLine +
-    '<polygon points="' + areaCoords + '" fill="url(#mintGrad)"/>' +
+    '<polygon points="' + areaCoords + '" fill="url(#sparkGrad)"/>' +
     '<polyline fill="none" stroke="' + chartPalette().line + '" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" points="' + lineCoords.join(" ") + '"/>' +
     '<circle cx="' + lastX + '" cy="' + lastY + '" r="4.5" fill="' + chartPalette().line + '" stroke="' + chartPalette().dotStroke + '" stroke-width="2"/>';
 }
@@ -646,19 +646,19 @@ function renderLocalAI(data) {
     qs("side-saved-usd").textContent = tok.cloud_saved_usd_24h == null ? "—" : "$" + formatMetric(tok.cloud_saved_usd_24h, 2);
     qs("side-tokens-24h").textContent = tok.total_tokens_24h?.toLocaleString() ?? "—";
     qs("side-savings-badge").textContent = isDemo ? "DEMO" : "LIVE";
-    renderMintSpark(qs("side-spark-gen"), data.history || []);
+    renderSpark(qs("side-spark-gen"), data.history || []);
   }
 
   populateModelSelects(data.models, data.reachable === false ? "" : model.name);
 
   // Full Local AI View
   qs("local-ai-source-badge").textContent = isDemo ? "DEMO" : "LIVE";
-  qs("local-ai-source-badge").className = "glass-badge " + (isDemo ? "badge-amber" : "badge-mint");
-  qs("local-ai-status-badge").classList.toggle("badge-mint", Boolean(data.reachable));
+  qs("local-ai-source-badge").className = "glass-badge " + (isDemo ? "badge-info" : "badge-active");
+  qs("local-ai-status-badge").classList.toggle("badge-active", Boolean(data.reachable));
   qs("local-ai-status-badge").textContent = data.reachable ? "Healthy" : "Unreachable";
   qs("local-ai-model-name").textContent = model.name || "No active model";
   qs("local-ai-model-sub").textContent = [model.accelerator, model.quant].filter(Boolean).join(" · ") || "—";
-  qs("side-local-ai-block").querySelector(".status-dot").className = "status-dot " + (data.reachable ? "dot-green" : "dot-gray");
+  qs("side-local-ai-block").querySelector(".status-dot").className = "status-dot " + (data.reachable ? "dot-online" : "dot-gray");
   qs("local-ai-offline-banner").classList.toggle("hidden", data.reachable || isDemo);
 
   qs("kpi-gen-tps").textContent = formatMetric(perf.gen_tps);
@@ -695,7 +695,7 @@ function renderLocalAI(data) {
       const pct = s.n_ctx > 0 ? Math.min(100, (s.tokens_used / s.n_ctx) * 100) : 0;
       return (
         '<div class="list-row"><div class="card-head-row"><strong class="mono">Slot ' + escapeHtml(s.id) +
-        '</strong><span class="glass-badge ' + (s.state === "generating" ? "badge-mint" : "") + '">' + escapeHtml(s.state) + "</span></div>" +
+        '</strong><span class="glass-badge ' + (s.state === "generating" ? "badge-active" : "") + '">' + escapeHtml(s.state) + "</span></div>" +
         '<div class="side-k">' + escapeHtml(s.task) + " · " + formatMetric(s.gen_tps, 1, " tok/s") + "</div>" +
         '<div class="thin-bar"><div class="thin-bar-fill" style="width:' + pct.toFixed(1) + '%"></div></div></div>'
       );
@@ -1047,7 +1047,7 @@ function renderTopology(data) {
       const target = nodeMap.get(l.to);
       return (
         '<div class="list-row"><div class="card-head-row">' +
-        '<span><strong>' + escapeHtml(target ? target.label : l.to) + '</strong> <span class="glass-badge ' + (l.transport === "DIRECT" ? "badge-mint" : "badge-amber") + '">' + escapeHtml(l.transport === "DERP" ? "Relay" + (l.relay ? " " + l.relay : "") : l.transport) + "</span></span>" +
+        '<span><strong>' + escapeHtml(target ? target.label : l.to) + '</strong> <span class="glass-badge ' + (l.transport === "DIRECT" ? "badge-active" : "badge-info") + '">' + escapeHtml(l.transport === "DERP" ? "Relay" + (l.relay ? " " + l.relay : "") : l.transport) + "</span></span>" +
         '<span class="mono">' + escapeHtml(pingText(l)) + "</span></div>" +
         '<svg width="100" height="22" viewBox="0 0 100 22"><polyline fill="none" stroke="' + chartPalette().line + '" stroke-width="1.8" points="' + pts + '"/></svg></div>'
       );
@@ -1126,7 +1126,7 @@ function renderServices(data) {
           .join("");
         return (
           '<article class="glass-card"><div class="card-head-row"><h2 class="card-h2">' + escapeHtml(s.name) +
-          '</h2><span class="glass-badge ' + (["running", "rendering", "healthy"].includes(s.status) ? "badge-mint" : "") + '">' + escapeHtml(s.status) + "</span></div>" +
+          '</h2><span class="glass-badge ' + (["running", "rendering", "healthy"].includes(s.status) ? "badge-active" : "") + '">' + escapeHtml(s.status) + "</span></div>" +
           '<p class="side-k mono">' + escapeHtml(s.metric) + '</p><div class="chip-row">' + btns + "</div></article>"
         );
       })
@@ -1184,7 +1184,7 @@ function detachSession() {
   qs("term-cwd").textContent = "—";
   qs("term-active-label").textContent = "Select or create a session.";
   qs("term-ws-badge").textContent = "Disconnected";
-  qs("term-ws-badge").classList.remove("badge-mint");
+  qs("term-ws-badge").classList.remove("badge-active");
 }
 
 function selectSession(session) {
@@ -1213,6 +1213,9 @@ function renderTmuxPane(lines) {
 }
 
 function updateTerminalKeys(attached) {
+  for (const btn of document.querySelectorAll("#term-input-form button, .chip-btn")) {
+    btn.disabled = state.readOnly || (state.liveTmux && !attached);
+  }
   qs("term-mod-bar").querySelector('[data-mod="Ctrl"]').hidden = state.liveTmux;
   for (const btn of qs("term-mod-bar").querySelectorAll("[data-tmux-key]")) {
     btn.hidden = !state.liveTmux && !btn.dataset.special;
@@ -1227,7 +1230,8 @@ async function sendTmuxKey(key) {
     const res = await apiFetch(apiUrl("/api/terminal/key"), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ session: session.name, session_id: session.session_id, key }),
+      body: JSON.stringify({ session: session.name, session_id: session.session_id,
+        generation: session.generation, pane_id: session.pane_id, key }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "Key delivery failed");
@@ -1270,7 +1274,11 @@ function ensureTerminalWS() {
   if (!requested || state.ws || state.switchingMode) return;
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
   const params = new URLSearchParams({ session: requested.name, demo: state.demo ? "1" : "0" });
-  if (requested.session_id) params.set("session_id", requested.session_id);
+  const listRevision = jobControls.nextRevision();
+  if (state.liveTmux) {
+    params.set("session_id", requested.session_id);
+    params.set("generation", requested.generation);
+  }
   const ws = new WebSocket(proto + "//" + window.location.host + "/ws/terminal?" + params);
   state.ws = ws;
   ws.addEventListener("close", (event) => {
@@ -1286,15 +1294,17 @@ function ensureTerminalWS() {
     if (state.ws !== ws) return;
     const msg = JSON.parse(evt.data);
     if (msg.type === "attached") {
-      const session = { name: msg.session, session_id: msg.session_id ?? undefined };
-      if (!sameSession(session, requested) || (state.liveTmux && !session.session_id)) {
+      const session = { name: msg.session, mode: msg.mode, session_id: msg.session_id ?? undefined,
+        generation: msg.generation ?? undefined, pane_id: msg.pane_id };
+      if (!sameSession(session, requested) ||
+          (state.liveTmux && (!liveIdentity(session) || !/^%[0-9]+$/.test(session.pane_id)))) {
         detachSession();
         jobControls.refresh();
         return;
       }
       state.activeSession = session;
       qs("term-ws-badge").textContent = "Connected";
-      qs("term-ws-badge").classList.add("badge-mint");
+      qs("term-ws-badge").classList.add("badge-active");
       qs("term-input").disabled = state.readOnly;
       state.liveTmux = !state.demo && msg.mode === "tmux";
       updateTerminalKeys(true);
@@ -1306,11 +1316,17 @@ function ensureTerminalWS() {
         qs("term-output").replaceChildren();
         appendTermLines(msg.lines || []);
       }
-      jobControls.replaceSessions(msg.sessions || []);
+      jobControls.acknowledge(msg.sessions, listRevision);
       if (state.ws !== ws) return;
       for (const data of pendingTerminal) ws.send(data);
       pendingTerminal = [];
     } else if (msg.type === "snapshot") {
+      if (!state.activeSession || msg.session !== state.activeSession.name ||
+          msg.pane_id !== state.activeSession.pane_id) {
+        detachSession();
+        jobControls.refresh();
+        return;
+      }
       renderTmuxPane(msg.lines || []);
     } else if (msg.type === "output") {
       appendTermLines(["$ " + msg.command, ...(msg.lines || [])]);
@@ -1962,21 +1978,40 @@ async function init() {
     if (button.disabled) return;
     button.disabled = true;
     const revision = ++selectionRevision;
+    const listRevision = jobControls.nextRevision();
     const name = inp.value;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
     try {
       const res = await apiFetch(apiUrl("/api/terminal/sessions"), {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: name.trim() }),
+        body: JSON.stringify({ name: name.trim() }), signal: controller.signal,
       });
       if (!res.ok) throw new Error();
       const data = await res.json();
-      if (revision !== selectionRevision || state.switchingMode) return;
-      jobControls.replaceSessions(data.sessions);
-      selectSession(data.session);
+      controller.signal.throwIfAborted();
+      if (!data.session?.name || (state.liveTmux && !liveIdentity(data.session))) throw new Error();
+      if (state.switchingMode) return;
+      if (revision !== selectionRevision) {
+        jobControls.reconcile();
+        return;
+      }
       if (inp.value === name) inp.value = "";
+      const listed = jobControls.replaceSessions(data.sessions, listRevision);
+      if (!listed || !data.sessions.some(s => sameSession(s, data.session))) {
+        if (state.liveTmux) detachSession();
+        showDeckToast("Session created. Refreshing the list…");
+        jobControls.reconcile();
+        return;
+      }
+      selectSession(data.session);
     } catch {
-      if (revision === selectionRevision) showDeckToast("Couldn’t create the session.");
+      if (!state.switchingMode) {
+        if (revision === selectionRevision) showDeckToast("Couldn’t confirm creation. Check the session list.");
+        jobControls.reconcile();
+      }
     } finally {
+      clearTimeout(timer);
       button.disabled = false;
     }
   });

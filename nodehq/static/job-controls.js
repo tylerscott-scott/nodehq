@@ -60,7 +60,13 @@ export function createPoll(load, render, timeout = 20000) {
 }
 
 export function sameSession(a, b) {
-  return !!a && !!b && a.name === b.name && a.session_id === b.session_id;
+  return !!a && !!b && a.name === b.name && a.session_id === b.session_id &&
+    a.generation === b.generation;
+}
+
+export function liveIdentity(session) {
+  return session?.mode === "tmux" && /^\$[0-9]+$/.test(session.session_id) &&
+    /^[0-9]+-[0-9]+-[0-9]+$/.test(session.generation);
 }
 
 export function initJobControls({ state, apiFetch, apiUrl, showDeckToast, attach, detach }) {
@@ -74,8 +80,7 @@ export function initJobControls({ state, apiFetch, apiUrl, showDeckToast, attach
   let stopping = false;
 
   function canStop(session) {
-    return state.liveTmux && !state.demo && !state.readOnly && session.mode === "tmux" &&
-      session.can_stop && /^\$[0-9]+$/.test(session.session_id);
+    return state.liveTmux && !state.demo && !state.readOnly && liveIdentity(session) && session.can_stop;
   }
 
   function makeRow(name) {
@@ -112,7 +117,7 @@ export function initJobControls({ state, apiFetch, apiUrl, showDeckToast, attach
       row.session = session;
       const open = row.querySelector(".session-btn");
       const stop = row.querySelector(".session-stop");
-      open.disabled = state.liveTmux && !session.session_id;
+      open.disabled = state.liveTmux && !liveIdentity(session);
       const active = sameSession(session, state.activeSession);
       open.classList.toggle("active", active);
       open.setAttribute("aria-pressed", String(active));
@@ -128,20 +133,44 @@ export function initJobControls({ state, apiFetch, apiUrl, showDeckToast, attach
     paintProgress(byId("job-coding").querySelector(".job-progress"), featured);
   }
 
+  // Allocate revisions at request start, across GET, Create and socket attach.
+  // A late acknowledgement can still select a row, never restore an old list.
+  let sequence = 0;
+  let applied = 0;
+  const nextRevision = () => ++sequence;
+  function replaceSessions(sessions, revision) {
+    if (!Array.isArray(sessions) || revision < applied) return false;
+    applied = revision;
+    render(sessions);
+    return true;
+  }
+
   const poll = createPoll(async signal => {
+    const revision = nextRevision();
     const response = await apiFetch(apiUrl("/api/terminal/sessions"), { signal });
     if (!response.ok) return;
-    const data = await response.json();
-    if (Array.isArray(data.sessions)) return data.sessions;
-  }, render);
+    const { sessions } = await response.json();
+    return { sessions, revision };
+  }, data => replaceSessions(data.sessions, data.revision));
 
   function refresh() {
     if (state.liveTmux || state.demo) return poll.refresh();
   }
 
-  function replaceSessions(sessions) {
+  function reconcile() {
+    applied = nextRevision();
     poll.invalidate();
-    render(sessions);
+    return poll.refresh();
+  }
+
+  function acknowledge(sessions, revision) {
+    if (replaceSessions(sessions, revision)) return;
+    const row = rows.get(state.activeSession.name);
+    if (sameSession(row?.session, state.activeSession)) {
+      const open = row.querySelector(".session-btn");
+      open.classList.add("active");
+      open.setAttribute("aria-pressed", "true");
+    }
   }
 
   function clearSelection() {
@@ -153,9 +182,9 @@ export function initJobControls({ state, apiFetch, apiUrl, showDeckToast, attach
   }
 
   byId("job-coding").addEventListener("click", () => {
-    if (featured && (state.demo || featured.can_stop) && !sameSession(featured, state.activeSession)) {
-      attach(featured);
-    }
+    if (!featured || sameSession(featured, state.activeSession)) return;
+    if (state.liveTmux && !liveIdentity(featured)) detach();
+    else if (state.demo || state.liveTmux) attach(featured);
   });
   cancel.addEventListener("click", () => sheet.close());
   sheet.addEventListener("cancel", event => { if (stopping) event.preventDefault(); });
@@ -174,6 +203,7 @@ export function initJobControls({ state, apiFetch, apiUrl, showDeckToast, attach
       const path = "/api/terminal/sessions/" + encodeURIComponent(name) + "/stop";
       const url = new URL(apiUrl(path), location.origin);
       url.searchParams.set("session_id", session_id);
+      url.searchParams.set("generation", selected.generation);
       const response = await apiFetch(url.pathname + url.search, { method: "POST", signal: controller.signal });
       const result = await response.json();
       const stopped = response.ok && result.ok && result.stopped && result.session === name;
@@ -186,7 +216,7 @@ export function initJobControls({ state, apiFetch, apiUrl, showDeckToast, attach
       }
       if (response.status === 404 || stopped) {
         const latest = Array.from(rows.values(), row => row.session);
-        replaceSessions(latest.filter(s => !sameSession(s, selected)));
+        replaceSessions(latest.filter(s => !sameSession(s, selected)), nextRevision());
       }
     } catch {
       // A lost response does not tell us whether tmux stopped the session.
@@ -199,12 +229,11 @@ export function initJobControls({ state, apiFetch, apiUrl, showDeckToast, attach
       showDeckToast(message);
       // Even a failed POST may have succeeded on the server. A GET that
       // started before it cannot settle that question.
-      poll.invalidate();
-      await refresh();
+      await reconcile();
       if (state.activeTab === "terminal" && document.activeElement === document.body) {
         (list.querySelector(".session-btn") || byId("new-session-name")).focus();
       }
     }
   });
-  return { replaceSessions, refresh, clearSelection };
+  return { nextRevision, replaceSessions, acknowledge, reconcile, refresh, clearSelection };
 }

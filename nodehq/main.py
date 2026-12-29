@@ -33,7 +33,7 @@ from nodehq.services.files import list_directory, preview_file, open_shared_file
 from nodehq.services.fleet import get_fleet_status
 from nodehq.services.local_ai import LocalAITelemetryService
 from nodehq.services.screen import capture_live_screen, get_screen_info, render_demo_snapshot_png
-from nodehq.services.terminal import TerminalManager, TmuxListingError
+from nodehq.services.terminal import LivePane, TerminalManager, TmuxListingError
 from nodehq.services.transfers import TransferError, TransferStore
 from nodehq.services.token_store import TokenUsageStore
 from nodehq.services.v2_hub import ScreenRateLimitError, SpeedtestBusyError, SpeedtestUnavailableError, NodeHQV2Manager
@@ -95,6 +95,8 @@ class TerminalKey(BaseModel):
     session: StrictStr
     key: StrictStr
     session_id: StrictStr | None = None
+    generation: StrictStr | None = None
+    pane_id: StrictStr | None = None
 
 
 def _parse_range(header: str, size: int) -> tuple[int, int] | None:
@@ -706,14 +708,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 created = terminal.create_session(str(payload.get("name", "")), demo=effective)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
-        sessions = session_listing(effective)
+        try:
+            sessions = terminal.list_sessions(effective)
+        except TmuxListingError:
+            # Creation was confirmed and audited. The client can retry the GET.
+            return {"session": created, "sessions": None}
         current = next((s for s in sessions if s["name"] == created["name"]
-                        and s.get("session_id") == created.get("session_id")), created)
+                        and s.get("session_id") == created.get("session_id")
+                        and s.get("generation") == created.get("generation")), created)
         return {"session": current, "sessions": sessions}
 
     @app.post("/api/terminal/sessions/{session_name:nodehq_session}/stop")
     def api_terminal_stop(request: Request, session_name: str, demo: bool = False,
-                          session_id: str | None = None):
+                          session_id: str | None = None, generation: str | None = None):
         if _is_demo(demo) or any(v.lower() in {"1", "true", "yes", "on", "t", "y"}
                                  for v in request.query_params.getlist("demo")):
             raise HTTPException(403, "Read-only demo")
@@ -721,7 +728,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(403, "Stopping sessions requires live tmux")
         try:
             with tmux_action(request, "tmux.stop", False):
-                terminal.stop_session(session_name, expected_id=session_id)
+                terminal.stop_session(session_name, expected_id=session_id, generation=generation)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         except LookupError as exc:
@@ -736,7 +743,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(403, "Terminal keys require live tmux")
         try:
             with tmux_action(request, "tmux.key", False):
-                terminal.send_key(payload.session, payload.key, payload.session_id)
+                terminal.send_key(payload.session, payload.key, payload.session_id, payload.generation, payload.pane_id)
         except TmuxListingError as exc:
             raise HTTPException(503, "Could not list tmux sessions") from exc
         except ValueError as exc:
@@ -755,24 +762,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         default_session = terminal.default_session(effective)
         live_tmux = not effective and terminal.mode == "tmux"
 
-        async def attach(name, expected_id=None):
+        async def attach(name, expected_id=None, generation=None):
             if cfg.hosted_demo:
                 known = {item["name"] for item in terminal.list_sessions(True)}
                 clean = "".join(ch for ch in str(name).strip() if ch.isalnum() or ch in {"-", "_"})[:32]
                 if clean not in known:
                     name = default_session
             with tmux_action(websocket, "tmux.attach", effective):
-                attached = await asyncio.to_thread(terminal.attach, name, demo=effective, expected_id=expected_id)
+                attached = await asyncio.to_thread(terminal.attach, name, demo=effective,
+                                                   expected_id=expected_id, generation=generation)
+            target = LivePane(attached["session_id"], attached["generation"], attached["pane_id"]) if live_tmux else None
             await websocket.send_json({"type": "attached", "session": attached["session"], "mode": attached["mode"],
                                        "session_id": attached.get("session_id"),
+                                       "generation": attached.get("generation"), "pane_id": attached.get("pane_id"),
                                        "host": "mac-studio.tailnet.ts.net" if effective else socket.gethostname(),
                                        "cwd": attached["cwd"], "lines": attached["banner"],
                                        "sessions": await asyncio.to_thread(terminal.list_sessions, effective)})
-            return attached["session"], attached.get("session_id") or attached["session"], attached["banner"]
+            return attached["session"], target, attached["banner"]
 
         try:
             session, target, last_pane = await attach(
-                websocket.query_params.get("session", default_session), websocket.query_params.get("session_id")
+                websocket.query_params.get("session", default_session), websocket.query_params.get("session_id"),
+                websocket.query_params.get("generation"),
             )
             next_refresh = time.monotonic() + 0.5
             while True:
@@ -781,7 +792,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     if remaining <= 0:
                         pane = await asyncio.to_thread(terminal.capture_pane, target)
                         if pane != last_pane:
-                            await websocket.send_json({"type": "snapshot", "session": session, "lines": pane})
+                            await websocket.send_json({"type": "snapshot", "session": session,
+                                                       "pane_id": target.pane_id, "lines": pane})
                             last_pane = pane
                         next_refresh = time.monotonic() + 0.5
                         continue
@@ -817,20 +829,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if not isinstance(msg, dict):
                     await websocket.send_json({"type": "error", "detail": "JSON object expected"})
                 elif msg.get("type") == "attach":
-                    session, target, last_pane = await attach(str(msg.get("session", default_session)), msg.get("session_id"))
+                    session, target, last_pane = await attach(
+                        str(msg.get("session", default_session)), msg.get("session_id"), msg.get("generation")
+                    )
                 elif cfg.hosted_demo:
                     await websocket.send_json({"type": "error", "detail": "Read-only demo"})
                 elif msg.get("type") == "create":
                     with tmux_action(websocket, "tmux.create", effective):
                         created = await asyncio.to_thread(terminal.create_session, str(msg.get("name", "")), demo=effective)
-                    session, target, last_pane = await attach(created["name"], created.get("session_id"))
+                    session, target, last_pane = await attach(
+                        created["name"], created.get("session_id"), created.get("generation")
+                    )
                 elif msg.get("type", "input") == "input":
                     cmd = str(msg.get("data", ""))
                     with tmux_action(websocket, "tmux.input", effective):
-                        lines = await asyncio.to_thread(terminal.execute_command, target, cmd, demo=effective)
+                        lines = await asyncio.to_thread(terminal.execute_command, session, cmd, demo=effective, pane=target)
                     if live_tmux:
                         if cmd.strip():
-                            await websocket.send_json({"type": "snapshot", "session": session, "lines": lines})
+                            await websocket.send_json({"type": "snapshot", "session": session,
+                                                       "pane_id": target.pane_id, "lines": lines})
                             last_pane = lines
                     elif lines == ["__CLEAR__"]:
                         await websocket.send_json({"type": "clear", "session": session})

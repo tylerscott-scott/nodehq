@@ -57,14 +57,6 @@ def parse_prometheus_metrics(text: str) -> dict[str, float]:
     return metrics
 
 
-def _counter_rate(metrics: dict[str, float], tokens_keys: tuple[str, ...], sec_keys: tuple[str, ...]) -> float | None:
-    toks = next((metrics[k] for k in tokens_keys if k in metrics), None)
-    secs = next((metrics[k] for k in sec_keys if k in metrics), None)
-    if toks is None or secs is None or secs <= 0 or toks < 0:
-        return None
-    return round(toks / secs, 1)
-
-
 def extract_draft_acceptance(
     metrics: dict[str, float],
     slots_list: list[dict[str, Any]],
@@ -114,6 +106,18 @@ def extract_draft_acceptance(
         return pct, slot_acc, slot_tot
 
     return None, None, None
+
+
+def _decoded_tokens(slot: dict[str, Any]) -> int | None:
+    # llama.cpp emits next_token as an array of objects or a single object.
+    nested = slot.get("next_token")
+    entries = nested if isinstance(nested, list) else [nested]
+    for entry in [*entries, slot]:
+        if isinstance(entry, dict):
+            value = _safe_float(entry.get("n_decoded"))
+            if value is not None and value >= 0:
+                return int(value)
+    return None
 
 
 def _normalize_slots_payload(slots_raw: Any) -> list[dict[str, Any]]:
@@ -238,11 +242,16 @@ class LocalAITelemetryService:
         }
 
     def token_summary(self, mode: str, now: float | None = None) -> dict[str, Any]:
-        store = self.demo_token_store if mode == "demo" else self.token_store
+        if mode == "demo":
+            self.demo_token_store.ensure_demo_seed(now=now)
+            return self.demo_token_store.get_24h_summary(
+                mode="demo", input_usd_per_1m=3.0, output_usd_per_1m=15.0, now=now,
+            )
+        store = self.token_store
         if store is None:
             return {
                 "mode": mode,
-                "telemetry_label": "Demo" if mode == "demo" else "Live",
+                "telemetry_label": "Live",
                 "window_hours": 24,
                 "prompt_tokens_24h": 0,
                 "gen_tokens_24h": 0,
@@ -252,8 +261,6 @@ class LocalAITelemetryService:
                 "output_usd_per_1m": self.cloud_output_usd_per_1m,
                 "samples_24h": 0,
             }
-        if mode == "demo":
-            store.ensure_demo_seed(now=now)
         return store.get_24h_summary(
             mode=mode,
             input_usd_per_1m=self.cloud_input_usd_per_1m,
@@ -373,27 +380,21 @@ class LocalAITelemetryService:
         def metric(name: str) -> float | None:
             return metrics.get(f"llamacpp:{name}", metrics.get(f"llamacpp_{name}"))
 
-        def throughput(kind: str) -> float | None:
+        def throughput(kind: str, tokens: float | None) -> float | None:
             gauge = metric(f"{kind}_tokens_seconds")
             if gauge is not None:
                 return round(gauge, 1)
-            return _counter_rate(
-                metrics,
-                (f"llamacpp:{kind}_tokens_total", f"llamacpp_{kind}_tokens_total"),
-                (f"llamacpp:{kind}_tokens_seconds_total", f"llamacpp_{kind}_tokens_seconds_total"),
-            )
+            seconds = metric(f"{kind}_tokens_seconds_total")
+            if seconds is None or seconds <= 0 or tokens is None or tokens < 0:
+                return None
+            return round(tokens / seconds, 1)
 
-        gen_tps = throughput("predicted")
-        prompt_tps = throughput("prompt")
         prompt_cum = metric("prompt_tokens_total")
-        gen_cum = metric("predicted_tokens_total")
-        if self.token_store is not None and (prompt_cum is not None or gen_cum is not None):
-            self.token_store.record_cumulative(
-                "live",
-                int(prompt_cum) if prompt_cum is not None else None,
-                int(gen_cum) if gen_cum is not None else None,
-                ts=t, source=self._counter_source, started_at=metrics_started_at,
-            )
+        gen_cum = metric("tokens_predicted_total")
+        if gen_cum is None:
+            gen_cum = metric("predicted_tokens_total")
+        gen_tps = throughput("predicted", gen_cum)
+        prompt_tps = throughput("prompt", prompt_cum)
 
         props = props or {}
         default_gen = props.get("default_generation_settings") or {}
@@ -421,9 +422,13 @@ class LocalAITelemetryService:
             else:
                 state, description = "idle", "Idle slot"
             n_ctx_slot = slot.get("n_ctx") or ctx_total
-            n_past = _safe_float(slot.get("n_past", slot.get("n_decoded")))
-            if n_past is not None:
-                ctx_used = max(ctx_used or 0, int(n_past))
+            past = _safe_float(slot.get("n_past"))
+            n_past = int(past) if past is not None and past >= 0 else None
+            decoded = _decoded_tokens(slot)
+            used = n_past if n_past is not None else decoded
+            if used is not None:
+                ctx_used = max(ctx_used or 0, used)
+            task_id = slot.get("id_task")
 
             timings = slot.get("timings") if isinstance(slot.get("timings"), dict) else {}
             s_tot = int(slot.get("n_draft") or timings.get("draft_n") or 0)
@@ -433,10 +438,13 @@ class LocalAITelemetryService:
             normalized_slots.append(
                 {
                     "id": int(slot.get("id", idx)),
+                    "id_task": task_id if type(task_id) is int and task_id >= 0 else None,
                     "state": state,
                     "task": description,
                     "n_ctx": n_ctx_slot,
-                    "tokens_used": int(n_past) if n_past is not None and n_past >= 0 else None,
+                    "tokens_used": used,
+                    "n_past": n_past,
+                    "n_decoded": decoded,
                     "gen_tps": _safe_float(timings.get("predicted_per_second")) if is_processing else None,
                     "draft_accept_pct": slot_draft_pct if is_processing else None,
                 }
@@ -459,18 +467,28 @@ class LocalAITelemetryService:
             "mem_used_gb": hw.get("unified_mem_used_gb"),
             "draft_accept_pct": draft_accept_pct,
         }
-        self._live_history.append(point)
-
         status_str = str((health or {}).get("status", "ok"))
         generating = (active_slots is not None and active_slots > 0) or any(
             s.get("state") == "generating" for s in normalized_slots
         )
         activity = self._progress.observe(
             normalized_slots, generating if active_slots is not None or generating else None,
-            model_name, (prompt_cum, gen_cum), t, started_at=metrics_started_at,
+            model_path if model_name not in _PLACEHOLDER_MODEL_NAMES else None,
+            (prompt_cum, gen_cum), t, started_at=metrics_started_at,
         )
-        return self._apply_idle_fallback({
-            **activity,
+        # None means a stale response. An accepted idle or unknown reading
+        # returns an empty dict and can still contribute to history.
+        if activity is not None:
+            self._live_history.append(point)
+            if self.token_store is not None and (prompt_cum is not None or gen_cum is not None):
+                self.token_store.record_cumulative(
+                    "live",
+                    int(prompt_cum) if prompt_cum is not None else None,
+                    int(gen_cum) if gen_cum is not None else None,
+                    ts=t, source=self._counter_source, started_at=metrics_started_at,
+                )
+        snapshot = {
+            **(activity or {}),
             "mode": "live",
             "telemetry_label": "Live",
             "reachable": True,
@@ -504,7 +522,8 @@ class LocalAITelemetryService:
             },
             "hardware": hw,
             "history": list(self._live_history),
-        }, generating)
+        }
+        return snapshot if activity is None else self._apply_idle_fallback(snapshot, generating)
 
     async def _ollama_snapshot(self, http: httpx.AsyncClient) -> dict[str, Any] | None:
         """Fallback for Ollama endpoints, which have no llama.cpp /health or /metrics."""
@@ -624,6 +643,8 @@ class LocalAITelemetryService:
             slots_data = None
             metrics_text = None
 
+            # Order the whole observation, including model identity and slow slots.
+            metrics_started_at = time.time()
             try:
                 r = await http.get(f"{self.base_url}/props")
                 if r.status_code == 200:
@@ -638,7 +659,6 @@ class LocalAITelemetryService:
             except Exception:
                 pass
 
-            metrics_started_at = time.time()
             try:
                 r = await http.get(f"{self.base_url}/metrics")
                 if r.status_code == 200:

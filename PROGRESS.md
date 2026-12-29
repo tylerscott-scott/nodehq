@@ -1,8 +1,8 @@
 # NodeHQ v1.3 job controls
 
-The review fixes pin live tmux operations to the listed ID, require explicit creation, and wait for attachment before enabling input. Uncertain stops trigger a fresh listing. Polls have deadlines and stale responses cannot overwrite the session or service views.
+Live Stop rechecks server and session identity inside tmux. The terminal waits for attachment and pins input and snapshots to the acknowledged pane. Session lists use one revision sequence across polls, Create and WebSocket replies. Uncertain mutations trigger a fresh listing.
 
-Demo telemetry now uses rolling in-memory storage and demo startup skips audit files. Inference tracks per-slot growth separately from global counters. Dashboard changes cover completed render badges, the Stop warning, blue and neutral colors, opaque accessibility surfaces and the Alienware PC sample label.
+Inference tracks task changes, model identity, nested decode counts and both generation counter names. Older overlapping observations cannot update activity, chart history or saved measurements. Demo summaries use sample rates. Dashboard controls and charts use blue and neutral colors. See `docs/BUG_LEDGER.md` for the regression cases.
 
 The Mac handoff is limited to Python and Node syntax checks and Git whitespace checks. No pytest, browser tests or live session operations ran here.
 

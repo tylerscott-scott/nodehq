@@ -264,3 +264,97 @@ def test_llamacpp_speedtest_counts_final_empty_stop_event(settings, monkeypatch)
     assert benchmark["tokens_generated"] == 3
     assert benchmark["samples"]
     assert benchmark["peak_tps"] is not None
+
+
+@pytest.mark.parametrize("shape", ["object", "array", "flat"])
+@pytest.mark.parametrize("past", [None, 1024])
+def test_decoded_growth_refreshes_slot_and_aggregate(shape, past):
+    service = LocalAITelemetryService("", job_stall_seconds=5)
+
+    def sample(now, count):
+        decoded = {"n_decoded": count}
+        slot = {"id": 0, "n_past": past, "is_processing": True}
+        if shape == "flat":
+            slot.update(decoded)
+        else:
+            slot["next_token"] = decoded if shape == "object" else [decoded]
+        return service.build_live_snapshot({}, {}, [slot], "", host_telemetry={}, now=now)
+
+    sample(10, 1)
+    assert sample(15, 1)["progress_state"] == "stalled"
+    snap = sample(16, 136)
+    item, = snap["slots"]["items"]
+    assert item["tokens_used"] == (past or 136)
+    assert snap["idle_seconds"] == item["idle_seconds"] == 0
+    assert sample(21, 136)["progress_state"] == "stalled"
+
+
+def test_unavailable_props_preserve_clocks_until_model_change():
+    service = LocalAITelemetryService("", job_stall_seconds=5)
+
+    def sample(now, props):
+        slots = [{"id": 1, "n_past": 10, "is_processing": True}]
+        snap = service.build_live_snapshot({}, props, slots, "", host_telemetry={}, now=now)
+        return snap["idle_seconds"], snap["slots"]["items"][0]["idle_seconds"]
+
+    model = {"model_path": "sample-a.gguf"}
+    assert sample(10, model) == (0, 0)
+    assert sample(15, None) == (5, 5)
+    assert sample(16, model) == (6, 6)
+    assert sample(17, {"model_path": "sample-b.gguf"}) == (0, 0)
+
+
+def test_new_task_resets_only_its_slot_and_aggregate():
+    service = LocalAITelemetryService("", job_stall_seconds=5)
+
+    def sample(now, task):
+        slots = {"active": [{"id": 0, "id_task": task, "n_past": 4},
+                            {"id": 1, "id_task": 7, "n_past": 12}]}
+        return service.build_live_snapshot({}, {}, slots, "", host_telemetry={}, now=now)
+
+    sample(10, 0)
+    assert sample(15, None)["progress_state"] == "stalled"
+    assert sample(16, 0)["progress_state"] == "stalled"
+    snap = sample(17, 8)
+    first, second = snap["slots"]["items"]
+    assert first["id_task"] == 8
+    assert snap["idle_seconds"] == first["idle_seconds"] == 0
+    assert second["idle_seconds"] == 7 and second["progress_state"] == "stalled"
+
+
+@pytest.mark.anyio
+async def test_delayed_slots_cannot_roll_back_newer_reading(monkeypatch):
+    from unittest.mock import Mock
+
+    service = LocalAITelemetryService("http://localhost:8080", job_stall_seconds=5)
+    monkeypatch.setattr("nodehq.services.local_ai.collect_host_telemetry", lambda: {})
+    clock = Mock()
+    monkeypatch.setattr("nodehq.services.local_ai.time", clock)
+    started, release = asyncio.Event(), asyncio.Event()
+    counts = iter([1, 136, 136])
+
+    async def backend(request):
+        if request.url.path != "/slots":
+            return httpx.Response(200, json={})
+        count = next(counts)
+        if count == 1:
+            started.set()
+            await release.wait()
+        return httpx.Response(200, json=[{"id": 0, "is_processing": True, "n_past": count}])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(backend)) as client, asyncio.timeout(5):
+        clock.time.return_value = 10
+        older = asyncio.create_task(service.get_snapshot(client=client))
+        try:
+            await started.wait()
+            clock.time.return_value = 11
+            newer = await service.get_snapshot(client=client)
+            assert newer["idle_seconds"] == 0
+        finally:
+            clock.time.return_value = 12
+            release.set()
+            await older
+        clock.time.return_value = 16
+        snap = await service.get_snapshot(client=client)
+        assert snap["idle_seconds"] == snap["slots"]["items"][0]["idle_seconds"] == 5
+        assert [point["ctx_used"] for point in snap["history"]] == [136, 136]
