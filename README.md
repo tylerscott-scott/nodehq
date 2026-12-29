@@ -127,6 +127,7 @@ The launcher reads environment variables and fills missing values from `.env`. V
 | `NODEHQ_ENABLE_SCREEN_CONTROL` | `0` | Enable macOS snapshots and pointer input. |
 | `FILE_BROWSER_ROOT` | `data/shared` | Dedicated folder for browsing, downloads and checksummed uploads. |
 | `TERMINAL_MODE` | `sandbox` | Set to `tmux` for sessions on the NodeHQ host. |
+| `NODEHQ_JOB_STALL_SECONDS` | `600` | Seconds without observable progress before a job shows **Stalled**. Use a positive integer. |
 | `LOCAL_LLM_URL`, `LOCAL_LLM_LABEL` | empty, `Local AI` | Enable and name the optional llama.cpp or Ollama panel. `LLAMA_SERVER_URL` is a fallback for the URL. |
 | `LLAMA_MODEL_ALIAS` | empty | Friendly name for a model identified by a raw blob hash. |
 | `CLOUD_INPUT_USD_PER_1M`, `CLOUD_OUTPUT_USD_PER_1M` | `3.0`, `15.0` | Prices for estimated savings per million observed prompt and completion tokens. |
@@ -135,6 +136,16 @@ The launcher reads environment variables and fills missing values from `.env`. V
 | `WOL_ALLOWLIST_JSON`, `WOL_DEVICES_JSON` | empty | JSON objects mapping device IDs to MAC addresses. |
 | `BLENDER_RENDER_DIR`, `BLENDER_LOG_PATH`, `BLENDER_TOTAL_FRAMES` | empty, empty, `240` | Render frame directory, optional progress log and expected frame count. |
 | `NODEHQ_TESTING` | unset | Reserved for pytest’s synthetic transport identities. |
+
+### Job activity and stopping a session
+
+The Home job bar shows when Blender, Local AI and a terminal session last made progress. The terminal summary highlights a stalled session first. Open **Terminal** for the full list. **Still working** means NodeHQ saw recent activity. **Stalled** means the time since the last activity reached the configured threshold. A quiet shell or a long frame can look stalled while work continues. NodeHQ never stops a job automatically.
+
+In **Terminal**, choose **Stop** beside a session, verify its name, then choose **Stop Session** or **Cancel**. Stopping closes that tmux session for all attached clients. Running commands in its unshared windows can end and unsaved work may be lost. Stop requires authenticated live access, `TERMINAL_MODE=tmux` and a configured Tailscale allowlist. Demo shows both activity states with Stop disabled. Sandbox sessions cannot be stopped.
+
+`POST /api/terminal/sessions/{session_name}/stop` targets one exact listed name of 1–32 letters, digits, underscores or hyphens, with no leading hyphen. The dashboard passes the listed `session_id` as a query parameter so the server can reject a replacement session. Success returns `{"ok":true,"session":"build","stopped":true}`. Invalid names return 400, missing or replaced sessions return 404, and demo or sandbox requests return 403. A 503 means the stop could not be confirmed. Check the session list before retrying. The private audit log records the actor, peer and outcome of `tmux.stop` without command text or pane contents.
+
+Active items in `/api/terminal/sessions`, `/api/services` (Blender) and `/api/local-ai` include `progress_state` (`working` or `stalled`), `last_progress_at` (ISO 8601 UTC) and `idle_seconds`. NodeHQ uses tmux session and window activity times, the newest frame timestamp for unfinished renders, and token changes for active inference. Inference tracking starts with the first observed sample, runs in memory while telemetry is polled and resets when the job goes idle or NodeHQ restarts. Empty render folders, completed renders and idle models have no active badge.
 
 ### Shared files
 

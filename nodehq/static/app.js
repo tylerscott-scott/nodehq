@@ -2,6 +2,7 @@ import { initClipboard } from "./clipboard.js";
 import { liveDeviceSlug, showDeviceQR } from "./qr.js";
 import { initTransfers } from "./transfers.js";
 import { Sha256 } from "./sha256.js";
+import { initJobControls, paintJobRows, paintProgress } from "./job-controls.js";
 
 const state = {
   activeTab: "connections",
@@ -63,8 +64,9 @@ async function apiFetch(url, options) {
         res.status === 403 && res.headers.get("X-Screen-Status") === "disabled") {
       setScreenEnabled(false);
       setRequestError(path, "");
-    } else if (path === "/api/local-ai/speedtest" && res.status === 503) {
-      // The throughput test reports an unavailable model server inline.
+    } else if (res.status === 503 && (path === "/api/local-ai/speedtest" ||
+        (path.startsWith("/api/terminal/sessions/") && path.endsWith("/stop")))) {
+      // These actions report a temporary failure in their own UI.
       setRequestError(path, "");
     } else if (!res.ok && (core || res.status === 401 || res.status === 403 || res.status >= 500)) {
       const body = await res.clone().json().catch(() => ({}));
@@ -207,6 +209,7 @@ function switchTab(tabName) {
   if (tabName === "connections") { fetchFleet(); fetchLocalAI(); fetchServices(); }
   if (tabName === "local-ai") fetchLocalAI();
   if (tabName === "constellation") fetchTopology();
+  if (tabName === "terminal" || tabName === "connections") jobControls.refresh();
   if (tabName === "terminal") ensureTerminalWS();
   if (tabName === "files") fetchFiles(state.currentPath);
   syncClipboardVisibility?.();
@@ -606,6 +609,7 @@ function applyLocalAIVisibility(data) {
 }
 
 function renderLocalAI(data) {
+  paintProgress(qs("job-local-ai").querySelector(".job-progress"), data);
   state.lastLocalAI = data;
   applyLocalAIVisibility(data);
   const isDemo = data.mode === "demo";
@@ -693,6 +697,8 @@ function renderLocalAI(data) {
       );
     })
     .join("");
+
+  paintJobRows(qs("slot-list"), data.slots?.items || []);
 
   const hw = data.hardware || {};
   qs("hw-host-label").textContent = hw.host || "Host telemetry";
@@ -1084,6 +1090,7 @@ async function triggerWoL(deviceId = "windows-pc") {
 /* ---------- SERVICES & BLENDER RENDER MONITOR ---------- */
 function renderServices(data) {
   const b = data.blender || {};
+  paintProgress(qs("job-blender").querySelector(".job-progress"), b);
   const frames = b.frames_total > 0 ? (b.frames_done ?? "—") + "/" + b.frames_total : "";
   const progress = frames ? frames + " frames · ETA " + (b.eta_human || "—") : "No render configured";
   if (qs("side-blender-title")) {
@@ -1094,8 +1101,12 @@ function renderServices(data) {
   }
   if (qs("blender-project-title")) {
     qs("blender-project-title").textContent = b.project || "Blender Render";
-    qs("blender-status-badge").textContent = (b.status || "—").toUpperCase();
-    qs("blender-status-badge").classList.toggle("badge-mint", b.status === "rendering");
+    const badge = qs("blender-status-badge");
+    if (b.progress_state) paintProgress(badge, b);
+    else {
+      badge.className = "glass-badge";
+      badge.textContent = (b.status || "—").toUpperCase();
+    }
     qs("blender-frames").textContent = frames || "—";
     qs("blender-pct").textContent = frames ? Number(b.percent || 0).toFixed(1) + "%" : "—";
     qs("blender-eta").textContent = b.eta_human || "—";
@@ -1115,6 +1126,7 @@ function renderServices(data) {
         );
       })
       .join("");
+    paintJobRows(qs("services-grid"), data.services || []);
     qs("services-grid").querySelectorAll(".svc-act-btn").forEach((btn) => {
       btn.addEventListener("click", async () => {
         if (btn.disabled) return;
@@ -1153,17 +1165,29 @@ async function fetchServices() {
 }
 
 /* ---------- TERMINAL WEBSOCKET + FLOATING MODIFIER BAR ---------- */
-function renderSessions(sessions) {
-  qs("term-session-list").innerHTML = (sessions || [])
-    .map((s) => '<button type="button" class="session-btn ' + (s.name === state.activeSession ? "active" : "") + '" data-session="' + escapeHtml(s.name) + '"><span>' + escapeHtml(s.name) + "</span><span>" + escapeHtml(s.windows) + "w</span></button>")
-    .join("");
-  qs("term-session-list").querySelectorAll(".session-btn").forEach((b) => {
-    b.addEventListener("click", () => {
-      updateTerminalKeys(false);
-      sendTerminal({ type: "attach", session: b.dataset.session });
-    });
-  });
-}
+const jobControls = initJobControls({
+  state, apiFetch, apiUrl, showDeckToast,
+  attach(name) {
+    updateTerminalKeys(false);
+    if (state.ws) sendTerminal({ type: "attach", session: name });
+    else {
+      state.activeSession = name;
+      ensureTerminalWS();
+    }
+  },
+  detach(name) {
+    if (state.activeSession !== name) return;
+    closeTerminal();
+    state.activeSession = null;
+    updateTerminalKeys(false);
+    qs("term-input").disabled = true;
+    qs("term-input").value = "";
+    qs("term-output").replaceChildren();
+    qs("term-active-label").textContent = "Select or create a session.";
+    qs("term-ws-badge").textContent = "Disconnected";
+    qs("term-ws-badge").classList.remove("badge-mint");
+  },
+});
 
 function appendTermLines(lines) {
   const out = qs("term-output");
@@ -1210,6 +1234,10 @@ const termHistory = { items: [], idx: 0 };
 let pendingTerminal = [];
 
 function sendTerminal(message) {
+  if (!state.activeSession) {
+    showDeckToast("Select or create a session first.");
+    return;
+  }
   ensureTerminalWS();
   const data = JSON.stringify(message);
   if (state.ws.readyState === WebSocket.OPEN) state.ws.send(data);
@@ -1229,6 +1257,7 @@ function closeTerminal() {
 }
 
 function ensureTerminalWS() {
+  if (!state.activeSession) return;
   if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) return;
   const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
   const ws = new WebSocket(proto + "//" + window.location.host + "/ws/terminal?session=" + encodeURIComponent(state.activeSession) + "&demo=" + (state.demo ? "1" : "0"));
@@ -1256,6 +1285,7 @@ function ensureTerminalWS() {
     const msg = JSON.parse(evt.data);
     if (msg.type === "attached") {
       state.activeSession = msg.session;
+      qs("term-input").disabled = state.readOnly;
       state.liveTmux = !state.demo && msg.mode === "tmux";
       updateTerminalKeys(true);
       qs("term-active-label").textContent = msg.host + " · " + msg.session;
@@ -1266,7 +1296,7 @@ function ensureTerminalWS() {
         qs("term-output").replaceChildren();
         appendTermLines(msg.lines || []);
       }
-      renderSessions(msg.sessions || []);
+      jobControls.render(msg.sessions || []);
     } else if (msg.type === "snapshot") {
       renderTmuxPane(msg.lines || []);
     } else if (msg.type === "output") {
@@ -1830,7 +1860,7 @@ async function init() {
   qs("mob-theme-btn").addEventListener("click", cycleTheme);
   qs("quick-upload-btn").addEventListener("click", () => switchTab("files"));
   qs("side-open-local-ai").addEventListener("click", () => switchTab("local-ai"));
-  qs("side-refresh-btn").addEventListener("click", () => { fetchFleet(); fetchLocalAI(); fetchServices(); });
+  qs("side-refresh-btn").addEventListener("click", () => { fetchFleet(); fetchLocalAI(); fetchServices(); jobControls.refresh(); });
   document.querySelectorAll(".view-switch-btn").forEach((btn) => {
     btn.addEventListener("click", () => setView(btn.dataset.view));
   });
@@ -1839,7 +1869,7 @@ async function init() {
     btn.classList.remove("spin");
     void btn.offsetWidth;
     btn.classList.add("spin");
-    fetchFleet(); fetchLocalAI(); fetchServices();
+    fetchFleet(); fetchLocalAI(); fetchServices(); jobControls.refresh();
   });
   document.querySelectorAll("#jobs-strip [data-jump]").forEach((btn) => {
     btn.addEventListener("click", () => switchTab(btn.dataset.jump));
@@ -1875,6 +1905,7 @@ async function init() {
   qs("cmd-modal").addEventListener("click", (e) => { if (e.target === qs("cmd-modal")) closeCmdPalette(); });
   qs("cmd-filter-input").addEventListener("input", () => { cmdState.selectedIdx = 0; renderCmdList(); });
   document.addEventListener("keydown", (e) => {
+    if (qs("stop-sheet").open) return;
     if (qs("clipboard-editor")?.open) return;
     if (document.querySelector(".qr-sheet[open]")) return;
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
@@ -1906,14 +1937,35 @@ async function init() {
     document.querySelectorAll(".mod-btn[data-mod]").forEach((b) => b.setAttribute("aria-pressed", "false"));
     inp.value = "";
   });
-  qs("new-session-form").addEventListener("submit", (e) => {
+  qs("new-session-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const inp = qs("new-session-name");
     if (state.readOnly) {
       showDeckToast("Read-only demo");
       return;
     }
-    sendTerminal({ type: "create", name: inp.value.trim() });
+    if (!state.activeSession) {
+      // Opening a WebSocket first would auto-create the session just stopped.
+      const button = e.currentTarget.querySelector("button");
+      if (button.disabled) return;
+      button.disabled = true;
+      try {
+        const res = await apiFetch(apiUrl("/api/terminal/sessions"), {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: inp.value.trim() }),
+        });
+        if (!res.ok) throw new Error();
+        const data = await res.json();
+        state.activeSession = data.session.name;
+        jobControls.render(data.sessions);
+        ensureTerminalWS();
+      } catch {
+        showDeckToast("Couldn’t create the session.");
+        return;
+      } finally {
+        button.disabled = false;
+      }
+    } else sendTerminal({ type: "create", name: inp.value.trim() });
     inp.value = "";
   });
   document.querySelectorAll(".chip-btn").forEach((b) => {
@@ -1999,6 +2051,12 @@ async function init() {
   document.body.classList.add("dashboard-ready");
   switchTab("connections");
   if (history.state?.tab && qs("panel-" + history.state.tab)) switchTab(history.state.tab);
+  setInterval(() => {
+    if (document.hidden) return;
+    if (["connections", "terminal"].includes(state.activeTab)) jobControls.refresh();
+    if (["connections", "services"].includes(state.activeTab) && !qs("job-blender").hidden &&
+        !qs("services-grid").contains(document.activeElement)) fetchServices();
+  }, 15000);
   setInterval(() => {
     if (!state.localAIHidden && (state.activeTab === "connections" || state.activeTab === "local-ai")) fetchLocalAI();
     if (state.activeTab === "constellation") fetchTopology();

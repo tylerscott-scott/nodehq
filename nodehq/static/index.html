@@ -19,6 +19,7 @@
   <meta property="og:image:height" content="630" />
   <meta name="twitter:card" content="summary_large_image" />
   <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/job-controls.css" />
 </head>
 <body class="theme-glacier">
   <div class="wallpaper-layer" aria-hidden="true"></div>
@@ -202,14 +203,17 @@
             <button type="button" class="job-chip" id="job-blender" data-blender hidden data-jump="services">
               <span class="job-k">Blender</span>
               <strong id="job-blender-text">—</strong>
+              <span class="job-progress" hidden></span>
             </button>
             <button type="button" class="job-chip" id="job-coding" data-jump="terminal">
-              <span class="job-k">Coding</span>
+              <span class="job-k">Terminal</span>
               <strong id="job-coding-text">Open terminal</strong>
+              <span class="job-progress" hidden></span>
             </button>
             <button type="button" class="job-chip" id="job-local-ai" data-jump="local-ai">
               <span class="job-k">Local AI</span>
               <strong id="job-local-ai-text">-- tok/s</strong>
+              <span class="job-progress" hidden></span>
             </button>
           </div>
         </section>
@@ -372,6 +376,15 @@
             <aside class="glass-card term-sidebar">
               <h2 class="card-h2">Sessions</h2>
               <div class="stack-list" id="term-session-list"></div>
+              <template id="term-session-row">
+                <div class="session-row">
+                  <button type="button" class="session-btn">
+                    <span class="session-name"></span><span class="session-windows"></span>
+                    <span class="job-progress" hidden></span>
+                  </button>
+                  <button type="button" class="session-stop" aria-haspopup="dialog">Stop</button>
+                </div>
+              </template>
               <form class="inline-form" id="new-session-form">
                 <input type="text" id="new-session-name" class="glass-input" placeholder="new-session" maxlength="32" aria-label="New session name" />
                 <button type="submit" class="pill-btn">Create</button>
@@ -626,6 +639,15 @@
   </div>
 
   <div class="deck-toast mono hidden" id="deck-toast" role="status" aria-live="polite"></div>
+
+  <dialog id="stop-sheet" aria-labelledby="stop-title" aria-describedby="stop-description">
+    <h2 id="stop-title">Stop session ‘<bdi id="stop-name"></bdi>’?</h2>
+    <p id="stop-description">Running commands inside it will end.</p>
+    <div class="stop-actions">
+      <button type="button" id="stop-cancel" autofocus>Cancel</button>
+      <button type="button" id="stop-confirm">Stop Session</button>
+    </div>
+  </dialog>
 
   <script type="module" src="/static/app.js"></script>
 </body>

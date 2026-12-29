@@ -11,9 +11,18 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from nodehq.services.job_progress import progress
+
 MAX_SANDBOX_SESSIONS = 12
+STOP_NAME = re.compile(r"\w[\w-]{0,31}")
 TMUX_KEYS = frozenset({"C-c", "C-l", "Escape", "Tab", "Up", "Down"})
 TMUX_FALLBACKS = ("/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "/usr/bin/tmux")
+
+
+def _no_session(stderr: str | None) -> bool:
+    message = (stderr or "").lower()
+    return (message.startswith(("can't find session", "no server running", "no sessions"))
+            or (message.startswith("error connecting to ") and "no such file or directory" in message))
 
 
 def tmux_bin() -> str:
@@ -50,13 +59,15 @@ class TerminalManager:
     """Manages tmux sessions on host (opt-in, requires allowlist, shell=False) or safe sandbox sessions."""
 
     def __init__(self, mode: str = "sandbox", allowlist_configured: bool = False,
-                 local_ai_configured: bool = False) -> None:
+                 local_ai_configured: bool = False, job_stall_seconds: int = 600) -> None:
         requested = mode if mode in {"sandbox", "tmux"} else "sandbox"
         if requested == "tmux" and not allowlist_configured:
             raise ValueError("TERMINAL_MODE=tmux requires TAILSCALE_ALLOWED_USERS to be configured")
         self._lock = threading.RLock()
         self.mode = requested
+        self.job_stall_seconds = job_stall_seconds
         now = time.time()
+        self._demo_stalled_at = now - max(18 * 60, job_stall_seconds)
         self.local_ai_configured = local_ai_configured
         self._demo_sessions = {
             "local-ai": TerminalSession(
@@ -67,6 +78,7 @@ class TerminalManager:
                 windows=2,
                 history=[
                     "Local model sandbox ready. Type 'help' for available commands.",
+                    "Demo review · streaming suggestions for the latest changes",
                 ],
             ),
             "dev": TerminalSession(
@@ -77,6 +89,7 @@ class TerminalManager:
                 windows=1,
                 history=[
                     "[tmux: dev] Ready · type 'help', 'ls', 'llama-status', or 'uptime'",
+                    "Demo build · 37 of 48 checks complete. Waiting for a test worker…",
                 ],
             ),
         }
@@ -86,37 +99,66 @@ class TerminalManager:
     def default_session(self, demo: bool) -> str:
         return "local-ai" if demo or self.mode == "tmux" else "host"
 
+    def _tmux_sessions(self) -> list[dict[str, Any]]:
+        # One read for every window, including detached jobs. No pane text.
+        fmt = ("#{session_name}|#{session_windows}|#{session_attached}|"
+               "#{session_id}|#{session_created}|#{session_activity} #{W:#{window_activity} }")
+        proc = subprocess.run([tmux_bin(), "list-sessions", "-F", fmt], shell=False,
+                              capture_output=True, text=True, errors="replace", timeout=2, check=False)
+        if proc.returncode:
+            if _no_session(proc.stderr):
+                return []
+            raise RuntimeError("Could not list tmux sessions")
+        now = time.time()
+        out = []
+        for line in proc.stdout.splitlines():
+            parts = line.split("|")
+            if len(parts) not in (3, 6) or not all(v.isdecimal() for v in parts[1:3]):
+                continue
+            name, windows, attached, *metadata = parts
+            row = {"name": name, "windows": int(windows), "attached": int(attached) > 0,
+                   "mode": "tmux", "can_stop": bool(STOP_NAME.fullmatch(name))}
+            if metadata:
+                session_id, created, activity = metadata
+                row["session_id"] = session_id
+                timestamps = [int(v) for v in [created, *activity.split()] if v.isdecimal()]
+                if timestamps:
+                    row.update(progress(max(timestamps), now, self.job_stall_seconds))
+            out.append(row)
+        return out
+
+    @synchronized
+    def stop_session(self, name: str, expected_id: str | None = None) -> None:
+        if self.mode != "tmux":
+            raise PermissionError("Live tmux required")
+        if not STOP_NAME.fullmatch(name):
+            raise ValueError("Invalid session name")
+        try:
+            target = next((s for s in self._tmux_sessions() if s["name"] == name), None)
+            if target is None or (expected_id is not None and target.get("session_id") != expected_id):
+                raise LookupError("Session not found")
+            # -t takes the next argument. '=' prevents tmux prefix/glob fallback
+            # if the exact session disappears between the list and the kill.
+            proc = subprocess.run([tmux_bin(), "kill-session", "-t", f"={name}"], shell=False,
+                                  capture_output=True, text=True, errors="replace", timeout=2, check=False)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError("tmux unavailable") from exc
+        if proc.returncode:
+            if _no_session(proc.stderr):
+                raise LookupError("Session not found")
+            raise RuntimeError("Could not stop session")
+
     @synchronized
     def list_sessions(self, demo: bool = False) -> list[dict[str, Any]]:
         sessions = self._demo_sessions if demo else self._sandbox_sessions
         if not demo and self.mode == "tmux":
             try:
-                proc = subprocess.run(
-                    [tmux_bin(), "list-sessions", "-F", "#{session_name}|#{session_windows}|#{session_attached}"],
-                    shell=False,
-                    capture_output=True,
-                    text=True,
-                    timeout=2,
-                    check=False,
-                )
-                if proc.returncode == 0:
-                    out = []
-                    for line in proc.stdout.splitlines():
-                        parts = line.split("|")
-                        if len(parts) == 3:
-                            out.append(
-                                {
-                                    "name": parts[0],
-                                    "windows": int(parts[1]),
-                                    "attached": parts[2] == "1",
-                                    "mode": "tmux",
-                                }
-                            )
-                    return out
-            except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-                pass
-            return []
+                return self._tmux_sessions()
+            except (OSError, subprocess.SubprocessError, RuntimeError):
+                return []
 
+        now = time.time()
+        recent = now - min(12, self.job_stall_seconds - 1)
         return [
             {
                 "name": s.name,
@@ -124,6 +166,9 @@ class TerminalManager:
                 "attached": s.attached,
                 "mode": "demo" if demo else "sandbox",
                 "cwd": s.cwd,
+                "can_stop": False,
+                **(progress(self._demo_stalled_at if s.name == "dev" else recent,
+                            now, self.job_stall_seconds) if demo else {}),
             }
             for s in sessions.values()
         ]

@@ -33,6 +33,7 @@ MUTATING_ROUTES = {
     ("POST", "/api/clipboard/{clip_id}/unpin"): {},
     ("PUT", "/api/clipboard/{clip_id}"): {"json": {"body": "edited note"}},
     ("POST", "/api/terminal/sessions"): {"json": {"name": "contract"}},
+    ("POST", "/api/terminal/sessions/{session_name:path}/stop"): {},
     ("POST", "/api/terminal/key"): {"json": {"session": "local-ai", "key": "Up"}},
     ("POST", "/api/screen/input"): {"json": {"type": "click"}},
     ("WS", "/ws/terminal"): {"type": "input", "data": "tmux ls"},
@@ -103,7 +104,8 @@ def test_mutation_boundaries(settings, mode, monkeypatch):
     uid = "a" * 32
     with TestClient(app, base_url="http://localhost", headers=headers, client=("127.0.0.1", 1234)) as client:
         for (method, template), request in MUTATING_ROUTES.items():
-            path = template.format(service_id="local-ai", clip_id="missing-clip", transfer_id="a" * 32, index=0)
+            path = template.replace("{session_name:path}", "contract").format(
+                service_id="local-ai", clip_id="missing-clip", transfer_id="a" * 32, index=0)
             if method == "WS":
                 check_socket(client, mode, path, request)
                 continue
@@ -121,6 +123,7 @@ def test_mutation_boundaries(settings, mode, monkeypatch):
             elif path == "/api/terminal/key":
                 assert response.status_code == 403 and body["detail"] == "Terminal keys require live tmux"
             elif template in {
+                "/api/terminal/sessions/{session_name:path}/stop",
                 "/api/clipboard/{clip_id}",
                 "/api/clipboard/{clip_id}/pin",
                 "/api/clipboard/{clip_id}/unpin",

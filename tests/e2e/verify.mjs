@@ -6,6 +6,7 @@ import { createServer } from "node:net";
 import { once } from "node:events";
 import path from "node:path";
 import { verifyLive, verifyReadOnly, verifyFeedback, verifyIdle } from "./regressions.mjs";
+import { verifyJobControls } from "./job-controls.mjs";
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const PROOF_DIR = path.resolve(process.env.NODEHQ_PROOF_DIR || path.join(ROOT, "proof"));
@@ -179,6 +180,7 @@ try {
 }
 
 async function verifyDemo(BASE_URL) {
+  await verifyJobControls(browser, BASE_URL, screenshot, assertNoHorizontalOverflow);
   // 1. Desktop 1440x900 @ 2x
   const desktopCtx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2, permissions: ["clipboard-read", "clipboard-write"] });
   const page = await desktopCtx.newPage();
@@ -346,6 +348,9 @@ async function verifyDemo(BASE_URL) {
   await page.waitForFunction(() => document.querySelector("#term-output").textContent.includes("$ help"));
   assert.equal(await page.textContent("#term-cwd"), "/demo/models");
   assert.equal(await page.textContent("#term-active-label"), "mac-studio.tailnet.ts.net · local-ai");
+  await page.waitForSelector('#term-session-list [data-state="working"]');
+  await page.waitForSelector('#term-session-list [data-state="stalled"]');
+  assert.equal(await page.locator(".session-stop:enabled").count(), 0);
 
   // Exercise failure and recovery without connecting the test server to a real tailnet.
   await page.route("**/api/meta", route => route.fulfill({ status: 401, json: { detail: "Missing identity" } }));

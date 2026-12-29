@@ -240,11 +240,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         token_store=app.state.token_store,
         cloud_input_usd_per_1m=cfg.cloud_input_usd_per_1m,
         cloud_output_usd_per_1m=cfg.cloud_output_usd_per_1m,
+        job_stall_seconds=cfg.job_stall_seconds,
     )
     app.state.terminal = TerminalManager(
         "sandbox" if cfg.demo_mode else cfg.terminal_mode,
         allowlist_configured=bool(cfg.tailscale_allowed_users),
         local_ai_configured=cfg.local_llm_configured,
+        job_stall_seconds=cfg.job_stall_seconds,
     )
     app.state.v2 = NodeHQV2Manager(cfg, audit)
     # Demo servers never get a spool, so no transfer route can touch disk there.
@@ -694,7 +696,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 created = terminal.create_session(str(payload.get("name", "")), demo=effective)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
-        return {"session": created, "sessions": terminal.list_sessions(effective)}
+        sessions = terminal.list_sessions(effective)
+        current = next((s for s in sessions if s["name"] == created["name"]), created)
+        return {"session": current, "sessions": sessions}
+
+    @app.post("/api/terminal/sessions/{session_name:path}/stop")
+    def api_terminal_stop(request: Request, session_name: str, demo: bool = False,
+                          session_id: str | None = None):
+        if _is_demo(demo) or any(v.lower() in {"1", "true", "yes", "on", "t", "y"}
+                                 for v in request.query_params.getlist("demo")):
+            raise HTTPException(403, "Read-only demo")
+        if cfg.allow_no_auth or terminal.mode != "tmux":
+            raise HTTPException(403, "Stopping sessions requires live tmux")
+        try:
+            with tmux_action(request, "tmux.stop", False):
+                terminal.stop_session(session_name, expected_id=session_id)
+        except ValueError as exc:
+            raise HTTPException(400, "Invalid session name") from exc
+        except LookupError as exc:
+            raise HTTPException(404, "Session not found") from exc
+        except RuntimeError as exc:
+            raise HTTPException(503, "Could not confirm the session stopped") from exc
+        return {"ok": True, "session": session_name, "stopped": True}
 
     @app.post("/api/terminal/key")
     def api_terminal_key(request: Request, payload: TerminalKey, demo: bool = False):

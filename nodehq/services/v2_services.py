@@ -29,6 +29,8 @@ import stat
 import time
 from typing import Any, Callable, Optional, Union
 
+from nodehq.services.job_progress import progress
+
 __all__ = [
     "NodeHQError",
     "MagicPacketError",
@@ -379,7 +381,7 @@ def inspect_render_progress(
     elif frames_done == 0 or last_mtime is None:
         status = "idle"
         eta_seconds = None
-    elif (now_ts - last_mtime) > stale_after_seconds:
+    elif (now_ts - last_mtime) >= stale_after_seconds:
         status = "idle"  # frames exist but nothing new for a while
         eta_seconds = None
     else:
@@ -387,7 +389,10 @@ def inspect_render_progress(
         eta_seconds = None if avg is None else remaining * avg
 
     percent = min(100.0, (frames_done / total_frames) * 100.0)
+    activity = (progress(last_mtime, now_ts, stale_after_seconds)
+                if last_mtime is not None and remaining else {})
     return {
+        **activity,
         "frames_done": frames_done,
         "frames_total": total_frames,
         "percent": round(percent, 1),

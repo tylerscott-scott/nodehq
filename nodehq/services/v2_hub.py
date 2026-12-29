@@ -23,6 +23,7 @@ from nodehq.config import Settings, llm_endpoint as _llama_host_port
 from nodehq.security import PathTraversalError
 from nodehq.services.clipboard import Clipboard, Kind, MAX_CLIPBOARD_BYTES as MAX_CLIPBOARD_BYTES
 from nodehq.services.demo_models import DEMO_MODELS
+from nodehq.services.job_progress import progress
 from nodehq.services.local_ai import friendly_model_name
 from nodehq.services.v2_services import (
     STAGING_DIR_NAME,
@@ -814,6 +815,7 @@ class NodeHQV2Manager:
             sec_per_frame = 14.2
             eta_sec = int(round((total - done) * sec_per_frame))
             return {
+                **progress(t - min(4, self.settings.job_stall_seconds - 1), t, self.settings.job_stall_seconds),
                 "mode": "demo",
                 "telemetry_label": "Demo",
                 "project": "Demo Scene",
@@ -844,6 +846,7 @@ class NodeHQV2Manager:
         prog = inspect_render_progress(
             frames_dir=str(self.settings.blender_render_dir),
             total_frames=self.settings.blender_total_frames,
+            stale_after_seconds=self.settings.job_stall_seconds,
             log_file=str(self.settings.blender_log_path) if self.settings.blender_log_path else None,
         )
         eta_sec = prog.get("eta_seconds")
@@ -852,6 +855,7 @@ class NodeHQV2Manager:
             "mode": "live",
             "telemetry_label": "Live",
             "project": self.settings.blender_render_dir.name,
+            **{key: prog[key] for key in ("progress_state", "last_progress_at", "idle_seconds") if key in prog},
             "status": prog.get("status", "idle"),
             "frames_done": prog.get("frames_done", 0),
             "frames_total": prog.get("frames_total", self.settings.blender_total_frames),
@@ -899,6 +903,7 @@ class NodeHQV2Manager:
         if demo or self.settings.blender_render_dir is not None:
             services.append({
                 "id": "blender-render",
+                **{key: blender[key] for key in ("progress_state", "last_progress_at", "idle_seconds") if key in blender},
                 "name": f"Blender · {blender['project']}",
                 "status": blender["status"],
                 "metric": f"{blender['frames_done']}/{blender['frames_total']} ({blender['percent']}%) · ETA {blender['eta_human']}",

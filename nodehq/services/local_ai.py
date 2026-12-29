@@ -13,6 +13,7 @@ import httpx
 
 from nodehq.config import llm_endpoint
 from nodehq.services.demo_models import DEMO_MODELS
+from nodehq.services.job_progress import InferenceProgress, progress
 from nodehq.services.telemetry import collect_host_telemetry
 from nodehq.services.token_store import TokenUsageStore
 
@@ -190,12 +191,14 @@ class LocalAITelemetryService:
         token_store: TokenUsageStore | None = None,
         cloud_input_usd_per_1m: float = 3.0,
         cloud_output_usd_per_1m: float = 15.0,
+        job_stall_seconds: int = 600,
     ) -> None:
         self.endpoint = llm_endpoint(base_url)
         self.base_url = base_url.partition("?")[0].partition("#")[0].rstrip("/")
         # Identify this backend across restarts without persisting its private URL path.
         self._counter_source = hashlib.sha256(self.base_url.encode()).hexdigest()
         self.token_store = token_store
+        self._progress = InferenceProgress(job_stall_seconds)
         self.cloud_input_usd_per_1m = cloud_input_usd_per_1m
         self.cloud_output_usd_per_1m = cloud_output_usd_per_1m
         self._live_history: deque[dict[str, Any]] = deque(maxlen=history_size)
@@ -298,7 +301,10 @@ class LocalAITelemetryService:
             },
         ]
 
+        activity = progress(t, t, self._progress.threshold)
+        slots[0].update(activity)
         return {
+            **activity,
             "mode": "demo",
             "telemetry_label": "Demo",
             "reachable": True,
@@ -459,6 +465,7 @@ class LocalAITelemetryService:
             s.get("state") == "generating" for s in normalized_slots
         )
         return self._apply_idle_fallback({
+            **self._progress.observe(normalized_slots, generating, model_name, (prompt_cum, gen_cum), t),
             "mode": "live",
             "telemetry_label": "Live",
             "reachable": True,
