@@ -1365,20 +1365,28 @@ async function fetchFiles(relPath = "") {
   });
 }
 
+function previewUnavailable(detail) {
+  qs("preview-title").textContent = "Preview unavailable";
+  qs("preview-meta").textContent = detail;
+  qs("preview-content").textContent = "This file could not be previewed.";
+  const dl = qs("preview-download");
+  dl.classList.add("hidden");
+  dl.removeAttribute("href");
+}
+
 async function fetchPreview(relPath) {
   state.selectedFile = relPath;
-  const res = await apiFetch(apiUrl("/api/files/preview?path=" + encodeURIComponent(relPath)));
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    qs("preview-title").textContent = "Preview unavailable";
-    qs("preview-meta").textContent = err.detail || ("HTTP " + res.status);
-    qs("preview-content").textContent = "This file could not be previewed.";
-    const dl = qs("preview-download");
-    dl.classList.add("hidden");
-    dl.removeAttribute("href");
-    return;
+  let d;
+  try {
+    const res = await apiFetch(apiUrl("/api/files/preview?path=" + encodeURIComponent(relPath)));
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      return previewUnavailable(err.detail || ("HTTP " + res.status));
+    }
+    d = await res.json();
+  } catch {
+    return previewUnavailable("Check the connection and try again.");
   }
-  const d = await res.json();
   qs("preview-title").textContent = d.name;
   qs("preview-meta").textContent = d.path + " · " + fmtBytes(d.size);
   const dl = qs("preview-download");
