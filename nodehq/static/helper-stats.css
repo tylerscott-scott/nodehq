@@ -1,7 +1,5 @@
-.device-grid[data-view="live"]:has(> .hw-card .helper-stats),
-.device-grid[data-view="live"] .other-grid:has(> .hw-card .helper-stats) {
-  align-items: start;
-}
+.hw-metrics.helper-baseline, .measure-live .hw-metrics.helper-panel { display: none; }
+.measure-live .hw-metrics.helper-baseline { display: grid; }
 .hw-metrics .helper-stats {
   grid-column: 1 / -1;
   container-type: inline-size;

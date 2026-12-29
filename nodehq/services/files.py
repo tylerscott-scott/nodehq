@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+import base64
+import hashlib
 import mimetypes
 import os
 import stat
 from contextlib import ExitStack
 from datetime import datetime, timezone
+from functools import lru_cache
+from importlib import metadata
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
+from nodehq import winfiles
 from nodehq.security import PathTraversalError, check_device_config, is_denied_path_segment, resolve_safe_path
 
 MAX_PREVIEW_BYTES = 128 * 1024
@@ -109,9 +114,42 @@ def preview_file(root: Path, rel_path: str) -> dict[str, Any]:
     }
 
 
-def open_shared_file(root: Path, rel_path: str):
+def open_shared_file(root: Path, rel_path: str) -> BinaryIO:
+    return _open_verified(root, rel_path, packaged=False)
+
+
+@lru_cache(maxsize=1)
+def _wheel_hashes(root: Path) -> dict[Path, str] | None:
+    """Use the installed wheel's RECORD for hard-linked package files."""
+    try:
+        dist = metadata.distribution("nodehq")
+    except metadata.PackageNotFoundError:
+        return None
+    if not dist.read_text("RECORD") or dist.locate_file("nodehq/static") != root:
+        return None  # Source checkout or editable install.
+    return {entry.locate(): entry.hash.value for entry in dist.files or ()
+            if entry.hash and entry.hash.mode == "sha256"}
+
+
+def open_asset(root: Path, rel_path: str) -> BinaryIO:
+    handle = _open_verified(root, rel_path, packaged=True)
+    try:
+        if os.fstat(handle.fileno()).st_nlink > 1:
+            hashes = _wheel_hashes(root)
+            if hashes is not None:
+                digest = hashlib.file_digest(handle, "sha256").digest()
+                if hashes.get(root / rel_path) != base64.urlsafe_b64encode(digest).decode().rstrip("="):
+                    raise PathTraversalError("Unverified packaged asset")
+                handle.seek(0)
+        return handle
+    except BaseException:
+        handle.close()
+        raise
+
+
+def _open_verified(root: Path, rel_path: str, *, packaged: bool) -> BinaryIO:
     """Pin each parent directory and verify the opened file descriptor before reading."""
-    target = resolve_safe_path(root, rel_path)
+    target = resolve_safe_path(root, rel_path, packaged=packaged)
     if not target.is_file():
         raise FileNotFoundError("File not found")
     if os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW"):
@@ -128,8 +166,12 @@ def open_shared_file(root: Path, rel_path: str):
         fd = os.open(target, os.O_RDONLY | getattr(os, "O_BINARY", 0))
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise PathTraversalError("Only regular single-link files are accessible")
+        if not stat.S_ISREG(info.st_mode) or (not packaged and info.st_nlink != 1):
+            raise PathTraversalError("Restricted file type or link count")
+        try:
+            winfiles.verify_opened_path(fd, target)
+        except (OSError, ValueError) as exc:
+            raise PathTraversalError("Cannot verify opened file") from exc
         check_device_config(target, info)
         return os.fdopen(fd, "rb")
     except BaseException:

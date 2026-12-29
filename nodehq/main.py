@@ -5,6 +5,7 @@ import html
 import os
 import json
 import logging
+import secrets
 import socket
 import threading
 import time
@@ -12,7 +13,7 @@ from collections import deque
 from contextlib import asynccontextmanager, contextmanager, suppress
 from urllib.parse import quote
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
@@ -28,7 +29,7 @@ from nodehq.audit import configure_audit, record
 from nodehq.config import Settings, enabled, load_settings, validate_bind
 from nodehq.security import PathTraversalError, is_denied_path_segment, verify_host, verify_mutating_origin, verify_request_access, verify_ws_access
 from nodehq.services.clipboard import ClipNotFound, Kind
-from nodehq.services.files import list_directory, preview_file, open_shared_file
+from nodehq.services.files import list_directory, open_asset, open_shared_file, preview_file
 from nodehq.services.fleet import get_fleet_status
 from nodehq.services.local_ai import LocalAITelemetryService
 from nodehq.services.remote_helper import HelperStats
@@ -97,18 +98,54 @@ def _parse_range(header: str, size: int) -> tuple[int, int] | None:
     first, last = first.strip(), last.strip()
     if not first and not last:
         return None
+    if any(len(part) > 20 or not part.isascii() or not part.isdecimal()
+           for part in (first, last) if part):
+        return None
     if not first:
-        if not last.isdigit() or int(last) == 0:
+        if int(last) == 0:
             return None
         length = min(int(last), size)
         return size - length, size - 1
-    if not first.isdigit() or (last and not last.isdigit()):
-        return None
     start = int(first)
     end = min(int(last), size - 1) if last else size - 1
     if start >= size or end < start:
         return None
     return start, end
+
+
+def _asset_ranges(header: str, size: int) -> list[tuple[int, int]]:
+    """Bound work and merge overlaps so a response reads at most the asset size."""
+    unit, _, value = header.partition("=")
+    if unit.strip().lower() != "bytes" or value.count(",") >= 100:
+        return []
+    spans = sorted(span for part in value.split(",")
+                   if (span := _parse_range("bytes=" + part, size)) is not None)
+    merged: list[tuple[int, int]] = []
+    for start, end in spans:
+        if merged and start <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _multipart_asset(handle: BinaryIO, spans: list[tuple[int, int]], size: int,
+                     headers: dict[str, str], head: bool) -> Response:
+    boundary = secrets.token_hex(16)
+    parts = []
+    length = 0
+    for start, end in spans:
+        prefix = (f"--{boundary}\r\nContent-Type: {headers['content-type']}\r\n"
+                  f"Content-Range: bytes {start}-{end}/{size}\r\n\r\n").encode("ascii")
+        count = end - start + 1
+        length += len(prefix) + count + 2
+        if not head:
+            handle.seek(start)
+            parts.extend((prefix, handle.read(count), b"\r\n"))
+    closing = f"--{boundary}--\r\n".encode("ascii")
+    headers["content-length"] = str(length + len(closing))
+    headers["content-type"] = f"multipart/byteranges; boundary={boundary}"
+    return Response(b"" if head else b"".join(parts) + closing, status_code=206, headers=headers)
 
 
 SECURITY_HEADERS = {
@@ -888,7 +925,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.api_route("/static/{path:path}", methods=["GET", "HEAD"], name="static", include_in_schema=False)
     def asset(request: Request, path: str) -> Response:
         try:
-            handle = open_shared_file(STATIC_DIR, path)
+            handle = open_asset(STATIC_DIR, path)
         except (OSError, ValueError):
             raise HTTPException(404, "Asset unavailable") from None
         with handle:
@@ -900,10 +937,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             requested = request.headers.get("range")
             validator = request.headers.get("if-range")
             if requested and validator in (None, headers["etag"], headers["last-modified"]):
-                span = _parse_range(requested, info.st_size)
-                if span is None:
+                spans = _asset_ranges(requested, info.st_size)
+                if not spans:
                     return Response(status_code=416, headers={"Content-Range": f"bytes */{info.st_size}"})
-                start, end = span
+                if len(spans) > 1:
+                    return _multipart_asset(handle, spans, info.st_size, dict(headers), request.method == "HEAD")
+                start, end = spans[0]
                 status = 206
                 headers["Content-Range"] = f"bytes {start}-{end}/{info.st_size}"
                 headers["Content-Length"] = str(end - start + 1)

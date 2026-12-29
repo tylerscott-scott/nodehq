@@ -207,3 +207,132 @@ def test_public_asset_checks_current_config_and_preserves_caching(settings, tmp_
             assert anonymous.get(url).status_code == 404
             assert anonymous.head(url).status_code == 404
             assert anonymous.get(url, headers=conditional).status_code == 404
+
+
+def test_hardlinked_package_keeps_dashboard_and_protects_config(settings, tmp_path, monkeypatch):
+    from nodehq import main
+
+    static = tmp_path / "static"
+    static.mkdir()
+    for name in ("index.html", "app.js"):
+        source = tmp_path / name
+        source.write_bytes((main.STATIC_DIR / name).read_bytes())
+        (static / name).hardlink_to(source)
+    monkeypatch.setattr(main, "STATIC_DIR", static)
+    with TestClient(main.create_app(settings), base_url="http://localhost") as anonymous:
+        for url, name in (("/", "index.html"), ("/static/app.js", "app.js")):
+            response = anonymous.get(url)
+            assert response.status_code == 200 and response.content == (tmp_path / name).read_bytes()
+            monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(tmp_path / name))
+            assert anonymous.get(url).status_code == 404
+            assert anonymous.head("/static/" + name).status_code == 404
+
+
+def test_windows_component_syntax_denied_before_join(client, tmp_root):
+    import pytest
+    from nodehq.security import PathTraversalError, resolve_safe_path
+
+    for path in ("sub/C:notes.txt", "sub/D:/notes.txt", "sub\\Z:notes.txt", "notes.txt:stream",
+                 "notes.txt::$DATA", "sub/.. /notes.txt", "sub/NUL.txt"):
+        with pytest.raises(PathTraversalError):
+            resolve_safe_path(tmp_root, path)
+        assert client.get("/static/" + path).status_code == 404
+        assert client.get("/api/files/download", params={"path": path}).status_code == 403
+
+
+def test_reparse_parent_rejected_on_both_routes(settings, tmp_root, monkeypatch):
+    import stat
+    from types import SimpleNamespace
+    from nodehq import main
+
+    original = os.lstat
+
+    def junction(path, *args, **kwargs):
+        info = original(path, *args, **kwargs)
+        if Path(path).name == "sub":
+            return SimpleNamespace(st_mode=info.st_mode, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        return info
+
+    monkeypatch.setattr(main, "STATIC_DIR", tmp_root)
+    with TestClient(main.create_app(settings), base_url="http://localhost") as browser:
+        monkeypatch.setattr(os, "lstat", junction)
+        assert browser.get("/static/sub/config.json").status_code == 404
+        result = browser.get("/api/files/download", params={"path": "sub/config.json"},
+                             headers={"X-API-Token": settings.api_token})
+        assert result.status_code == 403
+
+
+def test_opened_windows_handle_must_stay_under_root(settings, tmp_root, tmp_path, monkeypatch):
+    from nodehq import main, winfiles
+
+    monkeypatch.setattr(main, "STATIC_DIR", tmp_root)
+    outside = tmp_path / "other" / "notes.txt"
+    checked = []
+
+    def opened(fd):
+        checked.append(os.fstat(fd).st_size)
+        return str(outside)
+
+    with TestClient(main.create_app(settings), base_url="http://localhost") as browser:
+        monkeypatch.setattr(winfiles, "_final_path", opened)
+        assert browser.get("/static/notes.txt").status_code == 404
+        result = browser.get("/api/files/download", params={"path": "notes.txt"},
+                             headers={"X-API-Token": settings.api_token})
+        assert result.status_code == 403
+        assert len(checked) == 2
+
+
+def test_public_multipart_ranges_and_head(client):
+    from email.parser import BytesParser
+    from email.policy import default
+
+    url = "/static/app.js"
+    whole = client.get(url)
+    ranges = {"Range": "bytes=0-2, 8-12, -4"}
+    response = client.get(url, headers=ranges)
+    assert response.status_code == 206
+    assert response.headers["content-type"].startswith("multipart/byteranges;")
+    assert int(response.headers["content-length"]) == len(response.content)
+    message = BytesParser(policy=default).parsebytes(
+        b"Content-Type: " + response.headers["content-type"].encode() + b"\r\n\r\n" + response.content)
+    parts = list(message.iter_parts())
+    assert [part.get_payload(decode=True) for part in parts] == [
+        whole.content[:3], whole.content[8:13], whole.content[-4:]]
+    assert parts[0]["Content-Range"] == f"bytes 0-2/{len(whole.content)}"
+    head = client.head(url, headers=ranges)
+    assert head.status_code == 206 and not head.content
+    assert head.headers["content-length"] == response.headers["content-length"]
+    assert client.get(url, headers={**ranges, "If-Range": '"other"'}).content == whole.content
+    assert client.get(url, headers={"Range": "bytes=0-2,1-4"}).content == whole.content[:5]
+
+
+def test_oversized_range_fields_rejected_for_assets_and_downloads(client):
+    long = "9" * 5000
+    for field in (long + "-", "0-" + long, "-" + long, "bad"):
+        headers = {"Range": "bytes=" + field}
+        for verb in ("GET", "HEAD"):
+            assert client.request(verb, "/static/app.js", headers=headers).status_code in (400, 416)
+        assert client.get("/api/files/download", params={"path": "notes.txt"}, headers=headers).status_code == 416
+
+
+def test_hardlinked_asset_must_match_wheel_record(settings, tmp_path, monkeypatch):
+    import base64
+    import hashlib
+    from importlib import metadata
+    from nodehq import main
+
+    static = tmp_path / "nodehq" / "static"
+    static.mkdir(parents=True)
+    dist = tmp_path / "nodehq.dist-info"
+    dist.mkdir()
+    source = tmp_path / "source.js"
+    source.write_bytes(b"void 0")
+    (static / "app.js").hardlink_to(source)
+    digest = base64.urlsafe_b64encode(hashlib.sha256(source.read_bytes()).digest()).decode().rstrip("=")
+    (dist / "RECORD").write_text(f"nodehq/static/app.js,sha256={digest},6\n")
+    monkeypatch.setattr(main, "STATIC_DIR", static)
+    monkeypatch.setattr(metadata, "distribution", lambda name: metadata.Distribution.at(dist))
+    with TestClient(main.create_app(settings), base_url="http://localhost") as browser:
+        assert browser.get("/static/app.js").content == b"void 0"
+        source.write_bytes(b"void 1")
+        assert browser.get("/static/app.js").status_code == 404

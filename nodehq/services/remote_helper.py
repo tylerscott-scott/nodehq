@@ -25,6 +25,9 @@ MAX_BYTES = 4096
 MAX_AGE = 30
 TIMEOUT = 1.5
 POLL_DEADLINE = 2.5
+ATTACH_TIMEOUT = 0.25
+AUTH_TIMEOUT = 1.0
+MAX_DISPATCH_DELAY = 0.05
 CONCURRENCY = 16
 METRICS = ("cpu_pct", "ram", "gpu_pct", "disk")
 AddressOwners = dict[IPv4Address | IPv6Address, dict[str, Any]]
@@ -87,32 +90,62 @@ def validate(data: Any) -> dict[str, Any]:
     return {key: data[key] for key in (*METRICS, "timestamp")}
 
 
-def _current_addresses() -> AddressOwners:
+@dataclass(frozen=True)
+class Ownership:
+    local: dict[str, Any]
+    owners: AddressOwners
+    checked_at: float
+
+    def permits(self, pair: Pair) -> bool:
+        return (current_id(self.local) is not None
+                and current_id(self.owners.get(pair.ip, {})) == pair.stable_id)
+
+
+def _current_addresses() -> Ownership | None:
     """Match the same stable IDs as fleet parsing, never LAN placeholder IPs."""
     try:
         status = tailscale.read_status()
     except (OSError, ValueError, RecursionError):
-        return {}
+        return None
     if (not isinstance(status, dict) or status.get("BackendState") != "Running"
             or status.get("TUN") is not True):
-        return {}
+        return None
     local, peers = status.get("Self"), status.get("Peer", {})
     if not isinstance(local, dict) or not isinstance(peers, dict):
-        return {}
+        return None
+    local_id = current_id(local)
+    local_ips = listed_ips(local)
+    if (not local_id or not local_ips or len(local_ips) != len(local["TailscaleIPs"])
+            or any(ip.is_loopback or not allowed(ip) for ip in local_ips)):
+        return None
     # Even an expired or anonymous record can make an address ambiguous.
     ids: Counter[str] = Counter()
     owners: dict[IPv4Address | IPv6Address, dict[str, Any] | None] = {}
     for node in (local, *peers.values()):
         if not isinstance(node, dict):
-            return {}
+            return None
         if isinstance(node.get("ID"), str):
             ids[node["ID"].lower()] += 1
         for ip in listed_ips(node):
             owners[ip] = node if ip not in owners else None
-    # Keep the record until dispatch so expiry is evaluated after any
-    # filesystem delay, even if the status lookup was shared.
-    return {ip: node for ip, node in owners.items()
-            if node and isinstance(node.get("ID"), str) and ids[node["ID"].lower()] == 1}
+    if ids[local_id.lower()] != 1 or any(owners[ip] is not local for ip in local_ips):
+        return None
+    unique = {ip: node for ip, node in owners.items()
+              if node and isinstance(node.get("ID"), str) and ids[node["ID"].lower()] == 1}
+    return Ownership(local, unique, time.monotonic())
+
+
+Generation = tuple[Path, int, int, int, int, int]
+
+
+def _generation() -> Generation:
+    """Detect replacement, symlink retargeting and in-place changes during authorization."""
+    path = devices_path()
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return path, 0, 0, 0, 0, 0
+    return path, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 async def read_snapshot(transport: httpx.AsyncHTTPTransport, pair: Pair) -> dict[str, Any]:
@@ -148,13 +181,36 @@ class HelperStats:
         self.targets: dict[str, Pair | None] = {}
         self.samples: dict[str, dict[str, Any]] = {}
         self._config_lock = asyncio.Lock()
+        self._reading: asyncio.Task[tuple[dict[str, Pair | None], Generation | None]] | None = None
         self._batch: asyncio.Task[None] | None = None
         self.next_poll = 0.0
 
     async def attach(self, devices: list[dict[str, Any]]) -> None:
-        async with self._config_lock:
-            entries = await asyncio.to_thread(self._config)
-            self._attach(devices, entries)
+        try:
+            async with asyncio.timeout(ATTACH_TIMEOUT), self._config_lock:
+                entries, _ = await self._read()
+                self._attach(devices, entries)
+        except TimeoutError:
+            # The fleet is useful even if a configured share is unavailable.
+            self._attach(devices, {})
+
+    async def _read(self) -> tuple[dict[str, Pair | None], Generation | None]:
+        # Cancellation cannot stop filesystem calls. Keep at most one in flight,
+        # and never authorize a new request from a previous timed-out read.
+        if self._reading and not self._reading.done():
+            await asyncio.shield(self._reading)
+        self._reading = asyncio.create_task(asyncio.to_thread(self._load))
+        return await asyncio.shield(self._reading)
+
+    def _load(self) -> tuple[dict[str, Pair | None], Generation | None]:
+        try:
+            generation = _generation()
+            entries = self._config()
+            if generation == _generation():
+                return entries, generation
+        except (OSError, RuntimeError):
+            pass
+        return {}, None
 
     def _attach(self, devices: list[dict[str, Any]], entries: dict[str, Pair | None]) -> None:
         ids: dict[str, list[str]] = defaultdict(list)
@@ -193,16 +249,20 @@ class HelperStats:
         try:
             if self.public_roots and not path.is_file():
                 return {}
+            config = read_devices(path).get("helpers")
+            if not isinstance(config, dict) or not config:
+                return {}
             roots = [root.resolve() for root in self.public_roots]
             resolved = path.resolve()
             if any(resolved.is_relative_to(root) for root in roots):
                 return {}
         except (OSError, RuntimeError):
             return {}
-        # Resolve potentially slow roots before reading the pairing itself.
-        config = read_devices(resolved).get("helpers")
-        if not isinstance(config, dict) or not config:
-            return {}
+        # A slow root check may have outlived the preliminary pairing.
+        if roots:
+            config = read_devices(resolved).get("helpers")
+            if not isinstance(config, dict) or not config:
+                return {}
         # Card lookup is case-insensitive. Keep the original opaque ID for
         # authorization and never pick between colliding configuration keys.
         entries: dict[str, Pair | None] = {}
@@ -211,9 +271,35 @@ class HelperStats:
             entries[key] = None if key in entries else pairing(value, name)
         return entries
 
-    async def _refresh(self) -> None:
+    async def _refresh(self) -> Generation | None:
         async with self._config_lock:
-            self._apply(await asyncio.to_thread(self._config))
+            entries, generation = await self._read()
+            self._apply(entries)
+            return generation
+
+    async def _authorize(self) -> Ownership | None:
+        # Check both sides of the potentially slow pairing read. A final
+        # metadata check must be fast and cannot extend the dispatch window.
+        try:
+            async with asyncio.timeout(AUTH_TIMEOUT):
+                before = await asyncio.to_thread(_current_addresses)
+            targets = self.targets
+            generation = await self._refresh()
+            if before is None or generation is None or self.targets is not targets:
+                return None
+            async with asyncio.timeout(AUTH_TIMEOUT):
+                after = await asyncio.to_thread(_current_addresses)
+                if (after is None or current_id(before.local) != current_id(after.local)
+                        or listed_ips(before.local) != listed_ips(after.local)
+                        or generation != await asyncio.to_thread(_generation)):
+                    return None
+            # Both observations must agree on the paired device.
+            return Ownership(after.local, {
+                ip: node for ip, node in after.owners.items()
+                if current_id(node) == current_id(before.owners.get(ip, {}))
+            }, after.checked_at)
+        except (TimeoutError, OSError, RuntimeError):
+            return None
 
     def _apply(self, entries: dict[str, Pair | None]) -> None:
         targets = {}
@@ -235,24 +321,30 @@ class HelperStats:
 
     def snapshot(self, key: str) -> dict[str, Any]:
         sample = self.samples.get(key, {"state": "pending"})
-        if sample["state"] == "live" and abs(time.time() - sample["timestamp"]) > MAX_AGE:
-            return {**sample, "state": "stale"}
+        if sample["state"] == "live":
+            age = time.time() - sample["timestamp"]
+            if abs(age) >= MAX_AGE:
+                return {**sample, "state": "stale"}
+            return {**sample, "fresh_ms": int((MAX_AGE - max(0, age)) * 1000)}
         return sample
 
     async def _update(self, transport: httpx.AsyncHTTPTransport, key: str, pair: Pair | None,
-                      addresses: AddressOwners) -> None:
+                      ownership: Ownership | None) -> None:
         previous = self.samples.get(key, {})
         try:
             if pair is None:
                 raise ValueError
-            if not pair.ip.is_loopback and current_id(addresses.get(pair.ip, {})) != pair.stable_id:
+            if not pair.ip.is_loopback and (
+                ownership is None or not ownership.permits(pair)
+                or time.monotonic() - ownership.checked_at > MAX_DISPATCH_DELAY
+            ):
                 raise ValueError
             private = _private_request.set(True)
             try:
                 sample = await read_snapshot(transport, pair)
             finally:
                 _private_request.reset(private)
-            if abs(time.time() - sample["timestamp"]) > MAX_AGE:
+            if abs(time.time() - sample["timestamp"]) >= MAX_AGE:
                 sample = {**previous, "state": "stale"}
             else:
                 sample["state"] = "live"
@@ -270,32 +362,26 @@ class HelperStats:
         slots = asyncio.Semaphore(CONCURRENCY)
         limits = httpx.Limits(max_connections=CONCURRENCY)
         async with httpx.AsyncHTTPTransport(trust_env=False, limits=limits) as transport:
-            lookup: asyncio.Task[AddressOwners] | None = None
-            pending: asyncio.Task[None] | None = None
+            pending: dict[bool, asyncio.Task[Ownership | None]] = {}
 
-            async def revalidate() -> None:
-                # Coalesce only callers already waiting when the read starts.
-                # A later arrival always gets a new read after its own delay.
-                nonlocal pending
-                pending = None
+            async def revalidate(remote: bool) -> Ownership | None:
+                # Only coalesce callers queued before verification began.
+                del pending[remote]
+                if remote:
+                    return await self._authorize()
                 await self._refresh()
+                return None
 
             async def update(key: str, pair: Pair | None) -> None:
-                nonlocal lookup, pending
                 async with slots:
-                    addresses = {}
-                    if pair and not pair.ip.is_loopback:
-                        if lookup is None or lookup.done():
-                            lookup = asyncio.create_task(asyncio.to_thread(_current_addresses))
-                        addresses = await lookup
-                    # A queue delay or daemon lookup may outlive a pairing.
-                    # No suspension between this check and request dispatch.
+                    ownership = None
                     if pair:
-                        if pending is None:
-                            pending = asyncio.create_task(revalidate())
-                        await pending
+                        remote = not pair.ip.is_loopback
+                        if remote not in pending:
+                            pending[remote] = asyncio.create_task(revalidate(remote))
+                        ownership = await pending[remote]
                     if key in self.targets and self.targets[key] == pair:
-                        await self._update(transport, key, pair, addresses)
+                        await self._update(transport, key, pair, ownership)
 
             initial = self.targets
             async with asyncio.TaskGroup() as group:
@@ -320,3 +406,6 @@ class HelperStats:
         if self._batch and not self._batch.done():
             self._batch.cancel()
             await asyncio.gather(self._batch, return_exceptions=True)
+        if self._reading and not self._reading.done():
+            self._reading.cancel()
+            await asyncio.gather(self._reading, return_exceptions=True)

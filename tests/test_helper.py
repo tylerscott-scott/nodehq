@@ -397,7 +397,7 @@ def test_loopback_tcp_forward_preserves_helper_auth(server, token, monkeypatch):
                 while data := local.recv(4096):
                     self.wfile.write(data)
 
-    monkeypatch.setattr(cli, "collect", lambda: {})
+    monkeypatch.setattr(cli, "collect", lambda **kwargs: {})
     with socketserver.TCPServer(("127.0.0.1", 0), Forward) as forward:
         worker = threading.Thread(target=forward.serve_forever, args=(0.01,), daemon=True)
         worker.start()
@@ -432,3 +432,139 @@ def test_source_rate_limit_and_worker_start_failure(monkeypatch, token):
         clock.monotonic.return_value = 2
         with pytest.raises(OSError):
             listener.process_request(object(), source)
+
+
+def test_stalled_provider_releases_slots_and_reuses_workers(token, monkeypatch):
+    release = threading.Event()
+    started = threading.Event()
+    gpu_threads = []
+    cpu_threads = []
+
+    def gpu_read():
+        gpu_threads.append(threading.current_thread())
+        started.set()
+        release.wait(3)
+        return 45
+
+    def cpu_read():
+        cpu_threads.append(threading.current_thread())
+        return 30
+
+    providers = metrics.Providers(cpu_read, lambda: (8, 16), gpu_read, lambda: (1, 2))
+    monkeypatch.setattr(cli, "collect", lambda **kw: metrics.collect(providers, **kw))
+    monkeypatch.setattr(metrics, "PROVIDER_TIMEOUT", 0.08, raising=False)
+    monkeypatch.setattr(cli.MetricsHandler, "timeout", 0.4)
+    with cli.MetricsServer("127.0.0.1", 0, token) as listener:
+        worker = threading.Thread(target=listener.serve_forever, args=(0.01,), daemon=True)
+        worker.start()
+        try:
+            for _ in range(5):
+                status, _, body = request(listener.server_address, token=token)
+                data = json.loads(body)
+                assert status == 200 and validate(data)["cpu_pct"] == 30
+                assert data["gpu_pct"] is None and data["reasons"] == {"gpu_pct": "unavailable"}
+            assert started.is_set() and len(gpu_threads) == 1
+            assert len(set(cpu_threads)) == 1 and cpu_threads[0] is not gpu_threads[0]
+            assert request(listener.server_address)[0] == 401
+            release.set()
+            for _ in range(3):
+                recovered = json.loads(request(listener.server_address, token=token)[2])
+                if recovered["gpu_pct"] is not None:
+                    break
+            assert recovered["gpu_pct"] == 45 and len(set(gpu_threads)) == 1
+        finally:
+            release.set()
+            listener.shutdown()
+            worker.join(timeout=2)
+
+
+@pytest.mark.parametrize("component", ["helper.key", "nodehq"])
+def test_windows_token_rejects_reparse_points(monkeypatch, tmp_path, token, component):
+    from types import SimpleNamespace
+
+    path = tmp_path / "nodehq" / "helper.key"
+    path.parent.mkdir()
+    path.write_text(token)
+    path.chmod(0o600)
+    monkeypatch.delenv("NODEHQ_HELPER_TOKEN", raising=False)
+    monkeypatch.setattr(cli, "token_path", lambda: path)
+    monkeypatch.setattr(cli.sys, "platform", "win32")
+    original = os.lstat
+
+    def reparse(name, *args, **kwargs):
+        info = original(name, *args, **kwargs)
+        if Path(name).name == component:
+            return SimpleNamespace(st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT, st_mode=info.st_mode)
+        return info
+
+    monkeypatch.setattr(os, "lstat", reparse)
+    for create in (False, True):
+        with pytest.raises(ValueError, match="reparse"):
+            cli.load_token(create=create)
+
+
+def test_windows_key_owner_acl_checked_before_use(monkeypatch, tmp_path):
+    """Simulate Win32 output parameters and verify creation and refusal paths."""
+    import ctypes as ct
+    import sys
+    from contextlib import ExitStack
+    from nodehq.helper import windows_key as key
+
+    kernel, security = Mock(), Mock()
+    crt = Mock()
+    monkeypatch.setitem(sys.modules, "msvcrt", crt)
+    monkeypatch.setattr(ct, "WinDLL", lambda name, **kwargs: kernel if name == "kernel32" else security,
+                        raising=False)
+    monkeypatch.setattr(os, "O_BINARY", 0, raising=False)
+    kernel.CreateFileW.return_value = 100
+    crt.open_osfhandle.return_value = 42
+    user = "S-1-5-21-1-2-3-1000"
+    expected = f"O:{user}D:P(A;;FA;;;{user})"
+
+    def token_info(token, kind, buffer, length, required):
+        required._obj.value = 64
+        return bool(buffer)
+
+    def sid_string(sid, out):
+        out._obj.value = user
+        return True
+
+    def make_descriptor(text, revision, out, length):
+        assert text == expected
+        out._obj.value = 123
+        return True
+
+    def read_acl(handle, kind, mask, *args):
+        assert handle == 100 and mask == 5
+        args[-1]._obj.value = 456
+        return 0
+
+    def describe(sd, revision, mask, out, size):
+        out._obj.value = expected if sd.value == 123 else actual
+        return True
+
+    security.GetTokenInformation.side_effect = token_info
+    security.ConvertSidToStringSidW.side_effect = sid_string
+    security.ConvertStringSecurityDescriptorToSecurityDescriptorW.side_effect = make_descriptor
+    security.GetSecurityInfo.side_effect = read_acl
+    security.ConvertSecurityDescriptorToStringSecurityDescriptorW.side_effect = describe
+    path = tmp_path / "helper.key"
+    actual = expected
+    with ExitStack() as stack:
+        assert key._private_file(path, True, stack) == 42
+        args = kernel.CreateFileW.call_args.args
+        assert args[3]._obj.descriptor == 123 and args[4] == 1 and args[5] & 0x00200000
+    for actual in (expected + "(A;;FR;;;WD)", expected.replace("D:P", "D:"), "O:SY" + expected[expected.index("D:"):]):
+        with pytest.raises(ValueError), ExitStack() as stack:
+            key._private_file(path, False, stack)
+    assert crt.open_osfhandle.call_count == 1
+    assert kernel.CreateFileW.call_args.args[4] == 3
+
+
+def test_windows_key_rejects_non_regular_file(tmp_path):
+    from nodehq.helper.windows_key import open_key
+
+    key = tmp_path / "helper.key"
+    key.mkdir()
+    with pytest.raises(ValueError, match="regular"):
+        open_key(key, False)

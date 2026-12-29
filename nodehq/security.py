@@ -15,6 +15,7 @@ from starlette.requests import HTTPConnection
 
 from fastapi import HTTPException, WebSocket
 
+from nodehq import winfiles
 from nodehq.config import LOOPBACK_HOSTS, Settings
 from nodehq.devices import devices_path
 
@@ -61,8 +62,8 @@ def check_device_config(target: Path, info: os.stat_result | None = None) -> Non
         raise PathTraversalError("Cannot verify device configuration") from exc
 
 
-def resolve_safe_path(root: Path, rel_path: str = "") -> Path:
-    """Resolve rel_path strictly beneath root using realpath + commonpath.
+def resolve_safe_path(root: Path, rel_path: str = "", *, packaged: bool = False) -> Path:
+    """Validate relative components before joining them beneath the resolved root.
 
     Rejects null bytes, absolute paths, '..' escapes, symlinks escaping root,
     dotfiles/dotdirs, and secret/key/db files.
@@ -81,20 +82,29 @@ def resolve_safe_path(root: Path, rel_path: str = "") -> Path:
                 continue
             if part == "..":
                 raise PathTraversalError("Parent traversal is not permitted")
+            if winfiles.reserved(part):
+                raise PathTraversalError("Reserved path component")
             if is_denied_path_segment(part):
                 raise PathTraversalError(f"Access to restricted file or dotfile '{part}' is denied")
 
     candidate = root.resolve()
     for part in Path(cleaned).parts:
         candidate /= part
-        if candidate.is_symlink():
-            raise PathTraversalError("Symlinks are restricted")
+        try:
+            if winfiles.is_link(os.lstat(candidate)):
+                raise PathTraversalError("Links and reparse points are restricted")
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise PathTraversalError("Cannot verify path component") from exc
     try:
         info = candidate.stat()
     except FileNotFoundError:
         return candidate
-    if not stat.S_ISDIR(info.st_mode) and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
-        raise PathTraversalError("Only regular single-link files are accessible")
+    if not stat.S_ISDIR(info.st_mode) and (
+        not stat.S_ISREG(info.st_mode) or (not packaged and info.st_nlink != 1)
+    ):
+        raise PathTraversalError("Restricted file type or link count")
     if stat.S_ISREG(info.st_mode):
         check_device_config(candidate, info)
     return candidate

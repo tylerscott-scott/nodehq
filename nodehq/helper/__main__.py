@@ -111,6 +111,7 @@ class MetricsHandler(BaseHTTPRequestHandler):
 
     def handle(self) -> None:
         # A socket inactivity timeout alone can be reset by a trickle of bytes.
+        self.deadline = time.monotonic() + self.timeout
         deadline = threading.Timer(self.timeout, self._expire)
         deadline.start()
         try:
@@ -145,7 +146,7 @@ class MetricsHandler(BaseHTTPRequestHandler):
         ):
             self.send_error(401)
             return
-        data = json.dumps(collect(), allow_nan=False).encode("ascii")
+        data = json.dumps(collect(deadline=self.deadline), allow_nan=False).encode("ascii")
         self.send_response_only(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
@@ -238,7 +239,7 @@ def load_token(*, create: bool = False) -> str:
         if create:
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             try:
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                fd = _open_private(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL)
             except FileExistsError:
                 pass
             else:
@@ -252,14 +253,22 @@ def load_token(*, create: bool = False) -> str:
 
 
 def _open_private(path: str, flags: int) -> int:
-    fd = os.open(path, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-    info = os.fstat(fd)
-    if not stat.S_ISREG(info.st_mode) or (os.name == "posix" and (
-        info.st_uid != os.getuid() or info.st_mode & 0o077
-    )):
+    if sys.platform == "win32":
+        from nodehq.helper.windows_key import open_key
+
+        fd = open_key(Path(path), bool(flags & os.O_CREAT))
+    else:
+        fd = os.open(path, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0), 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or (os.name == "posix" and (
+            info.st_uid != os.getuid() or info.st_mode & 0o077
+        )):
+            raise ValueError("Use a private helper.key file owned by you (mode 0600)")
+        return fd
+    except BaseException:
         os.close(fd)
-        raise ValueError("Use a private helper.key file owned by you (mode 0600)")
-    return fd
+        raise
 
 
 class Parser(argparse.ArgumentParser):
@@ -310,7 +319,7 @@ def main(argv: list[str] | None = None) -> None:
     try:
         token = load_token(create=args.command == "pair")
     except (OSError, ValueError):
-        parser.exit(2, "Missing or invalid private token. Check helper.key permissions (0600) or "
+        parser.exit(2, "Missing or invalid private token. Check helper.key permissions (user only) or "
                        "NODEHQ_HELPER_TOKEN. Example: nodehq-helper pair\n")
     if args.command == "pair":
         print(token)

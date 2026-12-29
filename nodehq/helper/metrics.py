@@ -6,10 +6,13 @@ import ctypes as ct
 import os
 import shutil
 import sys
+import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
+from queue import Queue
 from typing import Any
 
 from nodehq.helper.gpu import gpu_percent
@@ -113,12 +116,51 @@ def valid_value(key: str, value: Any) -> bool:
             and 0 <= value["used"] <= value["total"] < 2**63 and value["total"] > 0)
 
 
-def collect(providers: Providers = Providers()) -> dict[str, Any]:
+PROVIDER_TIMEOUT = 0.65
+
+
+class _Worker:
+    """One reusable daemon per counter. A stuck native call cannot be cancelled."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.jobs: Queue[tuple[Callable[[], Any], Future[Any]]] = Queue(maxsize=1)
+        self.pending: Future[Any] | None = None
+        self.expires = 0.0
+
+    def submit(self, read: Callable[[], Any]) -> tuple[Future[Any], float]:
+        with self.lock:
+            if self.pending is None:
+                threading.Thread(target=self._run, daemon=True).start()
+            if self.pending is None or self.pending.done():
+                self.expires = time.monotonic() + PROVIDER_TIMEOUT
+                self.pending = Future()
+                self.jobs.put_nowait((read, self.pending))
+            return self.pending, self.expires
+
+    def _run(self) -> None:
+        while True:
+            read, job = self.jobs.get()
+            try:
+                value = read()
+            except Exception:
+                value = None
+            job.set_result(value if time.monotonic() <= self.expires else None)
+            self.jobs.task_done()
+
+
+_workers = {name: _Worker() for name in vars(Providers())}
+
+
+def collect(providers: Providers = Providers(), *, deadline: float = float("inf")) -> dict[str, Any]:
+    # Launch together. Concurrent requests share only the in-flight call and
+    # its original deadline, never a backlog of stale work or replacement threads.
+    jobs = {key: _workers[key].submit(read) for key, read in vars(providers).items()}
     reasons: dict[str, str] = {}
     result: dict[str, Any] = {"version": 1, "reasons": reasons}
-    for key, read in vars(providers).items():
+    for key, (job, expires) in jobs.items():
         try:
-            value = read()
+            value = job.result(timeout=max(0, min(deadline, expires) - time.monotonic()))
             if key in ("ram", "disk"):
                 used, total = value
                 value = {"used": used, "total": total}

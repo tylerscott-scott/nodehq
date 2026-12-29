@@ -36,13 +36,46 @@ async function fetchSamples(signal) {
   if (response.ok) return response.json();
 }
 
+// Grid stretch normally equalizes cards within each row. Measure those rows
+// with their original metrics so only paired cards grow to fit the new panel.
+function preserveLiveRows(grid, signal) {
+  const plain = [...grid.querySelectorAll(".hw-live:not(:has(.helper-stats))")];
+  if (!plain.length) return;
+  function measure() {
+    grid.classList.add("measure-live");
+    for (const card of plain) card.style.removeProperty("height");
+    const heights = plain.map(card => card.getBoundingClientRect().height);
+    grid.classList.remove("measure-live");
+    plain.forEach((card, i) => {
+      if (heights[i]) card.style.height = heights[i] + "px";
+    });
+  }
+  // Observe intrinsic content, not the heights we set. This also handles
+  // images loading, wrapping buttons and expanding Other Tailnet Nodes.
+  const resize = new ResizeObserver(measure);
+  for (const child of grid.querySelectorAll(".hw-live > :not(.hw-metrics)")) resize.observe(child);
+  signal.addEventListener("abort", () => resize.disconnect(), {once: true});
+  measure();
+}
+
+// Preserve the original expiry across view switches and re-renders.
+const expires = new WeakMap();
+function remaining(sample) {
+  if (!expires.has(sample)) expires.set(sample, performance.now() + (sample.fresh_ms ?? 0));
+  return Math.max(0, expires.get(sample) - performance.now());
+}
+
 let activePoll;
 export function watchHelpers(grid, fleet, reloadFleet) {
   activePoll?.abort();
-  if (fleet.mode !== "live" || !grid.querySelector(".helper-stats")) return;
-  const controller = new AbortController();
-  activePoll = controller;
-  const {signal} = controller;
+  for (const device of fleet.devices || []) {
+    if (device.helper?.state === "live") remaining(device.helper);
+  }
+  if (!grid.querySelector(".helper-stats")) return;
+  activePoll = new AbortController();
+  const {signal} = activePoll;
+  preserveLiveRows(grid, signal);
+  if (fleet.mode !== "live") return;
   const devices = new Map(fleet.devices.map(d => [d.id, d]));
 
   const cards = [...grid.querySelectorAll(".helper-stats")].map(block => ({
@@ -53,15 +86,17 @@ export function watchHelpers(grid, fleet, reloadFleet) {
   function showStatus(card) {
     clearTimeout(card.expiry);
     const note = card.block.querySelector(".helper-note");
-    const {state, timestamp} = card.device.helper;
+    const {state} = card.device.helper;
     const text = notes[state] || "";
     if (note.textContent !== text) note.textContent = text;
     if (state === "live") {
-      const age = Math.max(0, Date.now() - timestamp * 1000);
-      card.expiry = setTimeout(() => {
+      const ms = remaining(card.device.helper);
+      if (ms > 0) {
+        card.expiry = setTimeout(() => showStatus(card), Math.ceil(ms));
+      } else {
         card.device.helper.state = "stale";
         note.textContent = notes.stale;
-      }, Math.max(0, 30000 - age));
+      }
     }
   }
 

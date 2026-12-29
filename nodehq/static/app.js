@@ -307,6 +307,14 @@ function libraryCard(d, starred) {
 function liveCard(d, starred) {
   const m = metricBits(d);
   const dotCls = dotClassFor(d.status);
+  const ping = '<div><span>Ping</span><strong>' + escapeHtml(m.ping) + "</strong></div>";
+  const network =
+    (d.net_rx_mbps != null || d.net_tx_mbps != null
+      ? '<div><span>Network (Mb/s)</span><strong>↓ ' + escapeHtml(String(m.down)) + " / ↑ " + escapeHtml(String(m.up)) + "</strong></div>" : "");
+  const baseline =
+    '<div><span>CPU</span><strong>' + escapeHtml(m.cpu) + '</strong><i style="width:' + Math.min(100, m.cpuN) + '%"></i></div>' +
+    '<div><span>RAM</span><strong>' + escapeHtml(m.ram) + '</strong><i style="width:' + Math.min(100, m.ramN) + '%"></i></div>' +
+    '<div><span>Storage</span><strong>' + escapeHtml(m.disk) + "</strong></div>" + network + ping;
   return (
     '<article class="glass-card hw-card hw-live" data-device-id="' + escapeHtml(d.id) + '">' +
     '<div class="hw-card-top">' +
@@ -318,15 +326,10 @@ function liveCard(d, starred) {
     '<div><h2 class="hw-name">' + escapeHtml(d.name) + "</h2>" +
     '<div class="hw-spec">' + escapeHtml(d.role || d.os) + "</div></div>" +
     "</div>" +
-    '<div class="hw-metrics">' +
-    (d.helper ? helperStats(d.helper) :
-    '<div><span>CPU</span><strong>' + escapeHtml(m.cpu) + '</strong><i style="width:' + Math.min(100, m.cpuN) + '%"></i></div>' +
-    '<div><span>RAM</span><strong>' + escapeHtml(m.ram) + '</strong><i style="width:' + Math.min(100, m.ramN) + '%"></i></div>' +
-    '<div><span>Storage</span><strong>' + escapeHtml(m.disk) + "</strong></div>") +
-    (d.net_rx_mbps != null || d.net_tx_mbps != null
-      ? '<div><span>Network (Mb/s)</span><strong>↓ ' + escapeHtml(String(m.down)) + " / ↑ " + escapeHtml(String(m.up)) + "</strong></div>" : "") +
-    (d.helper && d.latency_ms == null ? "" : '<div><span>Ping</span><strong>' + escapeHtml(m.ping) + "</strong></div>") +
-    "</div>" +
+    (d.helper
+      ? '<div class="hw-metrics helper-baseline" aria-hidden="true">' + baseline + '</div>' +
+        '<div class="hw-metrics helper-panel">' + helperStats(d.helper) + network + (d.latency_ms == null ? "" : ping) + '</div>'
+      : '<div class="hw-metrics">' + baseline + '</div>') +
     actionButtons(d) +
     "</article>"
   );

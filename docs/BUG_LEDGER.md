@@ -1,5 +1,23 @@
 # Bug ledger
 
+## 2026-12-28 · CC-382 · Live stats review round 3
+
+Local fixes on `cc7-nodehq-live-stats-helper`. No pull request opened.
+
+| Symptom | Cause and fix | Regression |
+| --- | --- | --- |
+| A pairing read could outlive the tunnel or IP owner | Recheck status after configuration work, compare identities and reject late results or changed file generations. | `tests/test_remote_helper.py::test_tunnel_change_during_final_config_read`, `tests/test_remote_helper.py::test_final_status_is_bounded_and_checks_config_generation`, `tests/test_remote_helper.py::test_slow_final_metadata_check_discards_ownership` |
+| Remote polling worked with a missing or expired local identity | Require a current, unique Self record and valid local Tailscale addresses. | `tests/test_remote_helper.py::test_remote_poll_requires_current_self` |
+| Ordinary fleets waited for shared storage | Ignore non-file configuration paths, skip share resolution for empty pairings and bound the wait for a single in-flight config read. | `tests/test_remote_helper.py::test_fleet_without_helpers_skips_share`, `tests/test_remote_helper.py::test_stalled_attachment_returns_plain_fleet`, `tests/test_remote_helper.py::test_attachment_skips_non_file_config` |
+| A hard-linked installation returned 404 for its dashboard | Separate package and share link rules, check wheel hashes where available and protect the opened config identity in both paths. | `tests/test_files.py::test_hardlinked_package_keeps_dashboard_and_protects_config`, `tests/test_files.py::test_hardlinked_asset_must_match_wheel_record` |
+| Windows paths could escape the asset or download root | Reject embedded drives, streams and reparse points. Compare the final opened handle path to the validated destination. | `tests/test_files.py::test_windows_component_syntax_denied_before_join`, `tests/test_files.py::test_reparse_parent_rejected_on_both_routes`, `tests/test_files.py::test_opened_windows_handle_must_stay_under_root` |
+| Valid multiple asset ranges returned 416 | Merge overlapping intervals and serve multipart GET and HEAD from the verified descriptor. | `tests/test_files.py::test_public_multipart_ranges_and_head` |
+| Oversized byte offsets caused HTTP 500 | Bound ASCII decimal fields before converting either endpoint. | `tests/test_files.py::test_oversized_range_fields_rejected_for_assets_and_downloads` |
+| A paired neighbor shrank the host and moved its controls | Measure the original grid with each device’s own metrics and action rows, then preserve unpaired heights. | `tests/e2e/regressions.mjs::verifyHelperCards` |
+| A browser clock offset changed when readings expired | Supply remaining milliseconds from the server and use a monotonic browser deadline. | `tests/test_remote_helper.py::test_server_freshness_counts_down_without_mutating_cache`, `tests/e2e/regressions.mjs::verifyHelperCards` |
+| A stalled counter held request slots after disconnect | Give each provider one reusable worker with a deadline. Return null while that worker is blocked. | `tests/test_helper.py::test_stalled_provider_releases_slots_and_reuses_workers` |
+| Windows accepted redirected or broadly readable helper keys | Refuse reparse points and non-regular files. Create with a protected owner-only DACL and verify it before use. | `tests/test_helper.py::test_windows_token_rejects_reparse_points`, `tests/test_helper.py::test_windows_key_rejects_non_regular_file`, `tests/test_helper.py::test_windows_key_owner_acl_checked_before_use` |
+
 ## 2026-12-28 · CC-382 · Live stats review round 2
 
 Local fixes on `cc7-nodehq-live-stats-helper`. No pull request opened.
@@ -21,4 +39,5 @@ Local fixes on `cc7-nodehq-live-stats-helper`. No pull request opened.
 
 - Recheck authorization after waiting for work to start.
 - Test every route to a private file, including aliases and collision names.
-- Compare unpaired layouts with the helper stylesheet disabled.
+- Compare mixed rows with different action counts against the original unpaired layout.
+- Bound the operation holding a slot as well as the socket using it.

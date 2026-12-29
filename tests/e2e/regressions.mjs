@@ -286,38 +286,40 @@ export async function verifyHelperCards(browser, url, screenshot, checkWidth) {
       viewport: {width, height: width === 390 ? 844 : 900},
       extraHTTPHeaders: {"Tailscale-User-Login": "operator@example.test"},
     });
-    const sample = {state: "live", cpu_pct: 23, gpu_pct: 10, ram: {used: 2 ** 30, total: 2 ** 32}, disk: {used: 2 ** 36, total: 2 ** 38}};
+    const sample = {state: "live", fresh_ms: 20000, cpu_pct: 23, gpu_pct: 10, ram: {used: 2 ** 30, total: 2 ** 32}, disk: {used: 2 ** 36, total: 2 ** 38}};
     let paired = false;
     await page.route("**/api/fleet?*", async route => {
       const response = await route.fetch();
       const fleet = await response.json();
       const box = {...fleet.devices[0], tier: "primary"};
-      const peer = {...box, id: "peer", name: "Peer"};
-      if (paired) peer.helper = {...sample, timestamp: Date.now() / 1000};
+      const peer = {...box, id: "peer", is_self: false, name: "Peer", hostname: "peer", os: "linux",
+        role: "Tailnet Peer", ip: "100.64.10.12", image: "/static/devices/mini-pc.png"};
+      // The server says the reading is ten seconds old. The browser is 45s ahead.
+      if (paired) peer.helper = {...sample, timestamp: Date.now() / 1000 - 55};
       await route.fulfill({json: {...fleet, devices: [box, peer]}});
     });
     await page.goto(url);
     await page.waitForSelector(".hw-card");
     await page.click('.view-switch-btn[data-view="live"]');
-    const actions = page.locator(".hw-live .hw-acts").first();
-    const offset = () => actions.evaluate(el =>
-      el.getBoundingClientRect().top - el.closest("article").getBoundingClientRect().top);
-    // Compare the same mixed-height cards with and without the helper stylesheet.
-    const layout = await page.evaluate(() => {
+    // With no helper markup and the helper sheet disabled these are main's
+    // original Live cards. Preserve the row stretch caused by the peer's actions.
+    const measure = baseline => page.evaluate(async baseline => {
+      await document.fonts.ready;
+      await Promise.all([...document.querySelectorAll(".hw-live img")].map(img => img.decode()));
       const sheet = [...document.styleSheets].find(s => s.href?.endsWith("/helper-stats.css"));
-      const peer = document.querySelector('[data-device-id="peer"] .hw-metrics');
-      const extra = peer.appendChild(peer.firstElementChild.cloneNode(true));
-      const measure = () => [...document.querySelectorAll(".hw-live")].map(card =>
-        [card.offsetHeight, card.querySelector(".hw-acts").offsetTop]);
-      const actual = measure();
-      sheet.disabled = true;
-      const baseline = measure();
+      sheet.disabled = baseline;
+      const result = [...document.querySelectorAll(".hw-live")].map(card => ({
+        height: card.offsetHeight,
+        actions: [...card.querySelectorAll(".hw-act")].map(button => [button.offsetLeft, button.offsetTop]),
+      }));
       sheet.disabled = false;
-      extra.remove();
-      return {actual, baseline};
-    });
-    assert.deepEqual(layout.actual, layout.baseline, "Unpaired Live layout at " + width);
-    const before = await offset();
+      return result;
+    }, baseline);
+    const before = await measure(true);
+    assert.deepEqual(await measure(false), before, "Unpaired Live layout at " + width);
+    assert.notEqual(before[0].actions.length, before[1].actions.length);
+    if (width === 1440) assert.ok(before[1].actions.at(-1)[1] > before[1].actions[0][1]);
+    await screenshot(page, "unpaired-helpers-" + width + ".png");
     await page.clock.install();
     await page.evaluate(sample => {
       const fetch = window.fetch;
@@ -329,25 +331,31 @@ export async function verifyHelperCards(browser, url, screenshot, checkWidth) {
           return {ok: true, json: () => new Promise((resolve, reject) =>
             options.signal.addEventListener("abort", () => reject(options.signal.reason), {once: true}))};
         }
-        return Response.json({peer: {...sample, cpu_pct: 41, timestamp: Date.now() / 1000}});
+        // Now the browser is 45s behind the server.
+        return Response.json({peer: {...sample, cpu_pct: 41, timestamp: Date.now() / 1000 + 35}});
       };
     }, sample);
     paired = true;
     await page.click("#refresh-btn");
     const cpu = page.getByRole("meter", {name: "CPU usage"});
     await cpu.waitFor();
-    const after = await offset();
+    const [after] = await measure(false);
+    assert.deepEqual(after, before[0], "Pairing moved the unpaired card at " + width);
     await checkWidth(page, "mixed helper fleet " + width);
     await screenshot(page, "mixed-helpers-" + width + ".png");
-    await page.clock.fastForward(10000);
+    await page.clock.fastForward(1000);
+    assert.equal(await page.textContent(".helper-note"), "", "Clock ahead expired a live reading");
+    await page.clock.fastForward(9000);
     assert.equal(await page.textContent(".helper-note"), "Helper offline");
     assert.equal(await cpu.getAttribute("value"), "23");
     await page.clock.fastForward(5100);
     await page.waitForSelector('meter[aria-label="CPU usage"][value="41"]', {timeout: 2000});
     assert.equal(await page.textContent(".helper-note"), "");
-    assert.ok(Math.abs(before - after) <= 1, "Helper moved unpaired actions at " + width);
+    assert.deepEqual((await measure(false))[0], before[0]);
     await page.locator("#fleet-grid").evaluate(grid => { grid.hidden = true; });
-    await page.clock.fastForward(31000);
+    await page.clock.fastForward(18500);
+    assert.equal(await page.textContent(".helper-note"), "");
+    await page.clock.fastForward(2000);
     assert.equal(await page.textContent(".helper-note"), "Stale");
     await page.close();
     console.log("Mixed cards, timed-out poll and recovery passed at " + width + "px.");
