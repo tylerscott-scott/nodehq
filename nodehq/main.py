@@ -405,7 +405,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             wol_allowlist=cfg.wol_allowlist,
         )
         if not _is_demo(demo):
-            await helpers.attach(fleet["devices"])
+            available = fleet.get("tailnet") != "unavailable"
+            if not await helpers.attach(fleet["devices"], discovery_available=available):
+                fleet["helpers_pending"] = True
         return fleet
 
     @app.get("/api/fleet/helpers")

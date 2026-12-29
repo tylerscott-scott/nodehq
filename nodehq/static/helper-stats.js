@@ -77,8 +77,10 @@ function remember(device, started) {
   if (previous?.helper === helper) return; // Local redraw.
   const sameSeries = previous && previous.helper.series === helper.series;
   const repeat = sameSeries && previous.helper.timestamp === helper.timestamp;
-  const newer = sameSeries && helper.timestamp > previous.helper.timestamp;
-  if ((!newer && previous?.order > started.order) || (sameSeries && helper.timestamp < previous.helper.timestamp)) {
+  // A pending response may have been captured before the first successful poll.
+  const newer = sameSeries && helper.timestamp > (previous.helper.timestamp ?? 0);
+  const older = sameSeries && (helper.timestamp ?? 0) < previous.helper.timestamp;
+  if (older || (!newer && previous?.order > started.order)) {
     device.helper = previous.helper;
     if (!repeat) return;
   }
@@ -178,5 +180,5 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
   document.addEventListener("visibilitychange", refreshStatus, {signal});
   window.addEventListener("pageshow", refreshStatus, {signal});
   refreshStatus();
-  update();
+  if (!fleet.helpers_pending) update();
 }

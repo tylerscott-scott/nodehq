@@ -9,7 +9,7 @@ import os
 import secrets
 from threading import Thread
 import time
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import ANY, AsyncMock, Mock
 
 from fastapi.testclient import TestClient
 import pytest
@@ -55,13 +55,14 @@ def test_real_token_poll_and_unpaired_card(client, paired, monkeypatch, caplog):
         try:
             fleet = client.get("/api/fleet")
             host, peer = fleet.json()["devices"]
-            assert "helper" not in host and peer["helper"] == {"state": "pending"}
+            assert "helper" not in host and peer["helper"] == {"state": "pending", "series": ANY}
             stats = client.get("/api/fleet/helpers")
             assert stats.json()["peer"]["state"] == "live"
             assert stats.json()["peer"]["disk"]["total"] > 0
             cached = client.get("/api/fleet")
             current = cached.json()["devices"][1]["helper"]
             original = stats.json()["peer"]
+            assert original["series"] == peer["helper"]["series"]
             assert 0 < current.pop("fresh_ms") <= original.pop("fresh_ms") <= 30000
             assert current == original
             for response in (fleet, stats, cached, client.get("/api/meta")):
@@ -69,7 +70,9 @@ def test_real_token_poll_and_unpaired_card(client, paired, monkeypatch, caplog):
                 assert token not in response.text and url not in response.text
             assert token not in caplog.text
             paired(url)  # Rotate without reloading the fleet.
-            assert client.get("/api/fleet/helpers").json()["peer"] == {"state": "offline"}
+            rotated = client.get("/api/fleet/helpers").json()["peer"]
+            assert rotated == {"state": "offline", "series": ANY}
+            assert rotated["series"] != original["series"]
             monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(client.app.state.settings.file_browser_root / "missing.json"))
             assert client.get("/api/fleet/helpers").json() == {}
             assert "helper" not in client.get("/api/fleet").json()["devices"][1]
@@ -91,7 +94,7 @@ def test_invalid_pair_never_contacts_network(client, paired, monkeypatch, url):
     monkeypatch.setattr(asyncio, "open_connection", send)
     paired(url)
     assert client.get("/api/fleet").status_code == 200
-    assert client.get("/api/fleet/helpers").json() == {"peer": {"state": "offline"}}
+    assert client.get("/api/fleet/helpers").json() == {"peer": {"state": "offline", "series": ANY}}
     send.assert_not_called()
 
 
@@ -338,7 +341,7 @@ def test_lan_placeholder_never_contacts_unlisted_ip(client, paired, monkeypatch,
     send = AsyncMock()
     monkeypatch.setattr(asyncio, "open_connection", send)
     assert client.get("/api/fleet").json()["devices"][0]["status"] == "not_joined"
-    assert client.get("/api/fleet/helpers").json() == {"linux-box": {"state": "offline"}}
+    assert client.get("/api/fleet/helpers").json() == {"linux-box": {"state": "offline", "series": ANY}}
     send.assert_not_called()
 
 
@@ -390,7 +393,7 @@ def test_reflected_auth_never_logged(client, paired, caplog):
             client.get("/api/fleet")
             with caplog.at_level(logging.DEBUG), caplog.at_level(logging.DEBUG, "httpcore.http11"):
                 result = client.get("/api/fleet/helpers")
-            assert result.json()["peer"] == {"state": "offline"}
+            assert result.json()["peer"] == {"state": "offline", "series": ANY}
             leaked = token in caplog.text or token in result.text
             assert not leaked
         finally:
@@ -415,6 +418,74 @@ def network_status(**overrides):
             "Self": {"ID": "local", "InNetworkMap": True, "TailscaleIPs": ["100.64.10.11"]},
             "Peer": {"p": {"ID": "peer", "InNetworkMap": True, "HostName": "peer",
                            "TailscaleIPs": ["100.64.10.12"]}}, **overrides}
+
+
+def test_discovery_outage_preserves_only_unchanged_pairings(client, monkeypatch, tmp_path):
+    path = tmp_path / "devices.local.json"
+    monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(path))
+    pair = {"url": "http://100.64.10.12:8841", "token": secrets.token_urlsafe(32)}
+    path.write_text(json.dumps({"helpers": {"peer": pair}}))
+    status = network_status()
+    monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: status)
+    monkeypatch.setattr(remote.tailscale, "read_status", network_status)
+    writes = network(monkeypatch)
+    client.get("/api/fleet")
+    previous = client.get("/api/fleet/helpers").json()["peer"]
+    assert previous["state"] == "live"
+    previous.pop("fresh_ms")
+
+    status = None
+    outage = client.get("/api/fleet").json()
+    assert outage["devices"] == [] and outage["tailnet"] == "unavailable"
+    connect = AsyncMock(side_effect=ConnectionError)
+    monkeypatch.setattr(asyncio, "open_connection", connect)
+    offline = {**previous, "state": "offline"}
+    assert client.get("/api/fleet/helpers").json() == {"peer": offline}
+    connect.assert_not_called()
+    assert writes == ["100.64.10.12"]
+    status = network_status()
+    status["Peer"]["p"]["Online"] = False
+    assert client.get("/api/fleet").json()["devices"][1]["helper"] == offline
+    assert client.get("/api/fleet/helpers").json()["peer"] == offline
+    connect.assert_awaited_once()
+
+    status = None
+    pair["token"] = secrets.token_urlsafe(32)
+    path.write_text(json.dumps({"helpers": {"peer": pair}}))
+    client.get("/api/fleet")
+    rotated = client.get("/api/fleet/helpers").json()["peer"]
+    assert "cpu_pct" not in rotated and rotated["series"] != previous["series"]
+    path.write_text("{}")
+    client.get("/api/fleet")
+    assert client.get("/api/fleet/helpers").json() == {}
+    connect.assert_awaited_once()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("during", ["connect", "response"])
+async def test_discovery_loss_during_poll(monkeypatch, during):
+    _config(monkeypatch, ["peer"], "100.64.10.12")
+    monkeypatch.setattr(remote.tailscale, "read_status", network_status)
+    stats = remote.HelperStats()
+    await stats.attach([{"id": "peer", "hostname": "peer"}])
+    network(monkeypatch)
+    previous = (await stats.poll())["peer"]
+    previous.pop("fresh_ms")
+
+    async def lose_discovery():
+        await stats.attach([], discovery_available=False)
+
+    async def respond(host, data):
+        await lose_discovery()
+        return reply(json.dumps({**sample(), "cpu_pct": 90}).encode())
+
+    writes = network(monkeypatch, respond, connected=lose_discovery if during == "connect" else None)
+    stats.next_poll = 0
+    assert (await stats.poll())["peer"] == {**previous, "state": "offline"}
+    assert writes == ([] if during == "connect" else ["100.64.10.12"])
+    # A complete inventory without the device is authoritative.
+    await stats.attach([])
+    assert await stats.poll() == {}
 
 
 @pytest.mark.anyio
@@ -499,7 +570,7 @@ async def test_pair_change_prevents_dispatch(monkeypatch, rotate, when):
     await stats.attach([{"id": key, "hostname": key} for key in keys])
     result = await stats.poll()
     assert sent == (["127.0.0.1"] if when == "queue" else [])
-    assert result.get("peer") == ({"state": "pending"} if rotate else None)
+    assert result.get("peer") == ({"state": "pending", "series": ANY} if rotate else None)
 
 
 @pytest.mark.anyio
@@ -508,7 +579,7 @@ async def test_mixed_fleet_deadline_and_single_flight(monkeypatch):
     config = _config(monkeypatch, keys)
     stats = remote.HelperStats()
     await stats.attach([{"id": key, "hostname": key} for key in keys])
-    cached = {"state": "live", **sample()}
+    cached = {**stats.samples[keys[-1]], "state": "live", **sample()}
     stats.samples[keys[-1]] = cached
     release = asyncio.Event()
     calls = 0
@@ -585,7 +656,7 @@ async def test_same_size_rotation_during_lookup(monkeypatch, tmp_path):
     monkeypatch.setattr(asyncio, "open_connection", send)
     stats = remote.HelperStats()
     await stats.attach([{"id": "peer", "hostname": "box"}])
-    assert (await stats.poll()) == {"peer": {"state": "pending"}}
+    assert (await stats.poll()) == {"peer": {"state": "pending", "series": ANY}}
     send.assert_not_called()
 
 
@@ -607,7 +678,7 @@ async def test_slow_config_counts_toward_deadline_and_shutdown(monkeypatch):
     monkeypatch.setattr(remote, "POLL_DEADLINE", 0.1)
     try:
         async with asyncio.timeout(1):
-            assert await stats.poll() == {"peer": {"state": "pending"}}
+            assert await stats.poll() == {"peer": {"state": "pending", "series": ANY}}
             assert started.is_set()
             await stats.close()
             assert stats._batch.done()
@@ -681,7 +752,7 @@ async def test_change_while_resolving_share(monkeypatch, tmp_path, tmp_root, cha
     result = await stats.poll()
     assert changed
     send.assert_not_called()
-    assert result == ({} if change == "symlink" else {"peer": {"state": "offline"}})
+    assert result == ({} if change == "symlink" else {"peer": {"state": "offline", "series": ANY}})
 
 
 @pytest.mark.anyio
@@ -849,6 +920,76 @@ async def test_observation_order_resets_on_repair(monkeypatch):
 
 
 @pytest.mark.anyio
+async def test_series_starts_before_first_success(monkeypatch):
+    config = _config(monkeypatch, ["peer"])
+    stats = remote.HelperStats()
+    devices = [{"id": "peer", "hostname": "peer"}]
+    await stats.attach(devices)
+    pending = devices[0]["helper"]
+    assert pending["state"] == "pending" and pending["series"]
+    monkeypatch.setattr(asyncio, "open_connection", AsyncMock(side_effect=ConnectionError))
+    offline = (await stats.poll())["peer"]
+    assert offline == {**pending, "state": "offline"}
+    network(monkeypatch)
+    stats.next_poll = 0
+    live = (await stats.poll())["peer"]
+    assert live["state"] == "live" and live["series"] == pending["series"]
+    config["peer"]["token"] = secrets.token_urlsafe(32)
+    await stats.attach(devices)
+    replacement = devices[0]["helper"]
+    assert replacement["state"] == "pending" and replacement["series"] != live["series"]
+    assert "timestamp" not in replacement
+
+
+@pytest.mark.anyio
+async def test_current_sample_resets_series_after_clock_rollback(monkeypatch):
+    _config(monkeypatch, ["peer"])
+    stats = remote.HelperStats()
+    await stats.attach([{"id": "peer", "hostname": "peer"}])
+    clock = Mock(monotonic=time.monotonic)
+    monkeypatch.setattr(remote, "time", clock)
+
+    async def poll(now, timestamp):
+        clock.time.return_value = now
+
+        async def send(host, request):
+            return reply(json.dumps({**sample(), "timestamp": timestamp}).encode())
+
+        network(monkeypatch, send)
+        stats.next_poll = 0
+        return (await stats.poll())["peer"]
+
+    original = await poll(4600, 4600)
+    stale = await poll(1000, 900)
+    assert stale["state"] == "stale" and stale["series"] == original["series"]
+    current = await poll(1000, 1000)
+    assert current["state"] == "live" and current["timestamp"] == 1000
+    assert current["series"] != original["series"]
+    following = await poll(1001, 1001)
+    assert following["timestamp"] == 1001 and following["series"] == current["series"]
+    assert (await poll(1002, 999))["timestamp"] == 1001
+
+
+def test_fleet_flags_inconclusive_config_until_confirmed(client, paired, monkeypatch, tmp_path):
+    paired()
+    network(monkeypatch)
+    client.get("/api/fleet")
+    previous = client.get("/api/fleet/helpers").json()["peer"]
+    with monkeypatch.context() as stalled:
+        stalled.setattr(remote.HelperStats, "_read", AsyncMock(side_effect=TimeoutError))
+        fleet = client.get("/api/fleet").json()
+        assert fleet["helpers_pending"] is True
+        assert "helper" not in fleet["devices"][1]
+    recovered = client.get("/api/fleet").json()
+    assert not recovered.get("helpers_pending")
+    assert recovered["devices"][1]["helper"]["timestamp"] == previous["timestamp"]
+    (tmp_path / "devices.local.json").write_text("{}")
+    removed = client.get("/api/fleet").json()
+    assert not removed.get("helpers_pending") and "helper" not in removed["devices"][1]
+    assert client.get("/api/fleet/helpers").json() == {}
+
+
+@pytest.mark.anyio
 async def test_config_read_timeout_neither_unpairs_nor_authorizes(monkeypatch, paired):
     paired()
     stats = remote.HelperStats()
@@ -896,8 +1037,9 @@ async def test_attachment_timeout_preserves_paired_readings(monkeypatch):
     del config["other"]
     config["peer"]["token"] = secrets.token_urlsafe(32)
     await stats.attach(devices)
-    assert devices[0]["helper"] == {"state": "pending"}
-    assert "helper" not in devices[1] and not stats.samples
+    assert devices[0]["helper"] == {"state": "pending", "series": ANY}
+    assert devices[0]["helper"]["series"] != previous["peer"]["series"]
+    assert "helper" not in devices[1] and stats.samples == {"peer": devices[0]["helper"]}
 
 
 def test_server_freshness_counts_down_without_mutating_cache(monkeypatch):

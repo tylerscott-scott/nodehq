@@ -1,5 +1,17 @@
 # Bug ledger
 
+## 2026-12-28 · CC-382 · Live stats review round 6
+
+Local fixes on `cc7-nodehq-live-stats-helper`. No pull request opened.
+
+| Symptom | Cause and fix | Regression |
+| --- | --- | --- |
+| A config timeout stopped Live updates until reload | Missing helper fields looked like unpairing. Flag an inconclusive read, show previous values offline and retry the fleet with a delay capped at 30 seconds. | `tests/test_remote_helper.py::test_fleet_flags_inconclusive_config_until_confirmed`, `tests/helper-stats.test.mjs::retryFleet` |
+| A Tailscale outage erased readings for paired peers | The fallback fleet replaced the whole inventory. Retain missing pairings through discovery outages, apply config changes and suspend remote requests until discovery recovers. | `tests/test_remote_helper.py::test_discovery_outage_preserves_only_unchanged_pairings`, `tests/test_remote_helper.py::test_discovery_loss_during_poll`, `tests/helper-stats.test.mjs::retryDiscovery` |
+| A delayed pending card erased a successful reading | The series began too late. Assign it on pairing and keep timestamped values ahead of pending responses in the same series. | `tests/test_remote_helper.py::test_series_starts_before_first_success`, `tests/helper-stats.test.mjs::delayedPending` |
+| Late fleet requests reversed the connection indicator | Shared errors changed before the render guard. Check request order when setting or clearing errors too. | `tests/helper-stats.test.mjs::fleetRequestOrder` |
+| A backward clock correction froze readings | The cached timestamp stayed ahead of current samples. Start a new series when a current sample replaces a reading more than 30 seconds in the future. | `tests/test_remote_helper.py::test_current_sample_resets_series_after_clock_rollback` |
+
 ## 2026-12-28 · CC-382 · Live stats review round 5
 
 Local fixes on `cc7-nodehq-live-stats-helper`. No pull request opened.
@@ -68,6 +80,8 @@ Local fixes on `cc7-nodehq-live-stats-helper`. No pull request opened.
 
 ## Lessons learned
 
+- Check request order at every shared state change, including error banners and connection indicators.
+- Cover the entire observation series in race tests, from the first pending response through recovery and replacement.
 - Count connection attempts separately from credential writes in authorization tests.
 - Treat a failed config read as inconclusive. Only a confirmed pairing change invalidates its readings.
 - Recheck authorization after connection setup, on the socket that will carry the credentials.

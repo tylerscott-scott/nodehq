@@ -196,24 +196,34 @@ class HelperStats:
         self.names: dict[str, tuple[str, ...]] = {}
         self.targets: dict[str, Pair | None] = {}
         self.samples: dict[str, dict[str, Any]] = {}
+        self.discovery_available = True
         self._config_lock = asyncio.Lock()
         self._reading: asyncio.Task[tuple[dict[str, Pair | None], Generation | None]] | None = None
         self._batch: asyncio.Task[None] | None = None
         self.next_poll = 0.0
 
-    async def attach(self, devices: list[dict[str, Any]]) -> None:
+    async def attach(self, devices: list[dict[str, Any]], *, discovery_available: bool = True) -> bool:
+        """Return whether the pairing configuration was conclusively read."""
+        if discovery_available != self.discovery_available:
+            self.discovery_available = discovery_available
+            self.next_poll = 0
+            if not discovery_available:
+                for key, pair in self.targets.items():
+                    if pair and not pair.ip.is_loopback:
+                        self.samples[key] = {**self.samples[key], "state": "offline"}
         try:
             async with asyncio.timeout(ATTACH_TIMEOUT), self._config_lock:
                 entries, generation = await self._read()
                 if generation is not None:
-                    self._attach(devices, entries)
-                    return
+                    self._attach(devices, entries, discovery_available)
+                    return True
         except TimeoutError:
             pass
         # An inconclusive read affects this response only. It cannot unpair
         # devices or authorize a poll, which always reads the config again.
         for device in devices:
             device.pop("helper", None)
+        return False
 
     async def _read(self) -> tuple[dict[str, Pair | None], Generation | None]:
         # Cancellation cannot stop filesystem calls. Keep at most one in flight,
@@ -233,7 +243,8 @@ class HelperStats:
             pass
         return {}, None
 
-    def _attach(self, devices: list[dict[str, Any]], entries: dict[str, Pair | None]) -> None:
+    def _attach(self, devices: list[dict[str, Any]], entries: dict[str, Pair | None],
+                discovery_available: bool) -> None:
         ids: dict[str, list[str]] = defaultdict(list)
         lan_ids: dict[str, list[str]] = defaultdict(list)
         hosts: dict[str, list[str]] = defaultdict(list)
@@ -254,10 +265,17 @@ class HelperStats:
         # A device ID reserves its key even if another device uses it as a
         # hostname. Never choose between two cards at the same priority.
         owners = hosts | lan_ids | ids
-        self.names = {
+        current = {
             device_id: tuple(k for k in keys if k and owners[k] == [device_id])
             for device_id, keys in names.items() if len(ids[device_id.lower()]) == 1
         }
+        # An outage can leave only LAN placeholders. Keep missing pairings
+        # subject to config changes until a complete inventory replaces them.
+        if not discovery_available:
+            for key in self.targets:
+                if key not in names:
+                    current[key] = self.names[key]
+        self.names = current
         self._apply(entries)
         for device in devices:
             if device["id"] in self.targets:
@@ -328,13 +346,18 @@ class HelperStats:
                     targets[device_id] = pair
                     break
         if targets != self.targets:
-            self.samples = {key: value for key, value in self.samples.items()
-                            if key in targets and targets[key] == self.targets.get(key)}
+            # The public ID spans pending, offline and live samples. Never
+            # derive it from the pairing token or address.
+            self.samples = {
+                key: self.samples[key] if key in self.targets and self.targets[key] == pair
+                else {"state": "pending", "series": uuid4().hex}
+                for key, pair in targets.items()
+            }
             self.targets = targets
             self.next_poll = 0
 
     def snapshot(self, key: str) -> dict[str, Any]:
-        sample = self.samples.get(key, {"state": "pending"})
+        sample = self.samples[key]
         if sample["state"] == "live":
             age = time.time() - sample["timestamp"]
             if abs(age) >= MAX_AGE:
@@ -359,7 +382,8 @@ class HelperStats:
         if generation is None or self.targets.get(key) != pair:
             raise ValueError
         async with asyncio.timeout(TIMEOUT):
-            if remote and (initial is None or before is None or not before.still_permits(pair, initial)
+            if remote and (not self.discovery_available or initial is None or before is None
+                           or not before.still_permits(pair, initial)
                            or time.monotonic() - before.checked_at > MAX_DISPATCH_DELAY):
                 raise ValueError
             reader, writer = await asyncio.open_connection(
@@ -371,7 +395,7 @@ class HelperStats:
                 if current != generation or self.targets.get(key) != pair:
                     raise ValueError
                 if remote:
-                    if before is None or after is None:
+                    if not self.discovery_available or before is None or after is None:
                         raise ValueError
                     _check_route(writer, pair, port, before, after)
                     if time.monotonic() - after.checked_at > MAX_DISPATCH_DELAY:
@@ -403,23 +427,29 @@ class HelperStats:
 
         async def update(key: str, pair: Pair | None) -> None:
             async with slots:
-                previous = self.samples.get(key, {})
+                if key not in self.targets or self.targets[key] != pair:
+                    return
+                previous = self.samples[key]
                 try:
-                    if pair is None:
+                    if pair is None or (not self.discovery_available and not pair.ip.is_loopback):
                         raise ValueError
                     sample = await self._request(key, pair, verify)
-                    if abs(time.time() - sample["timestamp"]) >= MAX_AGE:
+                    now = time.time()
+                    last = previous.get("timestamp", 0)
+                    clock_rollback = last > now + MAX_AGE
+                    if abs(now - sample["timestamp"]) >= MAX_AGE:
                         sample = {**previous, "state": "stale"}
-                    elif sample["timestamp"] < previous.get("timestamp", 0):
+                    elif sample["timestamp"] < last and not clock_rollback:
                         return
                     else:
                         sample["state"] = "live"
-                        # Public, ephemeral series ID. Never derive it from the
-                        # token or address. _apply drops it on a pairing change.
-                        sample["series"] = previous.get("series") or uuid4().hex
+                        # A clock rollback invalidates the old ordering only
+                        # once we have a current reading to replace it.
+                        sample["series"] = uuid4().hex if clock_rollback else previous["series"]
                 except (h11.ProtocolError, OSError, TimeoutError, ValueError, RecursionError):
                     sample = {**previous, "state": "offline"}
-                if key in self.targets and self.targets[key] == pair:
+                # A replacement pairing or discovery loss invalidates in-flight results.
+                if self.samples.get(key) is previous:
                     self.samples[key] = sample
 
         initial = self.targets

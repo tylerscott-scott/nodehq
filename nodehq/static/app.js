@@ -55,18 +55,21 @@ function setRequestError(path, message) {
   syncDemoUI();
 }
 
-async function apiFetch(url, options) {
+async function apiFetch(url, options, isCurrent = () => true) {
   const path = url.split("?")[0];
   const core = path === "/api/meta" || path === "/api/fleet";
+  function report(message) {
+    if (isCurrent()) setRequestError(path, message);
+  }
   try {
     const res = await fetch(url, options);
     if ((path === "/api/screen/snapshot" || path === "/api/screen/input") &&
         res.status === 403 && res.headers.get("X-Screen-Status") === "disabled") {
       setScreenEnabled(false);
-      setRequestError(path, "");
+      report("");
     } else if (path === "/api/local-ai/speedtest" && res.status === 503) {
       // The throughput test reports an unavailable model server inline.
-      setRequestError(path, "");
+      report("");
     } else if (!res.ok && (core || res.status === 401 || res.status === 403 || res.status >= 500)) {
       const body = await res.clone().json().catch(() => ({}));
       const auth = res.status === 401 || res.status === 403;
@@ -74,14 +77,14 @@ async function apiFetch(url, options) {
       const hint = setup ? "Run nodehq init on the host to configure access, or start the preview with NODEHQ_DEMO=1 NODEHQ_ALLOW_NO_AUTH=1 python -m nodehq."
         : auth ? "Open the Serve URL with an allowed Tailscale account and check access settings."
         : "Check the NodeHQ service and its configuration, then reload.";
-      setRequestError(path, (auth ? "Access denied" : "Request failed") + " (" + res.status + "). " +
+      report((auth ? "Access denied" : "Request failed") + " (" + res.status + "). " +
         (body.detail ? body.detail + ". " : "") + hint);
     } else if (res.ok) {
-      setRequestError(path, "");
+      report("");
     }
     return res;
   } catch (error) {
-    setRequestError(path, "Connection failed. Check that NodeHQ is running and your device is connected, then reload.");
+    report("Connection failed. Check that NodeHQ is running and your device is connected, then reload.");
     throw error;
   }
 }
@@ -484,21 +487,46 @@ function renderFleet(data, started) {
 }
 
 let latestFleetRequest;
+let fleetRetry;
+let retryDelay = 0;
+function retryFleet() {
+  retryDelay = retryDelay ? Math.min(30000, retryDelay * 2) : 5000;
+  fleetRetry = setTimeout(() => document.hidden ? retryFleet() : fetchFleet(), retryDelay);
+}
+
 async function fetchFleet() {
+  clearTimeout(fleetRetry);
   const started = startStatsRequest();
   latestFleetRequest = started;
+  const isCurrent = () => started === latestFleetRequest;
   try {
-    const res = await apiFetch(apiUrl("/api/fleet"));
+    const res = await apiFetch(apiUrl("/api/fleet"), undefined, isCurrent);
     if (res.ok) {
       const fleet = await res.json();
-      if (started === latestFleetRequest) renderFleet(fleet, started);
+      if (!isCurrent()) return;
+      // A timed-out config read says nothing about removal. Keep only
+      // previously displayed values for the same devices until we know.
+      if (fleet.helpers_pending && lastFleet?.mode === "live") {
+        const previous = new Map(lastFleet.devices.map(d => [d.id, d.helper]));
+        for (const device of fleet.devices) {
+          const helper = previous.get(device.id);
+          if (helper) device.helper = {...helper, state: "offline"};
+        }
+      }
+      const lostDiscovery = fleet.tailnet === "unavailable" &&
+        (retryDelay || lastFleet?.devices.some(d => d.helper));
+      if (fleet.helpers_pending || lostDiscovery) retryFleet();
+      else retryDelay = 0;
+      renderFleet(fleet, started);
       return;
     }
+    if (isCurrent() && (res.status === 401 || res.status === 403)) retryDelay = 0;
   } catch {
-    if (started !== latestFleetRequest) return;
+    if (!isCurrent()) return;
     if (!requestErrors.has("/api/fleet")) setRequestError("/api/fleet", "Invalid fleet response. Reload to reconnect.");
   }
-  if (started !== latestFleetRequest) return;
+  if (!isCurrent()) return;
+  if (retryDelay) return retryFleet();
   renderFleet({devices: [], notice: "Fleet data unavailable."});
   qs("side-tailnet-meta").textContent = "Disconnected";
 }

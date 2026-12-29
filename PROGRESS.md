@@ -1,7 +1,7 @@
 # CC-382 · Live stats helper
 
-Round 5 checks Tailscale ownership and config freshness before connecting and again before writing. A timed-out attachment preserves the last good readings. Live cards reject older observations, account for sleep, work without relational selectors and announce device status changes. Static assets stream from the verified descriptor. Only explicit pairing provisions the key. See the [regression ledger](docs/BUG_LEDGER.md).
+Round 6 keeps last readings offline through config timeouts and Tailscale outages. The dashboard retries incomplete fleet reads. Pairing starts a series before the first poll, and a current sample can restart it after a clock rollback. Superseded fleet requests cannot change connection errors. See the [regression ledger](docs/BUG_LEDGER.md).
 
-Targeted verification passed 189 Python cases and seven Node cases. The Node tests use simulated clocks, network responses and DOM events. Tailscale ownership and route changes used fixtures. Browser rendering, assistive technology and real tailnet routing remain unverified at this revision.
+Targeted verification passed 204 Python cases and 14 Node cases. The tests used temporary pairings, loopback helpers, simulated Tailscale status and a simulated DOM. The helper held admission slots through handler completion and redacted invalid subcommand arguments. No standalone helper changes were needed.
 
-Next, run the full gate with desktop and phone browser checks, wheel and fresh-clone checks on the box. Verify native Windows and a disposable tailnet before release. No push, PR or deployment in this round.
+Next, run the full gate with desktop and phone browser checks, wheel and fresh-clone checks on the box. Verify assistive technology, native Windows and a disposable tailnet before release. No push, PR or deployment in this round.
