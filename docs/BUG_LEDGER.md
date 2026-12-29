@@ -23,6 +23,8 @@ The browser regressions run through `tests/test_mobile_e2e.py::test_mobile_live`
 | Clipboard editing lost newer text, or delayed pull and paste results disappeared | Editor closure and input filling depended on notification state. Close only an unchanged editor and fill only input the user has not changed since starting. | `regressions.mjs` function `verifyClipboardEditorRaces` |
 | Switching tabs during a clipboard pull lost the pulled text | Leaving the tab invalidated the whole clipboard response. Preserve an explicit pull in the input without rendering the outdated list or moving focus. | `regressions.mjs` function `verifyClipboardEditorRaces` |
 | Idle and degraded status dots turned blue | The blue palette also recolored status indicators, and the default map already used blue for idle devices. Restore amber status colors and check cards and maps in every theme. | `checkStatusColors` |
+| Desktop terminal test sometimes read the working directory before the session attached | The socket connects before the server sends session details. Wait for the attached terminal mode and keep the exact directory assertion. | `verifyDesktop` |
+| Degraded map devices were gray while their device cards were amber | The map and cards classified degraded devices differently. Use amber for idle, degraded and stalled devices in both views, and remove unused amber variables that held blue values. | `checkStatusColors` |
 
 ## Lessons learned
 

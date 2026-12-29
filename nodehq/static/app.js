@@ -249,7 +249,7 @@ function switchTab(tabName) {
 /* ---------- CONNECTIONS HOME (Apple Liquid Glass Squircle Cards) ---------- */
 function dotClassFor(status) {
   if (status === "online") return "dot-green";
-  if (status === "idle" || status === "degraded") return "dot-amber";
+  if (status === "idle" || status === "degraded" || status === "stalled") return "dot-amber";
   return "dot-gray";
 }
 
@@ -997,7 +997,7 @@ function renderTopology(data, forceRows = false, previousFocus = null) {
   // Keep a 44px target around the hardware independently of the text bounds.
   const tapRadius = 22.5 / (svg.getScreenCTM()?.a || 1);
   placed.forEach((n, i) => {
-    const dotColor = n.status === "online" ? pal.online : n.status === "idle" ? pal.idle : pal.offline;
+    const dotColor = n.status === "online" ? pal.online : ["idle", "degraded", "stalled"].includes(n.status) ? pal.idle : pal.offline;
     const r = n.r;
     const clipId = "const-clip-" + i;
     const inner = (r - 3) * 1.5; // square that fits inside the clipped circle with padding

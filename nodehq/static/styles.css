@@ -9,7 +9,6 @@
   --text-soft: rgba(255, 255, 255, 0.78);
   --text-muted: rgba(255, 255, 255, 0.84);
   --mint: #6ee7b7;
-  --amber: #98d5ff;
   --gray-dot: #9ca3af;
   --radius-card: 26px;
   --radius-pill: 20px;
@@ -926,7 +925,6 @@ body.theme-glacier {
   --text-soft: #0F284B;
   --text-muted: #0F284B;
   --mint: #0057C2;
-  --amber: #0B4FA8;
   --blue: #0066D6;
   --blue-strong: #0057C2;
   color: var(--text);

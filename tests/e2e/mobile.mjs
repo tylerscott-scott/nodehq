@@ -1468,13 +1468,13 @@ async function checkStatusColors(page) {
       assert.deepEqual(cards, [green, amber, amber, gray], theme + " device status colors");
       await tab("constellation");
       await page.waitForSelector('#constellation-svg [data-node-id="status-offline"]', {state: "attached"});
-      const markers = await page.evaluate(() =>
-        ["online", "idle", "offline"].map(status => {
+      const markers = await page.evaluate(states =>
+        states.map(status => {
           const node = document.querySelector('#constellation-svg [data-node-id="status-' + status + '"]');
           return [getComputedStyle(node.querySelector(".const-node-dot")).fill,
             getComputedStyle(node.querySelector(".const-node-disc")).stroke];
-        }));
-      assert.deepEqual(markers, [[green, green], [amber, amber], [gray, gray]], theme + " map status colors");
+        }), states);
+      assert.deepEqual(markers, [green, amber, amber, gray].map(c => [c, c]), theme + " map status colors");
     }
   } finally {
     await page.unroute(fleetPattern, fleet);
@@ -1498,6 +1498,8 @@ async function verifyDesktop(page, origin) {
   await checkNodeSelection(page);
   await page.click("#tab-btn-terminal");
   await page.waitForSelector('#term-ws-badge:text-is("Connected")');
+  // The socket opens before the terminal session sends its working directory.
+  await page.waitForSelector('#term-mode-badge:text-is("SANDBOX")');
   assert.equal(await page.textContent("#term-cwd"), "/example".repeat(24));
   assert.ok(await page.locator(".term-main").evaluate(card =>
     card.scrollWidth <= card.clientWidth && card.querySelector(".term-bar").scrollWidth <= card.clientWidth &&
