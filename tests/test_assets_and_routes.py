@@ -15,9 +15,12 @@ class PageAssets(HTMLParser):
     def __init__(self):
         super().__init__()
         self.paths = set()
+        self.icons = []
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
+        if tag == "link" and "icon" in (attrs.get("rel") or "").lower().split():
+            self.icons.append((attrs.get("href"), attrs.get("type")))
         for attr in ("src", "href"):
             if attrs.get(attr):
                 self.paths.add(attrs[attr])
@@ -37,6 +40,7 @@ def local_path(reference, base="/"):
 def asset_paths():
     page = PageAssets()
     page.feed((STATIC_DIR / "index.html").read_text())
+    assert page.icons == [("/static/icon-192.png", "image/png")]
     paths = {local_path(ref) for ref in page.paths}
     # Follow local imports from the entry script, including dynamically loaded modules.
     seen = set()

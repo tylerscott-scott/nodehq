@@ -144,3 +144,28 @@ def test_media_metadata(path):
         assert not image.getexif()
         assert not {"exif", "xmp", "comment", "XML:com.adobe.xmp"}.intersection(image.info)
     (check_png if path.suffix.lower() == ".png" else check_gif)(path.read_bytes())
+
+
+def check_public_proof(text: str) -> None:
+    """Scan pasted PR text and logs without printing matches or allowing fixture exceptions."""
+    for number, line in enumerate(text.splitlines(), 1):
+        for kind, regex in RULES.items():
+            if regex.search(line):
+                raise ValueError(f"Line {number} contains a possible {kind}")
+
+
+def test_public_proof_rejects_private_paths() -> None:
+    check_public_proof("Browser checks passed. See proof/dashboard.png")
+    for prefix in ("Users", "home"):
+        with pytest.raises(ValueError, match="Line 2 contains a possible home directory") as error:
+            check_public_proof(f"Browser checks passed.\nSee /{prefix}/sample/proof/dashboard.png")
+        assert "sample" not in str(error.value)
+
+
+if __name__ == "__main__":
+    import sys
+
+    try:
+        check_public_proof(sys.stdin.read())
+    except ValueError as error:
+        sys.exit(str(error))

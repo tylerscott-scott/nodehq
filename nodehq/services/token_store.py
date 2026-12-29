@@ -105,9 +105,11 @@ class TokenUsageStore:
                 ).fetchone()
                 if previous is not None:
                     total, last_seen = previous
-                    # Overlapping HTTP reads have no reliable order, even across workers.
-                    # The next non-overlapping reading includes any intervening growth.
-                    if (started_at if started_at is not None else now) < last_seen:
+                    # Overlapping reads can arrive out of order across workers.
+                    # A tied clock proves growth but cannot prove a reset. Keep
+                    # the baseline until a strictly later read confirms a drop.
+                    start = started_at if started_at is not None else now
+                    if start < last_seen or (start == last_seen and value < total):
                         continue
                     if now - last_seen <= WINDOW_24H_SECONDS:
                         deltas[counter] = value - total if value >= total else value

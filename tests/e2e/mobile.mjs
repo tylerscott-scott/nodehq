@@ -1376,6 +1376,14 @@ async function checkDenseMaps(page, tab) {
     const pattern = "**/api/fleet/topology?*";
     await page.route(pattern, route => route.fulfill({ json: {nodes, links: Object.values(links)} }));
     await tab("constellation", '[data-node-id="peer' + (count - 1) + '"]');
+    // A preceding test may have cached a map with the same node IDs.
+    await page.waitForFunction(expected => {
+      const nodes = [...document.querySelectorAll("#constellation-svg .const-node")];
+      return nodes.length === Object.keys(expected).length && nodes.every(node => {
+        const caption = expected[node.dataset.nodeId];
+        return caption && node.getAttribute("aria-label") === caption.join(" ");
+      });
+    }, expected);
     if (![6, 8, 10].includes(count)) await checkMap(page, expected, links);
     else for (const theme of ["slate", "dusk", "glacier"]) {
       await page.tap("#mob-theme-btn");
