@@ -138,3 +138,4 @@ Reviewers must check whether the cited assertions would catch the reported failu
 | ID | Date | Symptom | Root cause | Reported in | Reproducer |
 |---|---|---|---|---|---|
 | BUG-091 | 2026-12-28 | A wizard value containing a quote followed by a space and a hash is truncated on reload. | The writer keeps interior quotes literal. The reader treats that sequence as the closing quote and a comment. | #14 | `tests/test_bug_ledger.py::test_wizard_quote_before_hash` |
+| BUG-111 | 2026-12-28 | CI actions checkout, setup-python and setup-node follow mutable major-version tags. | The workflow references version tags instead of full commit SHAs. Pinning requires a workflow change by the repository owner. | #18 | `tests/test_bug_ledger.py::test_ci_actions_pinned_to_commits` |

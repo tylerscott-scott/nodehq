@@ -682,3 +682,26 @@ def _wizard_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: str) -
 def test_wizard_quote_before_hash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     folder = 'Lab "fast" #2'
     assert _wizard_root(tmp_path, monkeypatch, folder) == tmp_path / folder
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="CI actions still use mutable version tags")
+def test_ci_actions_pinned_to_commits() -> None:
+    references = []
+    for workflow in sorted((ROOT / '.github' / 'workflows').iterdir()):
+        if workflow.suffix not in {'.yml', '.yaml'}:
+            continue
+        for line in workflow.read_text(encoding='utf-8').splitlines():
+            text = line.strip()
+            if text.startswith('- '):
+                text = text[2:].strip()
+            if text.startswith('uses:'):
+                ref = text[5:].split()[0]
+                if ref[0] in ("'", '\"'):
+                    ref = ref[1:]
+                while ref and ref[-1] in ("'", '\"'):
+                    ref = ref[:-1]
+                references.append(ref)
+    assert references
+    external = [ref for ref in references if not ref.startswith('./')]
+    mutable = [ref for ref in external if not re.search(r'@[0-9a-f]{40}$', ref)]
+    assert not mutable, f'CI actions are not pinned to full commit SHAs: {mutable}'
