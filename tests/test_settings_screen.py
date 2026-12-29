@@ -457,6 +457,12 @@ def test_frontend_settings_sheet_wiring_and_apple_palette() -> None:
     assert "prefers-reduced-motion" in css
     assert "@media (max-width: 640px)" in css
 
+    styles_css = (STATIC_DIR / "styles.css").read_text(encoding="utf-8")
+    hw_name_block = re.search(r"\.hw-name\s*\{([^}]+)\}", styles_css)
+    assert hw_name_block is not None
+    assert "overflow-wrap: anywhere" in hw_name_block.group(1)
+    assert "min-width: 0" in hw_name_block.group(1)
+
     fonts = re.findall(r"font:\s*([^;]+);", css)
     assert len(fonts) >= 6 and all(font.endswith("var(--font-sans)") for font in fonts)
 
@@ -635,12 +641,38 @@ def _palette_colors(source):
 
 
 def test_settings_and_shared_palette():
-    for asset in STATIC_DIR.glob("*"):
-        if asset.suffix not in {".css", ".js"}:
+    from PIL import Image
+
+    # Enforce strict Apple blue-and-white palette across CSS, JS, and HTML:
+    # every chromatic color (saturation >= 0.15) must sit in the blue band (190..245 deg).
+    for asset in sorted(STATIC_DIR.glob("*")):
+        if asset.suffix not in {".css", ".js", ".html"}:
             continue
-        for token, rgb in _palette_colors(asset.read_text()):
-            hue, saturation, _ = colorsys.rgb_to_hsv(*rgb)
-            assert saturation < 0.25 or not (18 <= hue * 360 <= 65 or 255 <= hue * 360 <= 320), (asset.name, token)
+        for token, rgb in _palette_colors(asset.read_text(encoding="utf-8")):
+            hue, saturation, _ = colorsys.rgb_to_hsv(*(c / 255.0 for c in rgb))
+            hue_deg = hue * 360.0
+            assert saturation < 0.15 or (190.0 <= hue_deg <= 245.0), (asset.name, token, round(hue_deg, 1), round(saturation, 2))
+
+    # Verify every CSS-referenced background/wallpaper image also adheres to blue-and-white.
+    referenced: set[Path] = set()
+    for css_file in sorted(STATIC_DIR.glob("*.css")):
+        for ref in re.findall(r"""url\(\s*['"]?([^'")]+?)['"]?\s*\)""", css_file.read_text(encoding="utf-8")):
+            if ref.startswith("/static/"):
+                referenced.add(STATIC_DIR / ref.removeprefix("/static/"))
+    assert STATIC_DIR / "wallpapers" / "dusk-mountains.jpg" in referenced
+    assert STATIC_DIR / "wallpapers" / "glacier-blue.jpg" in referenced
+    for img_path in sorted(referenced):
+        assert img_path.is_file(), img_path
+        with Image.open(img_path) as image:
+            assert not image.getexif(), img_path.name
+            assert not {"exif", "xmp", "comment", "XML:com.adobe.xmp"}.intersection(image.info), img_path.name
+            rgb_img = image.convert("RGB")
+            rgb_img.thumbnail((256, 256))
+            for r, g, b in rgb_img.getdata():
+                hue, saturation, value = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
+                if saturation >= 0.15 and value >= 0.10:
+                    hue_deg = hue * 360.0
+                    assert 190.0 <= hue_deg <= 245.0, (img_path.name, (r, g, b), round(hue_deg, 1), round(saturation, 2))
 
 
 def test_ambiguous_peers_without_ids_keep_separate_keys(client, tmp_path, monkeypatch):
@@ -651,10 +683,13 @@ def test_ambiguous_peers_without_ids_keep_separate_keys(client, tmp_path, monkey
     assert "first-peer" not in response.text
     a, b = response.json()["devices"]
     assert a["key"] != b["key"]
+    assert a["id"] == a["key"] and b["id"] == b["key"]
     payload = _payload(client)
     payload["aliases"] = {a["key"]: "A", b["key"]: "B"}
     assert client.put(URL, json=payload).status_code == 200
-    assert [d["name"] for d in client.get("/api/fleet").json()["devices"]] == ["A", "B"]
+    fleet = client.get("/api/fleet").json()["devices"]
+    assert [d["name"] for d in fleet] == ["A", "B"]
+    assert [d["id"] for d in fleet] == [a["key"], b["key"]]
 
 
 def test_managed_lan_alternate_keys_and_automatic_filename(client, tmp_path, monkeypatch):
@@ -678,3 +713,247 @@ def test_managed_lan_alternate_keys_and_automatic_filename(client, tmp_path, mon
     data = _payload(client)
     data["aliases"]["node-id"] = "Hidden edit"
     assert client.put(URL, json=data).status_code == 400
+
+
+def test_oversized_existing_section_round_trips_but_rejects_growth(client, tmp_path, monkeypatch):
+    aliases = {f"peer-{i}": f"Peer {i}" for i in range(201)}
+    path = _setup_devices_file(tmp_path, monkeypatch, {"aliases": aliases})
+    monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: SAMPLE_TAILSCALE_STATUS)
+
+    # Unrelated icon edit preserves all 201 existing aliases.
+    payload = _payload(client)
+    assert len(payload["aliases"]) == 201
+    payload["icons"]["mini-pc"] = "ai"
+    res = client.put(URL, json=payload)
+    assert res.status_code == 200
+    assert len(json.loads(path.read_text(encoding="utf-8"))["aliases"]) == 201
+    assert json.loads(path.read_text(encoding="utf-8"))["icons"] == {"mini-pc": "ai"}
+
+    # Increasing beyond the existing oversized section size is rejected.
+    grow = _payload(client)
+    grow["aliases"]["peer-201"] = "Too Many"
+    assert client.put(URL, json=grow).status_code == 400
+    assert len(json.loads(path.read_text(encoding="utf-8"))["aliases"]) == 201
+
+
+def test_dns_only_peers_keep_full_dns_key_and_never_target_unknown(client, tmp_path, monkeypatch):
+    _setup_devices_file(tmp_path, monkeypatch)
+    monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: {
+        "Peer": {
+            "dns-peer": {"DNSName": "lab.home.", "OS": "linux", "Online": True},
+            "anon-peer": {"OS": "linux", "Online": True},
+        },
+    })
+    rows = client.get(URL).json()["devices"]
+    by_host = {row["hostname"]: row for row in rows}
+    assert by_host["lab.home"]["key"] == "lab.home"
+    anon = by_host["unknown"]
+    assert anon["key"].startswith("device-")
+    assert anon["id"] == anon["key"]
+    assert "unknown" not in anon["override_keys"]
+
+    payload = _payload(client)
+    payload["aliases"]["lab.home"] = "Home Lab"
+    assert client.put(URL, json=payload).status_code == 200
+
+    # Discovery changes to lab.work (DNS-only): alias for lab.home must NOT transfer.
+    monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: {
+        "Peer": {"dns-peer-2": {"DNSName": "lab.work.", "OS": "linux", "Online": True}},
+    })
+    fleet_devices = client.get("/api/fleet").json()["devices"]
+    assert len(fleet_devices) == 1
+    assert fleet_devices[0]["name"] == "lab.work"
+    assert fleet_devices[0]["id"] == "lab.work"
+
+
+def test_idless_peers_keep_stable_synthetic_ids_across_settings_fleet_and_topology(settings, tmp_path, monkeypatch):
+    from nodehq.services.v2_hub import NodeHQV2Manager
+
+    _setup_devices_file(tmp_path, monkeypatch)
+    colliding = {
+        "Self": {"HostName": "host-hub", "OS": "macOS", "Online": True, "TailscaleIPs": ["100.64.0.11"]},
+        "Peer": {
+            "first-peer": {"HostName": "localhost", "OS": "linux", "Online": True, "TailscaleIPs": ["100.64.0.21"], "CurAddr": "192.0.2.21:41641"},
+            "second-peer": {"HostName": "localhost", "OS": "linux", "Online": True, "TailscaleIPs": ["100.64.0.42"], "Relay": "ord"},
+            "lab-a": {"HostName": "lab", "OS": "linux", "Online": True, "TailscaleIPs": ["100.64.0.40"], "CurAddr": "192.0.2.40:41641"},
+            "lab-b": {"HostName": "lab", "OS": "linux", "Online": True, "TailscaleIPs": ["100.64.0.41"], "CurAddr": "192.0.2.41:41641"},
+        },
+    }
+    monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: colliding)
+    hub = NodeHQV2Manager(settings)
+    monkeypatch.setattr(hub, "_tailscale_status_json", lambda: colliding)
+    monkeypatch.setattr(hub, "_schedule_pings", lambda targets: None)
+
+    with TestClient(create_app(settings), base_url="http://localhost", headers={"X-API-Token": settings.api_token}) as client:
+        settings_rows = [r for r in client.get(URL).json()["devices"] if not r["is_self"]]
+        fleet_rows = [d for d in client.get("/api/fleet").json()["devices"] if not d["is_self"]]
+        topo = hub.get_topology()
+        topo_peer_ids = {n["id"] for n in topo["nodes"] if not n["is_hub"]}
+        topo_link_targets = {l["to"] for l in topo["links"]}
+
+        assert len({r["key"] for r in settings_rows}) == 4
+        assert {r["id"] for r in settings_rows} == {d["id"] for d in fleet_rows} == topo_peer_ids == topo_link_targets
+        assert all(d["id"].startswith("device-") for d in fleet_rows)
+
+        # Save an alias for lab-a under its generated synthetic ID, then resolve the collision.
+        lab_a_id = next(d["id"] for d in fleet_rows if d["ip"] == "100.64.0.40")
+        payload = _payload(client)
+        payload["aliases"][lab_a_id] = "Lab Alpha"
+        assert client.put(URL, json=payload).status_code == 200
+
+        resolved = {
+            "Self": colliding["Self"],
+            "Peer": {"lab-a": colliding["Peer"]["lab-a"]},
+        }
+        monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: resolved)
+        monkeypatch.setattr(hub, "_tailscale_status_json", lambda: resolved)
+
+        after_settings = [r for r in client.get(URL).json()["devices"] if not r["is_self"]]
+        assert len(after_settings) == 1
+        assert after_settings[0]["key"] == lab_a_id
+        assert after_settings[0]["id"] == lab_a_id
+        assert after_settings[0]["alias"] == "Lab Alpha"
+
+        after_fleet = [d for d in client.get("/api/fleet").json()["devices"] if not d["is_self"]]
+        assert len(after_fleet) == 1
+        assert after_fleet[0]["id"] == lab_a_id and after_fleet[0]["name"] == "Lab Alpha"
+
+        after_topo = hub.get_topology()
+        assert [n["id"] for n in after_topo["nodes"] if not n["is_hub"]] == [lab_a_id]
+        assert [l["to"] for l in after_topo["links"]] == [lab_a_id]
+
+
+def test_legacy_filenames_and_unrecognized_icons_preserved_without_allowing_new_ones(client, tmp_path, monkeypatch):
+    original_icons = {
+        "self-1": "Tower.PNG",
+        "mini-pc": "Studio PC.webp",
+        "legacy-node": "/custom/unrecognized/icon.gif",
+        "other-node": "custom-unknown-key",
+    }
+    path = _setup_devices_file(tmp_path, monkeypatch, {"icons": original_icons})
+    monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: SAMPLE_TAILSCALE_STATUS)
+
+    res = client.get(URL)
+    assert res.status_code == 200
+    assert "/custom/unrecognized/icon.gif" not in res.text
+    assert "custom-unknown-key" not in res.text
+    body = res.json()
+    assert body["icons"] == {"self-1": "Tower.PNG", "mini-pc": "Studio PC.webp"}
+
+    # Unrelated alias save preserves both legacy filenames AND hidden unrecognized icons.
+    payload = _payload(client)
+    payload["aliases"]["workstation-pc"] = "Desk PC"
+    assert client.put(URL, json=payload).status_code == 200
+    on_disk = json.loads(path.read_text(encoding="utf-8"))
+    assert on_disk["icons"] == original_icons
+
+    # New arbitrary filenames are still rejected for other keys.
+    for forbidden in ("Tower.PNG", "Studio PC.webp", "/custom/unrecognized/icon.gif"):
+        bad = _payload(client)
+        bad["icons"]["workstation-pc"] = forbidden
+        assert client.put(URL, json=bad).status_code == 400
+
+    # Replacing an unrecognized icon with a valid shipped icon cleanly overwrites it.
+    replace_payload = _payload(client)
+    replace_payload["icons"]["legacy-node"] = "ai"
+    assert client.put(URL, json=replace_payload).status_code == 200
+    assert json.loads(path.read_text(encoding="utf-8"))["icons"]["legacy-node"] == "ai"
+
+
+def test_trailing_dns_dots_normalized_across_env_storage_and_discovery(client, tmp_path, monkeypatch):
+    _setup_devices_file(tmp_path, monkeypatch, {
+        "icons": {"studio.local.": "mac"},
+        "groups": {"studio.local.": "Studio"},
+        "primary": ["studio.local."],
+    })
+    monkeypatch.setenv("NODEHQ_ALIASES", '{"studio.local.": "Managed Studio"}')
+    monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: {
+        "Peer": {"p1": {"ID": "p1", "HostName": "studio.local.", "DNSName": "studio.local.", "OS": "linux", "Online": True}},
+    })
+
+    rows = client.get(URL).json()["devices"]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["key"] == "studio.local"
+    assert row["alias_read_only"] is True
+    assert row["alias"] == row["name"] == "Managed Studio"
+    assert row["icon"] == "mac"
+    assert row["group"] == "Studio"
+
+    bad = _payload(client)
+    bad["aliases"]["studio.local"] = "Override Attempt"
+    assert client.put(URL, json=bad).status_code == 400
+
+
+def test_undiscovered_env_alias_with_spaces_allows_icon_and_group_edits(client, tmp_path, monkeypatch):
+    path = _setup_devices_file(tmp_path, monkeypatch, {})
+    monkeypatch.setenv("NODEHQ_ALIASES", '{"Studio Mac": "Managed Studio", "bad/key": "Unsafe Env"}')
+    monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: {"Peer": {}})
+
+    rows = {row["key"]: row for row in client.get(URL).json()["devices"]}
+    assert rows["studio mac"]["alias_read_only"] is True
+    assert rows["studio mac"]["overrides_disabled"] is False
+    assert rows["bad/key"]["overrides_disabled"] is True
+
+    # Editing icon and group on the safe undiscovered env key succeeds.
+    payload = _payload(client)
+    payload["icons"]["studio mac"] = "mac"
+    payload["groups"]["studio mac"] = "Production"
+    payload["primary"] = ["studio mac"]
+    assert client.put(URL, json=payload).status_code == 200
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved["icons"] == {"studio mac": "mac"}
+    assert saved["groups"] == {"studio mac": "Production"}
+    assert saved["primary"] == ["studio mac"]
+
+    # Alias remains read-only and unsafe env keys remain rejected.
+    bad_alias = _payload(client)
+    bad_alias["aliases"]["studio mac"] = "Renamed"
+    assert client.put(URL, json=bad_alias).status_code == 400
+
+    bad_key = _payload(client)
+    bad_key["icons"]["bad/key"] = "linux"
+    assert client.put(URL, json=bad_key).status_code == 400
+
+
+def test_alias_does_not_promote_linux_tier_and_explicit_secondary_persists_on_join(client, tmp_path, monkeypatch):
+    _setup_devices_file(tmp_path, monkeypatch, {
+        "aliases": {"mini-pc": "Machine 1", "other-host": "iOS Builder"},
+        "groups": {"other-host": "Secondary"},
+    })
+    monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: {
+        "Self": SAMPLE_TAILSCALE_STATUS["Self"],
+        "Peer": {
+            "p1": SAMPLE_TAILSCALE_STATUS["Peer"]["p1"],
+            "p3": {"ID": "p3", "HostName": "other-host", "DNSName": "other-host.tailnet.ts.net.", "OS": "macOS", "Online": True},
+        },
+    })
+    devices = {d["id"]: d for d in client.get("/api/fleet").json()["devices"]}
+    # Renaming Linux peer to "Machine 1" must NOT promote it to primary.
+    assert devices["p1"]["name"] == "Machine 1"
+    assert devices["p1"]["tier"] == "other"
+    # Saved Secondary override keeps other-host in Secondary even when joining as macOS.
+    assert devices["p3"]["name"] == "iOS Builder"
+    assert devices["p3"]["tier"] == "other"
+    assert devices["p3"]["group"] == "Secondary"
+
+
+def test_put_rejects_unpaired_unicode_surrogates_with_400_and_audit(settings, tmp_path, monkeypatch):
+    initial = {"aliases": {"mini-pc": "Original"}}
+    path = _setup_devices_file(tmp_path, monkeypatch, initial)
+    audit_path = tmp_path / "surrogate_audit.jsonl"
+    cfg = replace(settings, audit_log=audit_path)
+
+    with TestClient(create_app(cfg), base_url="http://localhost", headers={"X-API-Token": cfg.api_token}) as client:
+        rev = _payload(client)["revision"]
+        for raw_body in (
+            f'{{"revision":"{rev}","aliases":{{"mini-pc":"Bad \\ud800"}},"icons":{{}},"primary":[],"groups":{{}}}}',
+            f'{{"revision":"{rev}","aliases":{{}},"icons":{{}},"primary":[],"groups":{{"mini-pc":"Grp \\udfff"}}}}',
+            f'{{"revision":"{rev}","aliases":{{"bad\\ud800":"Name"}},"icons":{{}},"primary":[],"groups":{{}}}}',
+        ):
+            res = client.put(URL, content=raw_body.encode("utf-8"), headers={"Content-Type": "application/json"})
+            assert res.status_code == 400
+
+    assert json.loads(path.read_text(encoding="utf-8")) == initial
+    events = _audit_events(audit_path)
+    assert sum(1 for ev in events if ev["event"] == "settings.devices.save" and ev["result"] == "rejected") == 3

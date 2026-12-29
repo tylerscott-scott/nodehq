@@ -60,6 +60,7 @@ async function apiFetch(url, options) {
   const core = path === "/api/meta" || path === "/api/fleet";
   try {
     const res = await fetch(url, options);
+    if (options?.signal?.aborted) throw new DOMException("Aborted", "AbortError");
     if ((path === "/api/screen/snapshot" || path === "/api/screen/input") &&
         res.status === 403 && res.headers.get("X-Screen-Status") === "disabled") {
       setScreenEnabled(false);
@@ -69,6 +70,7 @@ async function apiFetch(url, options) {
       setRequestError(path, "");
     } else if (!res.ok && (core || res.status === 401 || res.status === 403 || res.status >= 500)) {
       const body = await res.clone().json().catch(() => ({}));
+      if (options?.signal?.aborted) throw new DOMException("Aborted", "AbortError");
       const auth = res.status === 401 || res.status === 403;
       const setup = res.status === 503 && body.detail === "No authentication credentials configured";
       const hint = setup ? "Run nodehq init on the host to configure access, or start the preview with NODEHQ_DEMO=1 NODEHQ_ALLOW_NO_AUTH=1 python -m nodehq."
@@ -141,21 +143,21 @@ function chartPalette() {
       nodeFill: "rgba(255,255,255,0.88)",
       nodeText: "#0B1B33",
       nodeSub: "#334155",
-      online: "#10B981",
-      idle: "#0284C7",
+      online: "#0066D6",
+      idle: "#38a6ff",
       offline: "#64748B",
     };
   }
   return {
-    line: "#6ee7b7",
-    fill: "#6ee7b7",
+    line: "#7cc7ff",
+    fill: "#7cc7ff",
     dotStroke: "#101e34",
     grid: "rgba(255,255,255,0.12)",
     axis: "rgba(255,255,255,0.55)",
     waiting: "rgba(255,255,255,0.6)",
     baseline: "#83d5ff",
     baselineText: "#d9efff",
-    direct: "#6ee7b7",
+    direct: "#7cc7ff",
     relay: "#83d5ff",
     labelBg: "rgba(12,16,28,0.82)",
     labelText: "#fff",
@@ -163,8 +165,8 @@ function chartPalette() {
     nodeFill: "rgba(255,255,255,0.14)",
     nodeText: "#fff",
     nodeSub: "rgba(255,255,255,0.65)",
-    online: "#4ade80",
-    idle: "#5ac8fa",
+    online: "#38a6ff",
+    idle: "#98d8ff",
     offline: "#9ca3af",
   };
 }
@@ -486,13 +488,28 @@ function renderFleet(data) {
   }
 }
 
+let fleetRequestGen = 0;
+let fleetController = null;
+
 async function fetchFleet() {
+  const gen = ++fleetRequestGen;
+  fleetController?.abort();
+  const controller = new AbortController();
+  fleetController = controller;
   try {
-    const res = await apiFetch(apiUrl("/api/fleet"));
-    if (res.ok) { renderFleet(await res.json()); return; }
+    const res = await apiFetch(apiUrl("/api/fleet"), { signal: controller.signal });
+    if (gen !== fleetRequestGen) return;
+    if (res.ok) {
+      const data = await res.json();
+      if (gen !== fleetRequestGen) return;
+      renderFleet(data);
+      return;
+    }
   } catch {
+    if (gen !== fleetRequestGen || controller.signal.aborted) return;
     if (!requestErrors.has("/api/fleet")) setRequestError("/api/fleet", "Invalid fleet response. Reload to reconnect.");
   }
+  if (gen !== fleetRequestGen) return;
   renderFleet({devices: [], notice: "Fleet data unavailable."});
   qs("side-tailnet-meta").textContent = "Disconnected";
 }
@@ -1619,9 +1636,9 @@ const DEVICE_TAB_INFO = {
 
 function deviceKind(d) {
   const id = String(d.id || "").toLowerCase();
-  const blob = [id, d.name, d.os, d.role, d.hostname].map((x) => String(x || "").toLowerCase()).join(" ");
+  const blob = [id, d.os, d.role, d.hostname].map((x) => String(x || "").toLowerCase()).join(" ");
   if (d.is_self) return "host";
-  if (/iphone|ipad|ios|ipados|android|mobile/.test(blob)) return "mobile";
+  if (/iphone|ipad|ipados|android|mobile|\bios\b/.test(blob)) return "mobile";
   if (id === "gaming-pc" || d.status === "not_joined") return "lan";
   return "compute";
 }

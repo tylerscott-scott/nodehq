@@ -157,6 +157,19 @@ async function checkLargeFleet(page) {
   await page.click(open);
   await page.locator('[data-device-key="constructor"] button').filter({hasText: "Secondary"}).waitFor();
   const saved = page.locator('[data-device-key="constructor"]');
+  // Explicitly clicking an already-inferred Secondary tier must mark dirty and persist.
+  await saved.getByRole("button", {name: "Secondary", exact: true}).click();
+  assert.ok(await page.isEnabled(save));
+  const [pinnedSecondary] = await Promise.all([
+    page.waitForResponse(res => res.request().method() === "PUT"),
+    page.click(save),
+  ]);
+  assert.equal(pinnedSecondary.status(), 200);
+  assert.equal(pinnedSecondary.request().postDataJSON().groups.constructor, "Secondary");
+  await page.locator(dialog).waitFor({state: "hidden"});
+
+  await page.click(open);
+  await page.locator('[data-device-key="constructor"] button').filter({hasText: "Primary"}).waitFor();
   await saved.getByRole("button", {name: "Primary", exact: true}).click();
   const [promotion] = await Promise.all([
     page.waitForResponse(res => res.request().method() === "PUT"),
@@ -165,6 +178,121 @@ async function checkLargeFleet(page) {
   assert.equal(promotion.status(), 200);
   assert.deepEqual(promotion.request().postDataJSON().primary, ["constructor"]);
   await page.locator(dialog).waitFor({state: "hidden"});
+}
+
+async function checkLongAliasAndStaleFleet(page, checkWidth) {
+  const longAlias = "SuperLongUnbrokenDeviceAliasNameForThreeNinetyPixelViewportCheck";
+  assert.equal(longAlias.length, 64);
+
+  // Hold an older Fleet fetch across Save and verify stale data cannot overwrite post-save state.
+  await page.evaluate(() => {
+    const original = window.fetch;
+    window.fetch = async (url, options) => {
+      if (!String(url).includes("/api/fleet")) return original(url, options);
+      window.fetch = original;
+      const res = await original(url, options);
+      const data = await res.json();
+      data.devices.forEach(d => { d.name = "STALE_PRE_SAVE_NAME"; });
+      return {
+        ok: true,
+        status: 200,
+        headers: res.headers,
+        clone() { return this; },
+        json: () => new Promise(resolve => { window.releaseStaleFleet = () => resolve(data); }),
+      };
+    };
+  });
+  await page.click("#refresh-btn");
+  await page.waitForFunction(() => Boolean(window.releaseStaleFleet));
+
+  await page.click(open);
+  await page.waitForSelector(name);
+  await page.fill(name, longAlias);
+  const [savedRes] = await Promise.all([
+    page.waitForResponse(res => res.request().method() === "PUT" && new URL(res.url()).pathname === "/api/settings/devices"),
+    page.click(save),
+  ]);
+  assert.equal(savedRes.status(), 200);
+  await page.locator(dialog).waitFor({state: "hidden"});
+  await page.locator("#fleet-grid .hw-name").filter({hasText: longAlias}).waitFor();
+
+  // Release the older Fleet response now; it must NOT overwrite the post-save name.
+  await page.evaluate(async () => {
+    window.releaseStaleFleet();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  assert.equal(await page.locator("#fleet-grid .hw-name").filter({hasText: "STALE_PRE_SAVE_NAME"}).count(), 0);
+  assert.equal(await page.locator("#fleet-grid .hw-name").filter({hasText: longAlias}).count(), 1);
+  assert.ok(await page.isHidden("#connection-error"));
+
+  // Also verify a stale Fleet error path cannot overwrite a newer successful refresh.
+  await page.evaluate(() => {
+    const original = window.fetch;
+    window.fetch = async (url, options) => {
+      if (!String(url).includes("/api/fleet")) return original(url, options);
+      window.fetch = original;
+      return new Promise((_, reject) => {
+        window.rejectStaleFleet = () => reject(new Error("stale network failure"));
+      });
+    };
+  });
+  await page.click("#refresh-btn");
+  await page.waitForFunction(() => Boolean(window.rejectStaleFleet));
+  await Promise.all([
+    page.waitForResponse(res => new URL(res.url()).pathname === "/api/fleet"),
+    page.click("#refresh-btn"),
+  ]);
+  await page.evaluate(async () => {
+    window.rejectStaleFleet();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  assert.equal(await page.locator("#fleet-grid .hw-name").filter({hasText: longAlias}).count(), 1);
+  assert.ok(await page.isHidden("#connection-error"));
+
+  // Verify zero horizontal overflow at 390px across Library, Live, and Compact views for a 64-char unbroken alias.
+  for (const view of ["library", "live", "compact"]) {
+    await page.click('.view-switch-btn[data-view="' + view + '"]');
+    await page.locator('#fleet-grid[data-view="' + view + '"] .hw-name').filter({hasText: longAlias}).waitFor();
+    await checkWidth(page, "long-alias-390-" + view);
+    const fits = await page.evaluate(() => {
+      const vw = document.documentElement.clientWidth;
+      return [...document.querySelectorAll("#fleet-grid .hw-card, #fleet-grid .hw-row, #fleet-grid .hw-name")]
+        .every(node => node.scrollWidth <= node.clientWidth + 1 && node.getBoundingClientRect().right <= vw + 1);
+    });
+    assert.ok(fits, "64-char alias overflowed in " + view + " view at 390px");
+  }
+}
+
+async function checkAliasHardwareClassification(page) {
+  // Desktop check: a Linux peer aliased to "iOS Builder" must still keep Copy SSH.
+  await page.route("**/api/fleet?*", route => route.fulfill({
+    json: {
+      mode: "live",
+      tailnet: "example.tailnet.ts.net",
+      devices: [{
+        id: "peer-linux",
+        name: "iOS Builder",
+        hostname: "mini-pc.tailnet.ts.net",
+        ip: "100.64.0.40",
+        role: "Tailnet Peer",
+        os: "linux",
+        status: "online",
+        status_label: "Direct",
+        image: "/static/devices/mini-pc.png",
+        tier: "primary",
+        group: "Primary",
+        is_self: false,
+        wol_eligible: false,
+      }],
+    },
+  }), {times: 1});
+  await page.click("#refresh-btn");
+  await page.locator('[data-device-id="peer-linux"]').click();
+  await page.locator("#cmd-list").getByText("Copy SSH", {exact: true}).waitFor();
+  await page.keyboard.press("Escape");
+  await page.waitForSelector("#cmd-modal", {state: "hidden"});
 }
 
 async function checkTimeout(page) {
@@ -231,8 +359,12 @@ export async function verifySettings(browser, url, screenshot, checkWidth) {
     await page.hover(save);
     await checkContrast(page.locator(save));
     await checkSave(page, width);
+    if (!mobile) {
+      await checkAliasHardwareClassification(page);
+    }
     if (mobile) {
       await checkLargeFleet(page);
+      await checkLongAliasAndStaleFleet(page, checkWidth);
       await checkTimeout(page);
     }
     assert.deepEqual(errors, []);

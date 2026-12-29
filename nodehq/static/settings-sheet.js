@@ -94,6 +94,9 @@ export function initSettingsSheet({ state, apiFetch, apiUrl, showDeckToast, onSa
       const group = groupKey && typeof data.groups[groupKey] === "string" ? data.groups[groupKey] : "";
       const groupTag = reservedTier(group) ? "" : group;
       const tier = dev.primary || dev.is_self ? "primary" : "secondary";
+      const hasExplicitSecondary = ["secondary", "other"].includes(group.trim().toLowerCase());
+      const hasExplicitPrimary = Boolean(groupTag) || keys.some(key => (data.primary || []).includes(key));
+      const explicitTier = hasExplicitSecondary ? "secondary" : hasExplicitPrimary ? "primary" : "";
       return {
         key: dev.key,
         id: dev.id,
@@ -103,11 +106,12 @@ export function initSettingsSheet({ state, apiFetch, apiUrl, showDeckToast, onSa
         alias: dev.alias || "",
         icon: dev.icon || "",
         aliasReadOnly: Boolean(dev.alias_read_only),
+        overridesDisabled: Boolean(dev.overrides_disabled),
         automaticIcon: dev.automatic_icon || "linux",
         automaticImage: dev.automatic_image || FALLBACK_ICON_URL,
         currentImage: dev.image,
         keys,
-        initial: { alias: dev.alias || "", icon: dev.icon || "", tier, groupTag },
+        initial: { alias: dev.alias || "", icon: dev.icon || "", tier, explicitTier, groupTag },
         os: dev.os || "",
         status: dev.status || "unknown",
         isSelf: Boolean(dev.is_self),
@@ -115,6 +119,7 @@ export function initSettingsSheet({ state, apiFetch, apiUrl, showDeckToast, onSa
         isOverrideOnly: dev.status === "saved_override",
         tier,
         selectedTier: tier,
+        explicitTier,
         groupTag,
       };
     });
@@ -166,7 +171,10 @@ export function initSettingsSheet({ state, apiFetch, apiUrl, showDeckToast, onSa
         for (const key of row.keys) delete icons[key];
         if (row.icon) icons[row.key] = row.icon;
       }
-      if (row.tier && (row.tier !== row.initial?.tier || row.groupTag.trim() !== (row.initial?.groupTag || ""))) {
+      const tierChanged = row.tier !== row.initial?.tier
+        || row.explicitTier !== row.initial?.explicitTier
+        || row.groupTag.trim() !== (row.initial?.groupTag || "");
+      if (row.tier && tierChanged) {
         for (const key of row.keys) {
           primary.delete(key);
           delete groups[key];
@@ -221,11 +229,13 @@ export function initSettingsSheet({ state, apiFetch, apiUrl, showDeckToast, onSa
 
       const main = el("div", "stg-row-main");
 
+      const rowDisabled = readOnly || saving || Boolean(row.overridesDisabled);
+
       // Column 1: real device thumbnail + icon picker trigger
       const thumbCol = el("div", "stg-thumb-col");
       const thumbBtn = el("button", "stg-thumb-well");
       thumbBtn.type = "button";
-      thumbBtn.disabled = readOnly || saving;
+      thumbBtn.disabled = rowDisabled;
       thumbBtn.setAttribute("aria-label", "Choose icon for " + (row.alias || row.name));
       thumbBtn.setAttribute("aria-expanded", "false");
       const thumbImg = document.createElement("img");
@@ -236,7 +246,7 @@ export function initSettingsSheet({ state, apiFetch, apiUrl, showDeckToast, onSa
 
       const toggleIconBtn = el("button", "stg-icon-toggle", "Change icon");
       toggleIconBtn.type = "button";
-      toggleIconBtn.disabled = readOnly || saving;
+      toggleIconBtn.disabled = rowDisabled;
       toggleIconBtn.setAttribute("aria-expanded", "false");
       const togglePicker = () => {
         const wasOpen = thumbBtn.getAttribute("aria-expanded") === "true";
@@ -332,7 +342,7 @@ export function initSettingsSheet({ state, apiFetch, apiUrl, showDeckToast, onSa
       nameInput.value = row.alias;
       nameInput.placeholder = row.defaultName || row.key;
       nameInput.maxLength = MAX_ALIAS_LEN + 8;
-      nameInput.disabled = readOnly || saving;
+      nameInput.disabled = rowDisabled;
       nameInput.readOnly = Boolean(row.aliasReadOnly);
       if (row.aliasReadOnly) nameField.append(el("span", "stg-label", "Set by NODEHQ_ALIASES"));
       nameInput.setAttribute("aria-label", "Display name for " + row.key);
@@ -359,22 +369,24 @@ export function initSettingsSheet({ state, apiFetch, apiUrl, showDeckToast, onSa
       const primaryBtn = el("button", "stg-seg-btn", "Primary");
       primaryBtn.type = "button";
       primaryBtn.setAttribute("aria-pressed", String(row.tier === "primary"));
-      primaryBtn.disabled = readOnly || saving;
+      primaryBtn.disabled = rowDisabled;
 
       const secondaryBtn = el("button", "stg-seg-btn", "Secondary");
       secondaryBtn.type = "button";
       secondaryBtn.setAttribute("aria-pressed", String(row.tier === "secondary"));
-      secondaryBtn.disabled = readOnly || saving || row.isSelf;
+      secondaryBtn.disabled = rowDisabled || row.isSelf;
       if (row.isSelf) secondaryBtn.title = "This host stays in the Primary group";
 
       primaryBtn.addEventListener("click", () => {
         row.selectedTier = "primary";
+        if (!row.isSelf) row.explicitTier = "primary";
         updateGroup();
       });
       secondaryBtn.addEventListener("click", () => {
         if (row.isSelf) return;
         groupInput.value = row.groupTag = "";
         row.selectedTier = "secondary";
+        row.explicitTier = "secondary";
         updateGroup();
       });
       segment.append(primaryBtn, secondaryBtn);
@@ -389,7 +401,7 @@ export function initSettingsSheet({ state, apiFetch, apiUrl, showDeckToast, onSa
       groupInput.value = row.groupTag;
       groupInput.placeholder = "e.g. Studio, Lab";
       groupInput.maxLength = MAX_GROUP_LEN + 8;
-      groupInput.disabled = readOnly || saving;
+      groupInput.disabled = rowDisabled;
       groupInput.setAttribute("aria-label", "Custom group label for " + row.key);
       const groupErr = el("p", "stg-field-error", errors.groupTag || "");
       groupErr.hidden = !errors.groupTag;
@@ -490,7 +502,7 @@ export function initSettingsSheet({ state, apiFetch, apiUrl, showDeckToast, onSa
 
   function addCustomHostname() {
     if (isReadOnly() || saving || loading || !serverData) return;
-    const raw = addInput.value.trim().toLowerCase();
+    const raw = addInput.value.trim().replace(/\.$/, "").toLowerCase();
     addError.hidden = true;
     addError.textContent = "";
     if (!isValidKey(raw)) {
@@ -521,6 +533,7 @@ export function initSettingsSheet({ state, apiFetch, apiUrl, showDeckToast, onSa
       isOverrideOnly: true,
       tier: "",
       selectedTier: "",
+      explicitTier: "",
       groupTag: "",
     });
     addInput.value = "";

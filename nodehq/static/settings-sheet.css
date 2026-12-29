@@ -65,10 +65,10 @@ body.theme-glacier .top-icon-btn:hover {
   --stg-blue-tint: rgba(0, 102, 214, 0.10);
   --stg-blue-tint-strong: rgba(0, 102, 214, 0.18);
   --stg-input-bg: rgba(255, 255, 255, 0.94);
-  --stg-danger: #c4322b;
-  --stg-danger-bg: rgba(196, 50, 43, 0.08);
-  --stg-danger-border: rgba(196, 50, 43, 0.32);
-  --stg-online: #10b981;
+  --stg-danger: #003c8f;
+  --stg-danger-bg: rgba(0, 74, 158, 0.10);
+  --stg-danger-border: rgba(0, 74, 158, 0.52);
+  --stg-online: #0066d6;
   --stg-neutral: #64748b;
 
   width: min(760px, calc(100vw - 24px));
@@ -106,9 +106,10 @@ body:not(.theme-glacier) .settings-dialog {
   --stg-blue-tint: rgba(10, 132, 255, 0.18);
   --stg-blue-tint-strong: rgba(10, 132, 255, 0.28);
   --stg-input-bg: rgba(9, 19, 36, 0.85);
-  --stg-danger: #ff8a84;
-  --stg-danger-bg: rgba(255, 138, 132, 0.12);
-  --stg-danger-border: rgba(255, 138, 132, 0.4);
+  --stg-danger: #c4e6ff;
+  --stg-danger-bg: rgba(124, 199, 255, 0.16);
+  --stg-danger-border: rgba(152, 216, 255, 0.62);
+  --stg-online: #38a6ff;
   color-scheme: dark;
 }
 
@@ -423,6 +424,8 @@ body:not(.theme-glacier) .settings-dialog {
 
 .stg-input-invalid {
   border-color: var(--stg-danger);
+  border-width: 1.5px;
+  background: var(--stg-danger-bg);
 }
 
 /* Primary / Secondary Segmented Switch */
@@ -463,7 +466,7 @@ body:not(.theme-glacier) .settings-dialog {
 .stg-field-error {
   margin: 0;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: 600;
   color: var(--stg-danger);
 }
 

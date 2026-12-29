@@ -13,7 +13,8 @@ from typing import Any
 
 from nodehq.devices import clear_devices_cache, devices_file_path, local_devices
 from nodehq.services.fleet import (
-    DEVICE_DIR, DEVICE_KEY, ICON_FILES, SAFE_IMAGE, environment_aliases, get_fleet_status,
+    DEVICE_DIR, DEVICE_KEY, ICON_FILES, environment_aliases, get_fleet_status,
+    is_safe_image, normalize_device_key,
 )
 
 STATIC_DEVICES_DIR = Path(__file__).resolve().parent.parent / "static" / "devices"
@@ -79,13 +80,35 @@ def _has_control_chars(value: str) -> bool:
     return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
 
 
+def _is_utf8_encodable(value: str) -> bool:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _is_safe_legacy_key(key: str) -> bool:
+    return bool(
+        key
+        and len(key) <= MAX_KEY_LEN
+        and _is_utf8_encodable(key)
+        and not _has_control_chars(key)
+        and not any(c in key for c in ("/", "\\", ".."))
+    )
+
+
 def _validate_key(raw: Any, field_name: str, legacy: set[str]) -> str:
     if not isinstance(raw, str):
         raise DeviceSettingsValidationError(f"{field_name} keys must be strings")
-    key = raw.strip().lower()
-    # The setup wizard can seed OS hostnames such as "Studio Mac". Only
-    # grandfather identifiers already on disk, never new arbitrary keys.
-    if key in legacy and not _has_control_chars(key) and not any(c in key for c in ("/", "\\", "..")):
+    if ".." in raw or not _is_utf8_encodable(raw):
+        raise DeviceSettingsValidationError(
+            f"Invalid device key in {field_name}: use 1-{MAX_KEY_LEN} letters, digits, '.', '_' or '-'"
+        )
+    key = normalize_device_key(raw)
+    # The setup wizard and NODEHQ_ALIASES can include OS hostnames such as
+    # "Studio Mac". Only grandfather safe existing identifiers, never new arbitrary keys.
+    if key in legacy and _is_safe_legacy_key(key):
         return key
     if not key or len(key) > MAX_KEY_LEN or ".." in key or not DEVICE_KEY.fullmatch(key):
         raise DeviceSettingsValidationError(
@@ -97,6 +120,8 @@ def _validate_key(raw: Any, field_name: str, legacy: set[str]) -> str:
 def _validate_text(raw: Any, field_name: str, max_len: int, previous: str | None) -> str:
     if not isinstance(raw, str):
         raise DeviceSettingsValidationError(f"{field_name} values must be strings")
+    if not _is_utf8_encodable(raw):
+        raise DeviceSettingsValidationError(f"{field_name} contains invalid Unicode characters")
     if _has_control_chars(raw):
         raise DeviceSettingsValidationError(f"{field_name} cannot contain control characters")
     text = raw.strip()
@@ -120,7 +145,10 @@ def validate_device_settings(payload: Any, stored: dict[str, Any], managed_keys:
         raise DeviceSettingsConflictError("Settings changed. Reopen Device Settings before saving again.")
 
     old_aliases, old_icons, old_primary, old_groups = _clean_stored_overrides(stored)
-    legacy = old_aliases.keys() | old_icons.keys() | old_groups.keys() | set(old_primary)
+    legacy = (
+        old_aliases.keys() | old_icons.keys() | old_groups.keys()
+        | set(old_primary) | {normalize_device_key(k) for k in managed_keys}
+    )
     raw_aliases = payload["aliases"]
     raw_icons = payload["icons"]
     raw_primary = payload["primary"]
@@ -135,8 +163,14 @@ def validate_device_settings(payload: Any, stored: dict[str, Any], managed_keys:
     if not isinstance(raw_groups, dict):
         raise DeviceSettingsValidationError("groups must be an object")
 
-    if any(len(section) > MAX_ENTRIES for section in (raw_aliases, raw_icons, raw_primary, raw_groups)):
-        raise DeviceSettingsValidationError(f"At most {MAX_ENTRIES} entries are allowed per section")
+    for section, previous in (
+        (raw_aliases, old_aliases),
+        (raw_icons, old_icons),
+        (raw_primary, old_primary),
+        (raw_groups, old_groups),
+    ):
+        if len(section) > max(MAX_ENTRIES, len(previous)):
+            raise DeviceSettingsValidationError(f"At most {MAX_ENTRIES} entries are allowed per section")
 
     aliases: dict[str, str] = {}
     for k, v in raw_aliases.items():
@@ -150,8 +184,8 @@ def validate_device_settings(payload: Any, stored: dict[str, Any], managed_keys:
     icons: dict[str, str] = {}
     for k, v in raw_icons.items():
         key = _validate_key(k, "icons", legacy)
-        if not isinstance(v, str):
-            raise DeviceSettingsValidationError("icons values must be strings")
+        if not isinstance(v, str) or not _is_utf8_encodable(v):
+            raise DeviceSettingsValidationError("icons values must be valid UTF-8 strings")
         if v == old_icons.get(key):
             icons[key] = v
             continue
@@ -195,7 +229,7 @@ def _clean_stored_overrides(raw: dict[str, Any]) -> tuple[dict[str, str], dict[s
     aliases: dict[str, str] = {}
     if isinstance(raw.get("aliases"), dict):
         for k, v in raw["aliases"].items():
-            key, val = str(k).strip().lower(), str(v).strip()
+            key, val = normalize_device_key(str(k)), str(v).strip()
             if key and val:
                 aliases[key] = val
 
@@ -203,12 +237,12 @@ def _clean_stored_overrides(raw: dict[str, Any]) -> tuple[dict[str, str], dict[s
     if isinstance(raw.get("icons"), dict):
         valid = allowed_icon_keys()
         for k, v in raw["icons"].items():
-            key = str(k).strip().lower()
+            key = normalize_device_key(str(k))
             if not key or not isinstance(v, str):
                 continue
             if v.strip().lower() in valid:
                 icons[key] = v.strip().lower()
-            elif SAFE_IMAGE.fullmatch(v.strip()):
+            elif is_safe_image(v):
                 # Filename overrides can round-trip but cannot be introduced
                 # through the API. Never return arbitrary filesystem paths.
                 icons[key] = v.strip()
@@ -217,7 +251,7 @@ def _clean_stored_overrides(raw: dict[str, Any]) -> tuple[dict[str, str], dict[s
     seen: set[str] = set()
     if isinstance(raw.get("primary"), list):
         for item in raw["primary"]:
-            key = str(item).strip().lower()
+            key = normalize_device_key(str(item))
             if key and key not in seen:
                 seen.add(key)
                 primary.append(key)
@@ -225,7 +259,7 @@ def _clean_stored_overrides(raw: dict[str, Any]) -> tuple[dict[str, str], dict[s
     groups: dict[str, str] = {}
     if isinstance(raw.get("groups"), dict):
         for k, v in raw["groups"].items():
-            key, val = str(k).strip().lower(), str(v).strip()
+            key, val = normalize_device_key(str(k)), str(v).strip()
             if key and val:
                 groups[key] = val
 
@@ -287,6 +321,7 @@ def get_device_settings(
         rows.append({
             "key": key, "override_keys": [key], "id": key, "hostname": key,
             "name": alias or key, "alias": alias, "alias_read_only": key in managed,
+            "overrides_disabled": not _is_safe_legacy_key(key),
             "icon": icon, "effective_icon": _normalize_icon_key(icon) or icon or "linux",
             "image": DEVICE_DIR + ICON_FILES.get(icon, icon or ICON_FILES["linux"]),
             "automatic_icon": "linux", "automatic_image": DEVICE_DIR + ICON_FILES["linux"],
@@ -343,9 +378,19 @@ def save_device_settings(payload: Any) -> ValidatedDeviceSettings:
                 )
             merged = dict(existing)
 
+        _, old_icons, _, _ = _clean_stored_overrides(merged)
         validated = validate_device_settings(payload, merged, managed_keys)
         merged["aliases"] = dict(validated.aliases)
-        merged["icons"] = dict(validated.icons)
+        icons_out: dict[str, Any] = dict(validated.icons)
+        existing_icons = merged.get("icons")
+        if isinstance(existing_icons, dict):
+            # Preserve unrecognized existing icon mappings server-side when untouched.
+            for raw_k, raw_v in existing_icons.items():
+                norm_k = normalize_device_key(str(raw_k))
+                if norm_k in old_icons or norm_k in icons_out:
+                    continue
+                icons_out[raw_k] = raw_v
+        merged["icons"] = icons_out
         merged["primary"] = list(validated.primary)
         merged["groups"] = dict(validated.groups)
 
