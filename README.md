@@ -198,6 +198,8 @@ NodeHQ accepts loopback or a numeric address currently listed for the paired dev
 
 Refresh Connections, select **Live** and expand **Other Tailnet Nodes** if needed. The visible view polls again five seconds after each attempt. After 2.5 seconds the dashboard returns available readings while slower helpers finish in the background. A dash marks an unavailable counter, including a provider that takes longer than 650 ms or whole-system CPU on Windows machines with multiple processor groups. **Stale** means the sample time differs from the dashboard server clock by at least 30 seconds. The browser counts request time and time asleep and keeps the earliest expiry when the same reading arrives again. **Helper offline** covers verification failures, failed authentication and timeouts. Both keep the last good readings. Check the device clocks, Tailscale status, bind address and token. To unpair, remove the entry, refresh Connections and stop the helper.
 
+If discovery fails, Live keeps the last readings for unchanged pairings and marks them offline. While remote cards are polling, the dashboard retries discovery at most once every five seconds. An incomplete device list triggers a browser refresh after 5, 10, 20 and then 30 seconds between attempts. A fleet request times out after 12 seconds, including the response body. Removing or replacing a pairing clears its old readings.
+
 ### Host and model telemetry
 
 Live host telemetry, including the Windows telemetry endpoint, samples the machine running NodeHQ. Install the optional `psutil` extra with `.venv/bin/python -m pip install '.[telemetry]'` for host metrics such as CPU, memory, and disk usage. A peer card shows a dash when a measurement is unavailable.

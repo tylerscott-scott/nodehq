@@ -506,6 +506,84 @@ def test_initial_outage_signals_only_configured_helpers(client, monkeypatch, tmp
     assert "helper" in local["devices"][0] and not local.get("discovery_pending")
 
 
+def test_poll_recovers_discovery_after_other_browser_closes(client, monkeypatch, tmp_path):
+    path = tmp_path / "devices.local.json"
+    monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(path))
+    pair = {"url": "http://100.64.10.12:8841", "token": secrets.token_urlsafe(32)}
+    path.write_text(json.dumps({"helpers": {"peer": pair}}))
+    clock = Mock(time=time.time, monotonic=Mock(return_value=100))
+    monkeypatch.setattr(remote, "time", clock)
+    discover = Mock(side_effect=[network_status(), None, None, network_status()])
+    monkeypatch.setattr("nodehq.services.fleet.read_status", discover)
+    verify = Mock(side_effect=network_status)
+    monkeypatch.setattr(remote.tailscale, "read_status", verify)
+    writes = network(monkeypatch)
+    client.get("/api/fleet")
+    original = client.get("/api/fleet/helpers").json()["peer"]
+    assert original["state"] == "live"
+
+    # A second tab sees an outage, then closes. Only the original tab polls.
+    assert client.get("/api/fleet").json()["discovery_pending"]
+    verify.reset_mock()
+    for now in (100, 105, 105, 106):
+        clock.monotonic.return_value = now
+        assert client.get("/api/fleet/helpers").json()["peer"]["state"] == "offline"
+    assert discover.call_count == 3 and writes == ["100.64.10.12"]
+    verify.assert_not_called()
+    clock.monotonic.return_value = 115
+    recovered = client.get("/api/fleet/helpers").json()["peer"]
+    assert recovered["state"] == "live" and recovered["series"] == original["series"]
+    assert discover.call_count == 4 and verify.call_count == 3
+    assert writes == ["100.64.10.12"] * 2
+
+
+@pytest.mark.anyio
+async def test_late_poll_discovery_cannot_restore_removed_peer(monkeypatch):
+    _config(monkeypatch, ["peer"], "100.64.10.12")
+    stats = remote.HelperStats()
+    await stats.attach([{"id": "peer", "hostname": "peer"}])
+    monkeypatch.setattr(remote, "REDISCOVERY_INTERVAL", 0)
+    await stats.attach([], discovery_available=False)
+    entered, release = Event(), Event()
+
+    def stale():
+        entered.set()
+        assert release.wait(2)
+        return network_status()
+
+    monkeypatch.setattr("nodehq.services.fleet.read_status", stale)
+    writes = network(monkeypatch)
+    polling = asyncio.create_task(stats.poll())
+    try:
+        assert await asyncio.to_thread(entered.wait, 1)
+        await stats.attach([])
+    finally:
+        release.set()
+    assert await polling == {} and not writes
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_lan_inventory_retries_same_file_after_read_failure(client, monkeypatch, tmp_path, available):
+    from nodehq import devices
+
+    path = tmp_path / "devices.local.json"
+    monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(path))
+    pair = {"url": "http://127.0.0.1:8841", "token": secrets.token_urlsafe(32)}
+    path.write_text(json.dumps({"lan_devices": [{"id": "box"}], "helpers": {"box": pair}}))
+    monkeypatch.setattr("nodehq.services.fleet.read_status", network_status if available else lambda: None)
+    read = Mock(side_effect=[TimeoutError(), devices.read_devices(path)])
+    monkeypatch.setattr(devices, "read_devices", read)
+    first = client.get("/api/fleet").json()
+    assert all(d["id"] != "box" for d in first["devices"])
+    assert first.get("helpers_pending") or first.get("discovery_pending")
+    for _ in range(2):
+        recovered = client.get("/api/fleet").json()
+        assert not recovered.get("discovery_pending") and not recovered.get("helpers_pending")
+        box = next(d for d in recovered["devices"] if d["id"] == "box")
+        assert box["helper"]["state"] == "pending"
+    assert read.call_count == 2
+
+
 @pytest.mark.anyio
 @pytest.mark.parametrize("key", ["linked", "box", "box.example.test"])
 async def test_fallback_and_retained_device_share_one_pairing(monkeypatch, key):
@@ -1035,6 +1113,84 @@ async def test_slow_attachment_consumes_only_current_generation(monkeypatch, tmp
         assert writes == ["127.0.0.1"] and calls >= 3
     finally:
         await stats.close()
+
+
+@pytest.mark.anyio
+async def test_attachment_retains_slow_metadata_validation(monkeypatch):
+    config = _config(monkeypatch, ["peer"])
+    stats = remote.HelperStats()
+    devices = [{"id": "peer", "hostname": "box"}]
+    generation = remote._generation
+
+    def slow_metadata():
+        time.sleep(0.3)
+        return generation()
+
+    metadata = Mock(side_effect=slow_metadata)
+    monkeypatch.setattr(remote, "_generation", metadata)
+    try:
+        async with asyncio.timeout(3):
+            for _ in range(6):
+                result = await stats.attach(devices)
+                if not result.get("helpers_pending"):
+                    break
+            assert devices[0]["helper"]["state"] == "pending"
+            assert metadata.call_count == 3
+        # The display check is never sufficient to authorize a connection.
+        config.clear()
+        connect = AsyncMock(side_effect=ConnectionError)
+        monkeypatch.setattr(asyncio, "open_connection", connect)
+        assert await stats.poll() == {}
+        connect.assert_not_called()
+    finally:
+        await stats.close()
+
+
+@pytest.mark.anyio
+async def test_completed_validation_cannot_reverse_poll_removal(monkeypatch, tmp_path):
+    path = tmp_path / "devices.local.json"
+    monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(path))
+    pair = {"url": "http://127.0.0.1:8841", "token": secrets.token_urlsafe(32)}
+    path.write_text(json.dumps({"helpers": {"peer": pair}}))
+    stats = remote.HelperStats()
+    devices = [{"id": "peer", "hostname": "box"}]
+    await stats.attach(devices)
+    generation = remote._generation
+
+    def slow():
+        time.sleep(0.06)
+        return generation()
+
+    with monkeypatch.context() as stalled:
+        stalled.setattr(remote, "ATTACH_TIMEOUT", 0.02)
+        stalled.setattr(remote, "_generation", slow)
+        assert (await stats.attach(devices))["helpers_pending"]
+        await asyncio.wait_for(asyncio.shield(stats._reading), 1)
+        assert (await stats.attach(devices))["helpers_pending"]
+        await asyncio.wait_for(asyncio.shield(stats._validation), 1)
+    path.write_text("{}")
+    assert await stats.poll() == {}
+    await stats.attach(devices)
+    assert "helper" not in devices[0] and not stats.targets
+
+
+@pytest.mark.anyio
+async def test_series_order_survives_replacement_during_outage(monkeypatch):
+    config = _config(monkeypatch, ["peer"], "100.64.10.12")
+    stats = remote.HelperStats()
+    monkeypatch.setattr(remote.tailscale, "read_status", network_status)
+    network(monkeypatch)
+    await stats.attach([{"id": "peer", "hostname": "box"}])
+    original = (await stats.poll())["peer"]
+    epoch, sequence = original["series"].split(":")
+    for _ in range(12):
+        config["peer"]["token"] = secrets.token_urlsafe(32)
+        outage = await stats.attach([], discovery_available=False)
+        replacement = outage["retained_helpers"]["peer"]
+        assert "cpu_pct" not in replacement and "timestamp" not in replacement
+        current, number = replacement["series"].split(":")
+        assert current == epoch and int(number) > int(sequence)
+        sequence = number
 
 
 @pytest.mark.anyio

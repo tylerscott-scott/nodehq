@@ -20,12 +20,13 @@ import h11
 from nodehq.devices import devices_path, read_devices
 from nodehq.helper import address, allowed, current_id, listed_ips, valid_token
 from nodehq.helper.metrics import valid_value
-from nodehq.services import tailscale
+from nodehq.services import fleet, tailscale
 
 MAX_BYTES = 4096
 MAX_AGE = 30
 TIMEOUT = 1.5
 POLL_DEADLINE = 2.5
+REDISCOVERY_INTERVAL = 5.0
 ATTACH_TIMEOUT = 0.25
 AUTH_TIMEOUT = 1.0
 MAX_DISPATCH_DELAY = 0.05
@@ -196,10 +197,14 @@ class HelperStats:
         self.names: dict[str, tuple[str, ...]] = {}
         self.targets: dict[str, Pair | None] = {}
         self.samples: dict[str, dict[str, Any]] = {}
+        self._epoch = uuid4().hex
+        self._sequence = 0
         self.discovery_available = True
         self._discovery = object()
+        self._next_discovery = 0.0
         self._config_lock = asyncio.Lock()
         self._reading: asyncio.Task[tuple[dict[str, Pair | None], Generation | None]] | None = None
+        self._validation: asyncio.Task[Generation] | None = None
         self._batch: asyncio.Task[None] | None = None
         self.next_poll = 0.0
 
@@ -208,27 +213,42 @@ class HelperStats:
         self._discovery = object()
         return self._discovery
 
+    async def _rediscover(self) -> None:
+        # One attempt per app, inside the shared poll batch. Do not depend on
+        # the browser that observed the outage remaining open to retry it.
+        if (self.discovery_available or time.monotonic() < self._next_discovery
+                or not any(pair and not pair.ip.is_loopback for pair in self.targets.values())):
+            return
+        self._next_discovery = time.monotonic() + REDISCOVERY_INTERVAL
+        discovery = self._discovery
+        inventory = await asyncio.to_thread(fleet.get_fleet_status, wol_allowlist=())
+        if inventory["tailnet"] != "unavailable" and not inventory.get("helpers_pending"):
+            await self.attach(inventory["devices"], discovery=discovery)
+
     async def attach(self, devices: list[dict[str, Any]], *, discovery_available: bool = True,
                      discovery: object | None = None) -> dict[str, Any]:
         """Attach readings and return the fleet's recovery metadata."""
-        if discovery is None:
-            discovery = self.begin_discovery()
         for device in devices:
             device.pop("helper", None)
-        if discovery is not self._discovery:
+        if discovery is not None and discovery is not self._discovery:
             return {"helpers_pending": True}
-        if discovery_available != self.discovery_available:
-            self.discovery_available = discovery_available
+        # Also invalidate a background lookup started during this request.
+        discovery = self.begin_discovery()
+        if not discovery_available and self.discovery_available:
+            self.discovery_available = False
+            self._next_discovery = time.monotonic() + REDISCOVERY_INTERVAL
             self.next_poll = 0
-            if not discovery_available:
-                for key, pair in self.targets.items():
-                    if pair and not pair.ip.is_loopback:
-                        self.samples[key] = {**self.samples[key], "state": "offline"}
+            for key, pair in self.targets.items():
+                if pair and not pair.ip.is_loopback:
+                    self.samples[key] = {**self.samples[key], "state": "offline"}
         try:
             async with asyncio.timeout(ATTACH_TIMEOUT), self._config_lock:
                 entries, generation = await self._read(for_attachment=True)
                 # Another discovery may have started while waiting for the lock or disk.
                 if generation is not None and discovery is self._discovery:
+                    if discovery_available and not self.discovery_available:
+                        self.discovery_available = True
+                        self.next_poll = 0
                     return self._attach(devices, entries)
         except TimeoutError:
             pass
@@ -237,17 +257,32 @@ class HelperStats:
         return {"helpers_pending": True}
 
     async def _read(self, *, for_attachment: bool = False) -> tuple[dict[str, Pair | None], Generation | None]:
-        # A timeout leaves one unconsumed read. Inventory may use its result
-        # while the file is unchanged. Dispatch always starts a fresh read.
+        # Dispatch never waits for or consumes background display work.
+        if not for_attachment:
+            result = await asyncio.to_thread(self._load)
+            # A later successful read takes precedence over a deferred check.
+            if (result[1] is not None and self._reading and self._reading.done()
+                    and not self._reading.cancelled() and self._reading.result() != result):
+                self._reading = None
+                if self._validation:
+                    self._validation.cancel()
+                    await asyncio.gather(self._validation, return_exceptions=True)
+                    self._validation = None
+            return result
+        # A timeout can interrupt either step. Reuse the same validation
+        # until it finishes, even when stat itself exceeds ATTACH_TIMEOUT.
         if self._reading is not None and not self._reading.cancelled():
             entries, generation = await asyncio.shield(self._reading)
-            self._reading = None
-            if for_attachment and generation is not None:
+            if generation is not None:
+                if self._validation is None or self._validation.cancelled():
+                    self._validation = asyncio.create_task(asyncio.to_thread(_generation))
                 try:
-                    if generation == await asyncio.to_thread(_generation):
-                        return entries, generation
+                    current = await asyncio.shield(self._validation)
                 except (OSError, RuntimeError):
-                    return {}, None
+                    current = None
+                self._validation = self._reading = None
+                if generation == current:
+                    return entries, generation
         self._reading = asyncio.create_task(asyncio.to_thread(self._load))
         result = await asyncio.shield(self._reading)
         self._reading = None
@@ -313,7 +348,10 @@ class HelperStats:
         path = devices_path()
         if self.public_roots and not path.is_file():
             return {}
-        config = read_devices(path).get("helpers")
+        try:
+            config = read_devices(path).get("helpers")
+        except (FileNotFoundError, NotADirectoryError):
+            return {}
         if not isinstance(config, dict) or not config:
             return {}
         roots = [root.resolve() for root in self.public_roots]
@@ -359,6 +397,12 @@ class HelperStats:
             return None, None, None
         return generation, initial, ownership
 
+    def _new_series(self) -> str:
+        # Order generations within this server lifetime, independent of
+        # device clocks, request start times and private pairing material.
+        self._sequence += 1
+        return f"{self._epoch}:{self._sequence}"
+
     def _apply(self, entries: dict[str, Pair | None]) -> None:
         targets = {}
         for device_id, keys in self.names.items():
@@ -376,7 +420,7 @@ class HelperStats:
             # derive it from the pairing token or address.
             self.samples = {
                 key: self.samples[key] if key in self.targets and self.targets[key] == pair
-                else {"state": "pending", "series": uuid4().hex}
+                else {"state": "pending", "series": self._new_series()}
                 for key, pair in targets.items()
             }
             self.targets = targets
@@ -434,6 +478,7 @@ class HelperStats:
                 writer.close()
 
     async def _poll_once(self) -> None:
+        await self._rediscover()
         await self._refresh()
         if not self.targets or time.monotonic() < self.next_poll:
             return
@@ -471,7 +516,7 @@ class HelperStats:
                         sample["state"] = "live"
                         # A clock rollback invalidates the old ordering only
                         # once we have a current reading to replace it.
-                        sample["series"] = uuid4().hex if clock_rollback else previous["series"]
+                        sample["series"] = self._new_series() if clock_rollback else previous["series"]
                 except (h11.ProtocolError, OSError, TimeoutError, ValueError, RecursionError):
                     sample = {**previous, "state": "offline"}
                 # A replacement pairing or discovery loss invalidates in-flight results.
@@ -501,6 +546,7 @@ class HelperStats:
         if self._batch and not self._batch.done():
             self._batch.cancel()
             await asyncio.gather(self._batch, return_exceptions=True)
-        if self._reading and not self._reading.done():
-            self._reading.cancel()
-            await asyncio.gather(self._reading, return_exceptions=True)
+        for task in (self._reading, self._validation):
+            if task:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)

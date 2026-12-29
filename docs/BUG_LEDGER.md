@@ -1,5 +1,19 @@
 # Bug ledger
 
+## 2026-12-28 · CC-382 · Live stats review round 8
+
+Local fixes for draft PR #30 on `cc7-nodehq-live-stats-helper`.
+
+| Symptom | Cause and fix | Regression |
+| --- | --- | --- |
+| One browser could leave every other browser offline after it closed | Only the browser that saw the outage retried discovery. The server now retries for paired remote targets during the shared poll, at most once every five seconds. A newer inventory supersedes a late lookup. | `tests/test_remote_helper.py::test_poll_recovers_discovery_after_other_browser_closes`, `tests/test_remote_helper.py::test_late_poll_discovery_cannot_restore_removed_peer` |
+| Removed helpers stayed on screen when inventory took longer than a poll interval | A new poll started before the previous reload finished. Apply all changes in the poll, clear removed readings and await one shared reload that owns recovery. | `tests/helper-stats.test.mjs::slowRemoval`, `tests/helper-stats.test.mjs::joinRecovery` |
+| A replacement could display the previous pairing's readings | Request start time overruled a later pairing decision. The server numbers series within each server lifetime. Only compare timestamps and request order within the same series. | `tests/test_remote_helper.py::test_series_order_survives_replacement_during_outage`, `tests/helper-stats.test.mjs::replacementOrder` |
+| Cards never initialized when file metadata took 300 ms | Each 250 ms timeout lost the validation step. Keep that step until it completes. Dispatch reads independently and invalidates obsolete display work. | `tests/test_remote_helper.py::test_attachment_retains_slow_metadata_validation`, `tests/test_remote_helper.py::test_completed_validation_cannot_reverse_poll_removal` |
+| One failed read hid LAN helpers until the file changed | The cache saved the fallback empty inventory. Cache successful reads only and mark incomplete inventories for retry even when Tailscale is available. | `tests/test_remote_helper.py::test_lan_inventory_retries_same_file_after_read_failure` |
+| Recovery collapsed Other Tailnet Nodes and hid the focused card | The hash had already been handled and the redraw used the saved preference. Keep the temporary expansion, keyboard focus and visible outline without changing that preference. | `tests/helper-stats.test.mjs::retryDeepLink` |
+| A stalled fleet response stopped retries | No deadline covered the whole request. Abort after 12 seconds, including body consumption, then continue the capped backoff. | `tests/helper-stats.test.mjs::stalledRetry` |
+
 ## 2026-12-28 · CC-382 · Live stats review round 7
 
 Local fixes for draft PR #30 on `cc7-nodehq-live-stats-helper`.
@@ -95,6 +109,8 @@ Local fixes on `cc7-nodehq-live-stats-helper`. No pull request opened.
 
 ## Lessons learned
 
+- Exercise shared recovery after the browser that saw the failure closes. Also test a second failure while recovery is in progress.
+- Order replacements at the server. A request's start time cannot establish which pairing it observed.
 - Test incomplete inventories on first load, during the outage and after recovery. Verify which device owns each pairing at every step.
 - Separate reuse for display from authorization. Check that both slow reads and obsolete results have a defined outcome.
 - Check request order at every shared state change, including error banners and connection indicators.

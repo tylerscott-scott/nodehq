@@ -15,11 +15,8 @@ logger = logging.getLogger(__name__)
 
 @lru_cache(maxsize=1)
 def _read_devices(path: Path, identity: tuple[int, int, int]) -> dict[str, Any]:
-    try:
-        return read_devices(path)
-    except (OSError, ValueError, RecursionError):
-        logger.warning("Invalid devices.local.json configuration; expected a JSON object")
-        return {}
+    # Exceptions must leave the cache empty so this same file can be retried.
+    return read_devices(path)
 
 
 def read_devices(path: Path) -> dict[str, Any]:
@@ -27,23 +24,21 @@ def read_devices(path: Path) -> dict[str, Any]:
     def nonblocking(name: str, flags: int) -> int:
         return os.open(name, flags | getattr(os, "O_NONBLOCK", 0))
 
-    try:
-        with open(path, encoding="utf-8", opener=nonblocking) as source:
-            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
-                return {}
-            data = json.load(source)
-        if not isinstance(data, dict):
-            raise ValueError
-        return data
-    except (FileNotFoundError, NotADirectoryError):
-        return {}
+    with open(path, encoding="utf-8", opener=nonblocking) as source:
+        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+            return {}
+        data = json.load(source)
+    if not isinstance(data, dict):
+        raise ValueError
+    return data
 
 
 def devices_path() -> Path:
     return Path(os.getenv("NODEHQ_DEVICES_FILE", "").strip() or "devices.local.json").absolute()
 
 
-def local_devices() -> dict[str, Any]:
+def device_inventory() -> dict[str, Any] | None:
+    """An absent file is empty. A failed read leaves the inventory unknown."""
     path = devices_path()
     try:
         info = path.stat()
@@ -51,8 +46,16 @@ def local_devices() -> dict[str, Any]:
         return {}
     except OSError:
         logger.warning("Cannot read devices.local.json configuration")
-        return {}
-    return _read_devices(path, (info.st_ino, info.st_mtime_ns, info.st_size))
+        return None
+    try:
+        return _read_devices(path, (info.st_ino, info.st_mtime_ns, info.st_size))
+    except (OSError, ValueError, RecursionError):
+        logger.warning("Invalid devices.local.json configuration; expected a JSON object")
+        return None
+
+
+def local_devices() -> dict[str, Any]:
+    return device_inventory() or {}
 
 
 def load_wol_allowlist() -> dict[str, str]:

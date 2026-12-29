@@ -1,9 +1,7 @@
 # CC-382 · Live stats helper
 
-Round 7 fixes eight issues from draft PR #30. Only the current discovery request can update the inventory. A completed config read can initialize cards after a timeout if the file generation still matches. Dispatch still reads the pairing independently. LAN placeholders cannot claim a retained pairing twice.
+Round 8 fixes seven issues from draft PR #30. The dashboard retries discovery while remote cards poll, orders pairing changes and keeps slow file validation separate from dispatch authorization. Failed device reads leave the inventory pending. Live shares recovery requests, bounds the whole response and preserves deep-link focus. Explicit key provisioning and read-only serving are unchanged. See the [regression ledger](docs/BUG_LEDGER.md).
 
-Live retries discovery even on first load, keeps previously paired cards offline without actions, rejects retired series and restores keyboard focus. The polling path supports browsers without `Object.hasOwn`. Provisioning and serving are unchanged. See the [regression ledger](docs/BUG_LEDGER.md).
+Targeted checks passed 224 Python cases and 24 Node cases. Isolated headless Chrome with synthetic data verified deep-link recovery at 390, 768, 1024, 1280 and 1440 px. Axe-core found no fleet-grid violations. A 6.1-second unpair reload completed after one poll and one inventory request.
 
-Targeted checks passed 214 Python cases and 17 Node cases. Isolated headless Chrome checks with synthetic data covered focus, offline readings and axe-core on the fleet grid at five widths. The narrowest used a 390 px frame.
-
-The commit is local. Next, run the full gate on the box, including the extended Playwright recovery test. Native Safari, assistive technology, Windows and a disposable tailnet remain unverified.
+This commit is local. The full gate and Playwright remain for the box. Native Safari, assistive technology, Windows and a disposable tailnet remain unverified.

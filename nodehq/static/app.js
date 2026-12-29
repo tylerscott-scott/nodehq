@@ -363,6 +363,7 @@ function deviceHashSlugs(device) {
 }
 
 let lastFocusedDeviceHash = null;
+let otherNodesOpen;
 
 function focusDeviceFromHash() {
   const match = /^#device=([^&]*)$/.exec(location.hash);
@@ -378,6 +379,7 @@ function focusDeviceFromHash() {
   if (!card) return;
   const hiddenGroup = card.closest(".other-grid");
   if (hiddenGroup?.hidden) {
+    otherNodesOpen = true; // Keep this deep link open without changing the saved preference.
     hiddenGroup.hidden = false;
     const toggle = document.getElementById("other-nodes-toggle");
     toggle?.setAttribute("aria-expanded", "true");
@@ -404,6 +406,7 @@ function fleetFocus(grid) {
     if (!card) return;
     if (action) card.querySelector(action)?.focus({preventScroll: true});
     else if (active.dataset.deviceId) {
+      if (active.classList.contains("device-deeplink")) card.classList.add("device-deeplink");
       card.tabIndex = -1;
       card.focus({preventScroll: true});
     }
@@ -451,7 +454,7 @@ function renderFleet(data, started) {
 
   let html = primary.map(paint).join("");
   if (other.length) {
-    const open = localStorage.getItem("nodehq-other-open") === "1";
+    const open = otherNodesOpen ?? (localStorage.getItem("nodehq-other-open") === "1");
     html += '<section class="other-nodes' + (open ? " open" : "") + '" id="other-nodes">' +
       '<button type="button" class="other-toggle glass-pill" id="other-nodes-toggle" aria-expanded="' + (open ? "true" : "false") + '">Other Tailnet Nodes <span>' + other.length + "</span></button>" +
       '<div class="other-grid"' + (open ? "" : " hidden") + ">" + other.map(paint).join("") + "</div></section>";
@@ -461,7 +464,7 @@ function renderFleet(data, started) {
   }
   const restoreFocus = fleetFocus(grid);
   grid.innerHTML = html;
-  watchHelpers(grid, data, fetchFleet, started);
+  watchHelpers(grid, data, recoverFleet, started);
   restoreFocus?.();
   grid.querySelectorAll("[data-copy-ssh]").forEach((btn) => {
     btn.addEventListener("click", () => copySSH(findFleetDevice(btn.dataset.copySsh)));
@@ -502,30 +505,52 @@ function renderFleet(data, started) {
   const toggle = qs("other-nodes-toggle");
   if (toggle) {
     toggle.addEventListener("click", () => {
-      const open = localStorage.getItem("nodehq-other-open") === "1";
-      localStorage.setItem("nodehq-other-open", open ? "0" : "1");
+      otherNodesOpen = toggle.getAttribute("aria-expanded") !== "true";
+      localStorage.setItem("nodehq-other-open", otherNodesOpen ? "1" : "0");
       renderFleet(lastFleet);
     });
   }
 }
 
-let latestFleetRequest;
+let fleetRequest;
 let fleetRetry;
 let retryDelay = 0;
 function retryFleet() {
   retryDelay = retryDelay ? Math.min(30000, retryDelay * 2) : 5000;
-  fleetRetry = setTimeout(() => document.hidden ? retryFleet() : fetchFleet(), retryDelay);
+  fleetRetry = setTimeout(() => document.hidden ? retryFleet() : recoverFleet(), retryDelay);
 }
 
-async function fetchFleet() {
+function recoverFleet() {
+  if (!fleetRequest) return fetchFleet(true);
+  fleetRequest.recovering = true;
+  return fleetRequest.promise;
+}
+
+function fetchFleet(recovering = false) {
   clearTimeout(fleetRetry);
+  fleetRequest?.controller.abort();
+  const request = {controller: new AbortController(), recovering: recovering || fleetRequest?.recovering};
+  fleetRequest = request;
+  request.promise = loadFleet(request).finally(() => {
+    if (fleetRequest === request) fleetRequest = null;
+  });
+  return request.promise;
+}
+
+async function loadFleet(request) {
   const started = startStatsRequest();
-  latestFleetRequest = started;
-  const isCurrent = () => started === latestFleetRequest;
+  const isCurrent = () => request === fleetRequest;
+  const {signal} = request.controller;
+  const deadline = setTimeout(() => request.controller.abort(), 12000);
+  // Bound body consumption too, even if the reader ignores cancellation.
+  const cancelled = new Promise((_, reject) => {
+    signal.addEventListener("abort", () => reject(signal.reason), {once: true});
+  });
   try {
-    const res = await apiFetch(apiUrl("/api/fleet"), undefined, isCurrent);
+    const response = apiFetch(apiUrl("/api/fleet"), {signal}, () => isCurrent() && !signal.aborted);
+    const res = await Promise.race([response, cancelled]);
     if (res.ok) {
-      const fleet = await res.json();
+      const fleet = await Promise.race([res.json(), cancelled]);
       if (!isCurrent()) return;
       if (fleet.mode === "live" && lastFleet?.mode === "live") retainOfflineCards(fleet, lastFleet);
       if (fleet.helpers_pending || fleet.discovery_pending) retryFleet();
@@ -533,13 +558,18 @@ async function fetchFleet() {
       renderFleet(fleet, started);
       return;
     }
-    if (isCurrent() && (res.status === 401 || res.status === 403)) retryDelay = 0;
+    if (isCurrent() && (res.status === 401 || res.status === 403)) {
+      retryDelay = 0;
+      request.recovering = false;
+    }
   } catch {
     if (!isCurrent()) return;
     if (!requestErrors.has("/api/fleet")) setRequestError("/api/fleet", "Invalid fleet response. Reload to reconnect.");
+  } finally {
+    clearTimeout(deadline);
   }
   if (!isCurrent()) return;
-  if (retryDelay) return retryFleet();
+  if (request.recovering || retryDelay) return retryFleet();
   renderFleet({devices: [], notice: "Fleet data unavailable."});
   qs("side-tailnet-meta").textContent = "Disconnected";
 }

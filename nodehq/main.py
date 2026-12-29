@@ -406,7 +406,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             windows_hostname=app.state.settings.windows_agent_hostname,
             wol_allowlist=cfg.wol_allowlist,
         )
-        if discovery is not None:
+        if discovery is not None and not fleet.get("helpers_pending"):
             fleet.update(await helpers.attach(
                 fleet["devices"], discovery_available=fleet.get("tailnet") != "unavailable",
                 discovery=discovery,

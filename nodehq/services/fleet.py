@@ -7,7 +7,7 @@ import re
 import time
 from typing import Any
 
-from nodehq.devices import load_wol_allowlist, local_devices as _local_config
+from nodehq.devices import device_inventory, load_wol_allowlist, local_devices as _local_config
 from nodehq.services.tailscale import read_status
 from nodehq.services.windows_telemetry import get_windows_telemetry
 
@@ -62,9 +62,9 @@ def _primary_markers() -> tuple[str, ...]:
     return tuple(str(m).strip().lower() for m in markers if str(m).strip())
 
 
-def _lan_devices() -> list[dict[str, Any]]:
+def _lan_devices(config: dict[str, Any] | None) -> list[dict[str, Any]]:
     """Optional non-Tailscale LAN devices to show as 'Not joined' until a matching host joins."""
-    raw = _local_config().get("lan_devices")
+    raw = (config or {}).get("lan_devices")
     if not isinstance(raw, list):
         return []
     out: list[dict[str, Any]] = []
@@ -389,7 +389,8 @@ def parse_tailscale_status(
     """
     t = now if now is not None else time.time()
     devices: list[dict[str, Any]] = []
-    lan_devices = _lan_devices()
+    config = device_inventory()
+    lan_devices = _lan_devices(config)
     linked_lan: set[str] = set()
 
     def _entry_to_device(node: dict[str, Any], is_self: bool) -> dict[str, Any]:
@@ -475,6 +476,7 @@ def parse_tailscale_status(
 
     return {
         "mode": "live",
+        **({"helpers_pending": True} if config is None else {}),
         "tailnet": magic_suffix or "local-tailnet",
         "notice": "" if peers else "No peers found. Check that your other devices have joined this tailnet.",
         "updated_at": round(t, 2),
@@ -496,11 +498,13 @@ def get_fleet_status(
         return parse_tailscale_status(status, wol_allowlist=wol_allowlist)
 
     # Live mode never falls back to simulated demo devices.
-    devices = [_lan_placeholder(lan, demo=False) for lan in _lan_devices()]
+    config = device_inventory()
+    devices = [_lan_placeholder(lan, demo=False) for lan in _lan_devices(config)]
     _apply_live_wol(devices, wol_allowlist)
     assign_tiers(devices, demo=False)
     return {
         "mode": "live",
+        **({"helpers_pending": True} if config is None else {}),
         "tailnet": "unavailable",
         "updated_at": round(time.time(), 2),
         "notice": "Tailscale unavailable on this host — no live fleet data",

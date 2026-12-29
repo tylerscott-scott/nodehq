@@ -76,25 +76,27 @@ function remember(device, started) {
   }
   if (previous?.helper === helper) return; // Local redraw.
   const sameSeries = previous && previous.helper.series === helper.series;
-  // A later-started request may still carry a snapshot from before re-pairing.
-  // Retire the old series for as long as this card remains paired.
+  // The server assigns generations when it observes a replacement. Neither
+  // the browser's request order nor the two devices' clocks can order them.
+  const [epoch, generation = 0] = (helper.series || "").split(":");
   const retired = previous?.retired ?? new Set();
-  if (retired.has(helper.series)) {
+  if (retired.has(epoch) || (previous?.epoch === epoch && Number(generation) < previous.generation)) {
     device.helper = previous.helper;
     return;
   }
+  if (previous?.epoch && previous.epoch !== epoch) retired.add(previous.epoch);
   const repeat = sameSeries && previous.helper.timestamp === helper.timestamp;
   // A pending response may have been captured before the first successful poll.
   const newer = sameSeries && helper.timestamp > (previous.helper.timestamp ?? 0);
   const older = sameSeries && (helper.timestamp ?? 0) < previous.helper.timestamp;
-  if (older || (!newer && previous?.order > started.order)) {
+  if (older || (sameSeries && !newer && previous.order > started.order)) {
     device.helper = previous.helper;
     if (!repeat) return;
   }
-  if (previous && !sameSeries && previous.helper.series) retired.add(previous.helper.series);
   const ms = helper.state === "live" ? helper.fresh_ms ?? 0 : Infinity;
   observations.set(id, {
-    helper: device.helper, retired, order: Math.max(started.order, previous?.order ?? 0),
+    helper: device.helper, epoch, generation: Number(generation), retired,
+    order: sameSeries ? Math.max(started.order, previous.order) : started.order,
     mono: Math.min(started.mono + ms, repeat ? previous.mono : Infinity),
     wall: Math.min(started.wall + ms, repeat ? previous.wall : Infinity),
   });
@@ -156,6 +158,7 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
   }, {once: true});
 
   async function update() {
+    let reloading = false;
     try {
       if (document.hidden || !grid.getClientRects().length) return;
       request = new AbortController();
@@ -176,14 +179,21 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
       for (const card of cards) {
         const {block, device} = card;
         if (device.retained) continue;
-        if (samples && !Object.prototype.hasOwnProperty.call(samples, device.id)) return reloadFleet();
-        device.helper = samples?.[device.id] ?? {...device.helper, state: "offline"};
-        remember(device, started);
+        if (samples && !Object.prototype.hasOwnProperty.call(samples, device.id)) {
+          observations.delete(device.id);
+          device.helper = {state: "offline"};
+          reloading = true;
+        } else {
+          device.helper = samples?.[device.id] ?? {...device.helper, state: "offline"};
+          remember(device, started);
+        }
         block.querySelector(".helper-values").innerHTML = rows(device.helper);
         showStatus(card);
       }
+      // Finish applying replacements, then hand retries to one inventory request.
+      if (reloading) await reloadFleet();
     } finally {
-      if (!signal.aborted) timer = setTimeout(update, 5000);
+      if (!signal.aborted && !reloading) timer = setTimeout(update, 5000);
     }
   }
   const refreshStatus = () => cards.forEach(showStatus);
