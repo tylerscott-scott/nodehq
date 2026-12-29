@@ -383,6 +383,12 @@ export async function verifyHelperCards(browser, url, screenshot, checkWidth) {
         const response = await fetch(path, options);
         if (!String(path).startsWith("/api/fleet?")) return response;
         const fleet = await response.json();
+        if (window.configRetry != null) {
+          fleet.helpers_pending = ++window.configRetry < 3;
+          if (fleet.helpers_pending) delete fleet.devices[1].helper;
+          fleet.devices[1].name = "Peer " + window.configRetry;
+          return Response.json(fleet);
+        }
         // Continue the newer clock used by the helper polls above.
         Object.assign(fleet.devices[1].helper, {timestamp: Date.now() / 1000 + 37, fresh_ms: 500, cpu_pct: 43});
         await new Promise(resolve => { window.releaseFleet = resolve; });
@@ -395,6 +401,19 @@ export async function verifyHelperCards(browser, url, screenshot, checkWidth) {
     await page.evaluate(() => window.releaseFleet());
     await page.waitForSelector('meter[aria-label="CPU usage"][value="43"]', {timeout: 2000});
     assert.equal(await page.textContent(".helper-note"), "Stale", "Fleet refresh reset the deadline");
+
+    // A config timeout refreshes the entire fleet. Keep focus on the host
+    // action while its neighbor is pending and through the recovery render.
+    await page.evaluate(() => { window.configRetry = 0; });
+    await page.click("#refresh-btn");
+    await page.getByRole("heading", {name: "Peer 1"}).waitFor();
+    const options = page.locator(".hw-live [data-menu-device]").first();
+    await options.focus();
+    for (const [delay, name] of [[5100, "Peer 2"], [10100, "Peer 3"]]) {
+      await page.clock.fastForward(delay);
+      await page.getByRole("heading", {name}).waitFor({timeout: 2000});
+      assert.ok(await options.evaluate(button => button === document.activeElement), "Lost focus at " + width);
+    }
     await page.close();
     console.log("Mixed cards, timed-out poll, recovery and delayed responses passed at " + width + "px.");
   }

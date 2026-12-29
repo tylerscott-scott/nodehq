@@ -197,13 +197,26 @@ class HelperStats:
         self.targets: dict[str, Pair | None] = {}
         self.samples: dict[str, dict[str, Any]] = {}
         self.discovery_available = True
+        self._discovery = object()
         self._config_lock = asyncio.Lock()
         self._reading: asyncio.Task[tuple[dict[str, Pair | None], Generation | None]] | None = None
         self._batch: asyncio.Task[None] | None = None
         self.next_poll = 0.0
 
-    async def attach(self, devices: list[dict[str, Any]], *, discovery_available: bool = True) -> bool:
-        """Return whether the pairing configuration was conclusively read."""
+    def begin_discovery(self) -> object:
+        """Reserve the inventory update before starting the blocking status lookup."""
+        self._discovery = object()
+        return self._discovery
+
+    async def attach(self, devices: list[dict[str, Any]], *, discovery_available: bool = True,
+                     discovery: object | None = None) -> dict[str, Any]:
+        """Attach readings and return the fleet's recovery metadata."""
+        if discovery is None:
+            discovery = self.begin_discovery()
+        for device in devices:
+            device.pop("helper", None)
+        if discovery is not self._discovery:
+            return {"helpers_pending": True}
         if discovery_available != self.discovery_available:
             self.discovery_available = discovery_available
             self.next_poll = 0
@@ -213,25 +226,32 @@ class HelperStats:
                         self.samples[key] = {**self.samples[key], "state": "offline"}
         try:
             async with asyncio.timeout(ATTACH_TIMEOUT), self._config_lock:
-                entries, generation = await self._read()
-                if generation is not None:
-                    self._attach(devices, entries, discovery_available)
-                    return True
+                entries, generation = await self._read(for_attachment=True)
+                # Another discovery may have started while waiting for the lock or disk.
+                if generation is not None and discovery is self._discovery:
+                    return self._attach(devices, entries)
         except TimeoutError:
             pass
         # An inconclusive read affects this response only. It cannot unpair
         # devices or authorize a poll, which always reads the config again.
-        for device in devices:
-            device.pop("helper", None)
-        return False
+        return {"helpers_pending": True}
 
-    async def _read(self) -> tuple[dict[str, Pair | None], Generation | None]:
-        # Cancellation cannot stop filesystem calls. Keep at most one in flight,
-        # and never authorize a new request from a previous timed-out read.
-        if self._reading and not self._reading.done():
-            await asyncio.shield(self._reading)
+    async def _read(self, *, for_attachment: bool = False) -> tuple[dict[str, Pair | None], Generation | None]:
+        # A timeout leaves one unconsumed read. Inventory may use its result
+        # while the file is unchanged. Dispatch always starts a fresh read.
+        if self._reading is not None and not self._reading.cancelled():
+            entries, generation = await asyncio.shield(self._reading)
+            self._reading = None
+            if for_attachment and generation is not None:
+                try:
+                    if generation == await asyncio.to_thread(_generation):
+                        return entries, generation
+                except (OSError, RuntimeError):
+                    return {}, None
         self._reading = asyncio.create_task(asyncio.to_thread(self._load))
-        return await asyncio.shield(self._reading)
+        result = await asyncio.shield(self._reading)
+        self._reading = None
+        return result
 
     def _load(self) -> tuple[dict[str, Pair | None], Generation | None]:
         try:
@@ -243,8 +263,7 @@ class HelperStats:
             pass
         return {}, None
 
-    def _attach(self, devices: list[dict[str, Any]], entries: dict[str, Pair | None],
-                discovery_available: bool) -> None:
+    def _attach(self, devices: list[dict[str, Any]], entries: dict[str, Pair | None]) -> dict[str, Any]:
         ids: dict[str, list[str]] = defaultdict(list)
         lan_ids: dict[str, list[str]] = defaultdict(list)
         hosts: dict[str, list[str]] = defaultdict(list)
@@ -262,26 +281,33 @@ class HelperStats:
                 hosts[name].append(device_id)
             names[device_id] = (key, lan, host, short)
 
-        # A device ID reserves its key even if another device uses it as a
-        # hostname. Never choose between two cards at the same priority.
+        # During an outage a LAN placeholder may be an alias of an already
+        # paired device. Reserve those keys before assigning fallback owners.
+        retained = {} if self.discovery_available else {
+            key: self.names[key] for key in self.targets if key not in names
+        }
+        reserved = {alias for aliases in retained.values() for alias in aliases}
         owners = hosts | lan_ids | ids
-        current = {
-            device_id: tuple(k for k in keys if k and owners[k] == [device_id])
+        self.names = retained | {
+            device_id: tuple(k for k in keys if k and k not in reserved and owners[k] == [device_id])
             for device_id, keys in names.items() if len(ids[device_id.lower()]) == 1
         }
-        # An outage can leave only LAN placeholders. Keep missing pairings
-        # subject to config changes until a complete inventory replaces them.
-        if not discovery_available:
-            for key in self.targets:
-                if key not in names:
-                    current[key] = self.names[key]
-        self.names = current
         self._apply(entries)
         for device in devices:
             if device["id"] in self.targets:
                 device["helper"] = self.snapshot(device["id"])
-            else:
-                device.pop("helper", None)
+        if self.discovery_available:
+            return {}
+        # Keep the fallback fleet authoritative for actions. Only previously
+        # discovered, still paired IDs can carry a read-only observation.
+        resolved = {self.targets.get(key) for key in names}
+        return {
+            "discovery_pending": any(pair and (not pair.ip.is_loopback or pair not in resolved)
+                                     for pair in entries.values()),
+            "retained_helpers": {
+                key: {**self.samples[key], "state": "offline"} for key in retained if key in self.targets
+            },
+        }
 
     def _config(self) -> dict[str, Pair | None]:
         path = devices_path()

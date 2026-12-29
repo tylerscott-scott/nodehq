@@ -1,5 +1,20 @@
 # Bug ledger
 
+## 2026-12-28 · CC-382 · Live stats review round 7
+
+Local fixes for draft PR #30 on `cc7-nodehq-live-stats-helper`.
+
+| Symptom | Cause and fix | Regression |
+| --- | --- | --- |
+| A late outage or empty inventory stopped remote polling | Discovery results took effect in completion order. Reserve each live request before lookup and check it again after reading config. | `tests/test_remote_helper.py::test_superseded_discovery_cannot_suspend_or_unpair`, `tests/test_remote_helper.py::test_discovery_superseded_during_config_read` |
+| Config reads over 250 ms never initialized Live | Each retry discarded completed work. Use an unchanged file generation for attachment only and read again for dispatch. | `tests/test_remote_helper.py::test_slow_attachment_consumes_only_current_generation`, `tests/test_remote_helper.py::test_completed_background_read_cannot_authorize_dispatch` |
+| Live stayed empty when first opened during discovery loss | Retries depended on a previous card. Signal unresolved helpers from the server and retry after 5, 10, 20 and then 30 seconds. | `tests/test_remote_helper.py::test_initial_outage_signals_only_configured_helpers`, `tests/helper-stats.test.mjs::initialDiscovery` |
+| Discovery loss hid paired readings | The client treated the fallback list as complete. Keep still-paired devices visible offline without actions and clear old values on replacement or removal. | `tests/test_remote_helper.py::test_discovery_outage_preserves_only_unchanged_pairings`, `tests/helper-stats.test.mjs::retryDiscovery` |
+| One loopback pairing triggered two polls | Retained devices and LAN placeholders claimed the same key independently. Reserve the established owner's aliases before matching placeholders. | `tests/test_remote_helper.py::test_fallback_and_retained_device_share_one_pairing` |
+| A delayed fleet restored another pairing's readings | Request order could overrule a replacement. Reject retired series while the device stays paired. | `tests/helper-stats.test.mjs::retiredSeries` |
+| Automatic fleet retries dropped keyboard focus | Replacing the grid removed the focused element. Restore the same device action or group toggle if still present. | `tests/helper-stats.test.mjs::retryFocus`, `tests/e2e/regressions.mjs::verifyHelperCards` |
+| Older Safari stalled on the first successful poll | The poll used `Object.hasOwn`. Call `Object.prototype.hasOwnProperty` with the response as receiver. | `tests/helper-stats.test.mjs::legacySelector` |
+
 ## 2026-12-28 · CC-382 · Live stats review round 6
 
 Local fixes on `cc7-nodehq-live-stats-helper`. No pull request opened.
@@ -80,6 +95,8 @@ Local fixes on `cc7-nodehq-live-stats-helper`. No pull request opened.
 
 ## Lessons learned
 
+- Test incomplete inventories on first load, during the outage and after recovery. Verify which device owns each pairing at every step.
+- Separate reuse for display from authorization. Check that both slow reads and obsolete results have a defined outcome.
 - Check request order at every shared state change, including error banners and connection indicators.
 - Cover the entire observation series in race tests, from the first pending response through recovery and replacement.
 - Count connection attempts separately from credential writes in authorization tests.

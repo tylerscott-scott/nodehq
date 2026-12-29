@@ -145,23 +145,86 @@ test("inconclusive config keeps offline values and retries until confirmed", asy
   assert.equal(timers.size, 0);
 });
 
-test("a paired fleet retries empty discovery until the peer returns", async function retryDiscovery(t) {
-  const {fetchFleet, requests, timers, cards, retry} = dashboard(t);
-  const peer = {id: "peer", helper: live(65, 101)};
-  async function respond(request, device) {
-    const fleet = device ? {devices: [device]} : {tailnet: "unavailable", devices: []};
+test("initial discovery retries only for configured helpers", async function initialDiscovery(t) {
+  const {fetchFleet, requests, timers, cards, retry, responses} = dashboard(t);
+  async function outage(request, discovery_pending) {
+    requests.shift().resolve(Response.json({mode: "live", tailnet: "unavailable", devices: [], discovery_pending}));
+    await request;
+  }
+  await outage(fetchFleet(), false);
+  assert.equal(timers.size, 0);
+  await outage(fetchFleet(), true);
+  for (const delay of [5000, 10000, 20000, 30000]) await outage(retry(delay), true);
+  const recovered = retry(30000);
+  responses.push({peer: live(81, 101)});
+  requests.shift().resolve(Response.json({mode: "live", devices: [{id: "peer", helper: {state: "pending"}}]}));
+  await recovered;
+  await setImmediate();
+  assert.match(cards[0].values.innerHTML, /81%/);
+  assert.ok([...timers].every(timer => timer.ms <= 20000));
+});
+
+test("a paired fleet keeps read-only values during discovery loss", async function retryDiscovery(t) {
+  const {fetchFleet, requests, timers, cards, grid, retry} = dashboard(t);
+  const peer = {id: "peer", name: "Peer", wol_eligible: true, status_label: "Direct", helper: live(65, 101)};
+  const offline = {...peer.helper, state: "offline"};
+  const outage = {tailnet: "unavailable", devices: [], discovery_pending: true, retained_helpers: {peer: offline}};
+  async function respond(request, fleet) {
     requests.shift().resolve(Response.json({mode: "live", ...fleet}));
     await request;
     await setImmediate();
   }
-  await respond(fetchFleet());
-  assert.equal(timers.size, 0); // No helper configured.
-  await respond(fetchFleet(), peer);
-  await respond(fetchFleet());
-  await respond(retry(5000));
-  await respond(retry(10000), {...peer, helper: {...peer.helper, state: "offline"}});
+  await respond(fetchFleet(), {devices: [peer]});
+  await respond(fetchFleet(), outage);
+  assert.match(grid.innerHTML, /Peer/);
+  assert.doesNotMatch(grid.innerHTML, /<button|Direct/);
   assert.equal(cards[0].note.textContent, "Helper offline");
   assert.match(cards[0].values.innerHTML, /65%/);
+  await respond(retry(5000), {tailnet: "unavailable", devices: [], helpers_pending: true});
+  assert.match(cards[0].values.innerHTML, /65%/);
+  await respond(retry(10000), {devices: [{...peer, helper: offline}]});
+  assert.equal(cards[0].note.textContent, "Helper offline");
+  assert.match(cards[0].values.innerHTML, /65%/);
+  assert.match(grid.innerHTML, /data-wol/);
+  await respond(fetchFleet(), {...outage, retained_helpers: {peer: {state: "offline", series: "replacement"}}});
+  assert.doesNotMatch(cards[0].values.innerHTML, /65%/);
+  await respond(retry(5000), {...outage, discovery_pending: false, retained_helpers: {}});
+  assert.equal(cards.length, 0);
+  assert.equal(timers.size, 0);
+});
+
+test("automatic fleet retries restore the same device action", async function retryFocus(t) {
+  const {fetchFleet, requests, grid, retry} = dashboard(t);
+  let buttons;
+  const query = grid.querySelectorAll.bind(grid);
+  grid.contains = element => !!buttons?.includes(element);
+  grid.querySelectorAll = selector => selector === "[data-device-id]" ? buttons.map(b => b.card) : query(selector);
+  Object.defineProperty(grid, "innerHTML", {set() {
+    if (grid.contains(document.activeElement)) document.activeElement = null;
+    buttons = ["other", "peer"].map(deviceId => {
+      const button = {
+        dataset: {jump: "files"},
+        closest: () => button.card,
+        matches: selector => selector === '[data-jump="files"]',
+        focus() { document.activeElement = this; },
+      };
+      button.card = {
+        dataset: {deviceId}, addEventListener() {},
+        querySelector: selector => button.matches(selector) ? button : null,
+      };
+      return button;
+    });
+  }});
+  async function respond(request, helpers_pending) {
+    requests.shift().resolve(Response.json({mode: "live", devices: [{id: "other"}, {id: "peer"}], helpers_pending}));
+    await request;
+  }
+  await respond(fetchFleet(), true);
+  buttons[1].focus();
+  await respond(retry(5000), true);
+  assert.equal(document.activeElement, buttons[1]);
+  await respond(retry(10000), false);
+  assert.equal(document.activeElement, buttons[1]);
 });
 
 for (const failure of ["http", "network"]) {
@@ -224,6 +287,25 @@ test("delayed fleet cannot undo a successful poll", async function newestObserva
   assert.match(cards[0].values.innerHTML, /7%/);
 });
 
+test("a later-started fleet cannot resurrect a replaced pairing", async function retiredSeries(t) {
+  const {cards, render, responses} = fixture(t);
+  const peer = helper => ({id: "peer", helper});
+  const old = live(11, 105);
+  const replacement = live(81, 101, "replacement");
+  responses.push({peer: replacement});
+  const polling = render([peer(old)]);
+  const started = startStatsRequest();
+  const delayed = peer({...old});
+  await polling;
+  assert.match(cards[0].values.innerHTML, /81%/);
+  await render([delayed], started);
+  assert.equal(delayed.helper.series, "replacement");
+  assert.match(cards[0].values.innerHTML, /81%/);
+  await render([peer(live(7, 98, "third"))]);
+  await render([peer({...old})]);
+  assert.match(cards[0].values.innerHTML, /7%/);
+});
+
 test("a late repeat keeps the earliest expiry across requests", async function overlappingExpiry(t) {
   const {cards, render, responses} = fixture(t);
   let wall = 100000;
@@ -268,10 +350,16 @@ for (const event of ["visibilitychange", "pageshow"]) {
   });
 }
 
-test("Live cards initialize without relational selectors", async function legacySelector(t) {
+test("Live cards poll without relational selectors or Object.hasOwn", async function legacySelector(t) {
   const {cards, render, responses} = fixture(t, {legacy: true});
   responses.push({peer: live(41, 100)});
-  await render([{id: "peer", name: "Peer", helper: {state: "pending"}}]);
+  const hasOwn = Object.hasOwn;
+  try {
+    Object.hasOwn = undefined;
+    await render([{id: "peer", name: "Peer", helper: {state: "pending"}}]);
+  } finally {
+    Object.hasOwn = hasOwn;
+  }
   assert.match(cards[0].values.innerHTML, /41%/);
 });
 

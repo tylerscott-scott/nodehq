@@ -76,6 +76,13 @@ function remember(device, started) {
   }
   if (previous?.helper === helper) return; // Local redraw.
   const sameSeries = previous && previous.helper.series === helper.series;
+  // A later-started request may still carry a snapshot from before re-pairing.
+  // Retire the old series for as long as this card remains paired.
+  const retired = previous?.retired ?? new Set();
+  if (retired.has(helper.series)) {
+    device.helper = previous.helper;
+    return;
+  }
   const repeat = sameSeries && previous.helper.timestamp === helper.timestamp;
   // A pending response may have been captured before the first successful poll.
   const newer = sameSeries && helper.timestamp > (previous.helper.timestamp ?? 0);
@@ -84,9 +91,10 @@ function remember(device, started) {
     device.helper = previous.helper;
     if (!repeat) return;
   }
+  if (previous && !sameSeries && previous.helper.series) retired.add(previous.helper.series);
   const ms = helper.state === "live" ? helper.fresh_ms ?? 0 : Infinity;
   observations.set(id, {
-    helper: device.helper, order: Math.max(started.order, previous?.order ?? 0),
+    helper: device.helper, retired, order: Math.max(started.order, previous?.order ?? 0),
     mono: Math.min(started.mono + ms, repeat ? previous.mono : Infinity),
     wall: Math.min(started.wall + ms, repeat ? previous.wall : Infinity),
   });
@@ -101,6 +109,7 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
   for (const device of devices.values()) {
     const incoming = device.helper;
     remember(device, started);
+    if (device.helper && (fleet.helpers_pending || device.retained)) device.helper.state = "offline";
     if (device.helper !== incoming) restored.add(device.id);
   }
   if (!grid.querySelector(".helper-stats")) return;
@@ -166,7 +175,8 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
       if (signal.aborted) return;
       for (const card of cards) {
         const {block, device} = card;
-        if (samples && !Object.hasOwn(samples, device.id)) return reloadFleet();
+        if (device.retained) continue;
+        if (samples && !Object.prototype.hasOwnProperty.call(samples, device.id)) return reloadFleet();
         device.helper = samples?.[device.id] ?? {...device.helper, state: "offline"};
         remember(device, started);
         block.querySelector(".helper-values").innerHTML = rows(device.helper);
@@ -180,5 +190,5 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
   document.addEventListener("visibilitychange", refreshStatus, {signal});
   window.addEventListener("pageshow", refreshStatus, {signal});
   refreshStatus();
-  if (!fleet.helpers_pending) update();
+  if (!fleet.helpers_pending && cards.some(({device}) => !device.retained)) update();
 }

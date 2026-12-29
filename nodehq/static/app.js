@@ -319,10 +319,11 @@ function liveCard(d, starred) {
     '<div><span>RAM</span><strong>' + escapeHtml(m.ram) + '</strong><i style="width:' + Math.min(100, m.ramN) + '%"></i></div>' +
     '<div><span>Storage</span><strong>' + escapeHtml(m.disk) + "</strong></div>" + network + ping;
   return (
-    '<article class="glass-card hw-card hw-live" data-device-id="' + escapeHtml(d.id) + '">' +
+    '<article class="glass-card hw-card hw-live" data-device-id="' + escapeHtml(d.id) + '"' +
+    (d.retained ? ' data-retained="true"' : "") + '>' +
     '<div class="hw-card-top">' +
     '<span class="hw-status-pill"><span class="status-dot ' + dotCls + '"></span><span>' + escapeHtml(d.status_label || d.status) + "</span></span>" +
-    '<span class="hw-top-actions">' + qrButton(d) + starButton(d, starred) + "</span>" +
+    (d.retained ? "" : '<span class="hw-top-actions">' + qrButton(d) + starButton(d, starred) + "</span>") +
     "</div>" +
     '<div class="hw-live-head">' +
     '<img class="hw-img hw-img-sm" src="' + escapeHtml(safeUrl(d.image, "/static/devices/mini-pc.png")) + '" alt="" />' +
@@ -333,7 +334,7 @@ function liveCard(d, starred) {
       ? '<div class="hw-metrics helper-baseline" aria-hidden="true">' + baseline + '</div>' +
         '<div class="hw-metrics helper-panel">' + helperStats(d.helper) + network + (d.latency_ms == null ? "" : ping) + '</div>'
       : '<div class="hw-metrics">' + baseline + '</div>') +
-    actionButtons(d) +
+    (d.retained ? "" : actionButtons(d)) +
     "</article>"
   );
 }
@@ -390,6 +391,25 @@ function focusDeviceFromHash() {
   lastFocusedDeviceHash = location.hash;
 }
 
+function fleetFocus(grid) {
+  const active = document.activeElement;
+  if (!active || !grid.contains(active)) return;
+  if (active.id === "other-nodes-toggle") return () => qs("other-nodes-toggle")?.focus({preventScroll: true});
+  const id = active.closest("[data-device-id]")?.dataset.deviceId;
+  if (!id) return;
+  const action = [".hw-qr", "[data-star]", "[data-menu-device]", "[data-copy-ssh]", "[data-wol]",
+    '[data-jump="terminal"]', '[data-jump="files"]'].find(selector => active.matches(selector));
+  return () => {
+    const card = [...grid.querySelectorAll("[data-device-id]")].find(el => el.dataset.deviceId === id);
+    if (!card) return;
+    if (action) card.querySelector(action)?.focus({preventScroll: true});
+    else if (active.dataset.deviceId) {
+      card.tabIndex = -1;
+      card.focus({preventScroll: true});
+    }
+  };
+}
+
 function renderFleet(data, started) {
   lastFleet = data;
   syncDemoUI();
@@ -417,7 +437,7 @@ function renderFleet(data, started) {
   });
 
   const stars = readStars();
-  const devices = [...(data.devices || [])];
+  const devices = (data.devices || []).filter(d => !d.retained || view === "live");
   const starred = (d) => stars.includes(d.id);
   const primary = devices.filter((d) => d.tier !== "other" || starred(d));
   const other = devices.filter((d) => d.tier === "other" && !starred(d));
@@ -439,14 +459,17 @@ function renderFleet(data, started) {
   if (!state.demo && (data.notice || !devices.length)) {
     html = '<p class="glass-card empty-state">' + escapeHtml(data.notice || "No devices found. Check Tailscale on this host.") + "</p>" + html;
   }
+  const restoreFocus = fleetFocus(grid);
   grid.innerHTML = html;
   watchHelpers(grid, data, fetchFleet, started);
+  restoreFocus?.();
   grid.querySelectorAll("[data-copy-ssh]").forEach((btn) => {
     btn.addEventListener("click", () => copySSH(findFleetDevice(btn.dataset.copySsh)));
   });
   focusDeviceFromHash();
 
   grid.querySelectorAll("[data-device-id]").forEach((card) => {
+    if (card.dataset.retained) return;
     card.addEventListener("click", (e) => {
       if (e.target.closest("button")) return;
       openDeviceMenu(card.dataset.deviceId);
@@ -504,18 +527,8 @@ async function fetchFleet() {
     if (res.ok) {
       const fleet = await res.json();
       if (!isCurrent()) return;
-      // A timed-out config read says nothing about removal. Keep only
-      // previously displayed values for the same devices until we know.
-      if (fleet.helpers_pending && lastFleet?.mode === "live") {
-        const previous = new Map(lastFleet.devices.map(d => [d.id, d.helper]));
-        for (const device of fleet.devices) {
-          const helper = previous.get(device.id);
-          if (helper) device.helper = {...helper, state: "offline"};
-        }
-      }
-      const lostDiscovery = fleet.tailnet === "unavailable" &&
-        (retryDelay || lastFleet?.devices.some(d => d.helper));
-      if (fleet.helpers_pending || lostDiscovery) retryFleet();
+      if (fleet.mode === "live" && lastFleet?.mode === "live") retainOfflineCards(fleet, lastFleet);
+      if (fleet.helpers_pending || fleet.discovery_pending) retryFleet();
       else retryDelay = 0;
       renderFleet(fleet, started);
       return;
@@ -529,6 +542,27 @@ async function fetchFleet() {
   if (retryDelay) return retryFleet();
   renderFleet({devices: [], notice: "Fleet data unavailable."});
   qs("side-tailnet-meta").textContent = "Disconnected";
+}
+
+function retainOfflineCards(fleet, previous) {
+  if (!fleet.helpers_pending && !fleet.retained_helpers) return;
+  const devices = new Map(fleet.devices.map(d => [d.id, d]));
+  const retained = new Map(Object.entries(fleet.retained_helpers || {}));
+  for (const {id, name, role, image, helper} of previous.devices) {
+    if (!helper) continue;
+    const current = devices.get(id);
+    if (current) {
+      if (fleet.helpers_pending) current.helper = {...helper, state: "offline"};
+    } else if (fleet.tailnet === "unavailable") {
+      // Only a config timeout permits carrying the old sample forward.
+      // Otherwise use the server's still-paired series, even after rotation.
+      const sample = fleet.helpers_pending ? helper : retained.get(id);
+      if (sample) fleet.devices.push({
+        id, name, role, image, retained: true, status: "offline", status_label: "Offline",
+        helper: {...sample, state: "offline"},
+      });
+    }
+  }
 }
 
 /* ---------- LOCAL AI DASHBOARD + RIGHT PANEL SPARKLINE + MODEL SWITCHER + THROUGHPUT TEST ---------- */
