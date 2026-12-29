@@ -1002,7 +1002,13 @@ function renderTopology(data) {
   const obstacles = drawMapLabels(svg, nodeMap, state.mapOverlay, width);
   placed.forEach((n) => obstacles.push({ kind: "circle", x: n.x, y: n.y, r: n.r + 6 }));
   const placedPills = [];
-  let pillsSvg = "";
+  const svgNS = "http://www.w3.org/2000/svg";
+  const svgEl = (tag, attrs) => {
+    const el = document.createElementNS(svgNS, tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+    return el;
+  };
+  const pillsFrag = document.createDocumentFragment();
   const hits = (rc) => {
     if (rc.x < 4 || rc.y < 4 || rc.x + rc.w > width - 4 || rc.y + rc.h > height - 4) return true;
     for (const o of obstacles) {
@@ -1042,16 +1048,53 @@ function renderTopology(data) {
     }
     placedPills.push(best.rc);
     const anchorX = best.anchor.x, anchorY = best.anchor.y;
-    pillsSvg +=
-      '<g class="const-pill" data-link-to="' + escapeHtml(link.to) + '">' +
-      (Math.abs(best.off) > 20 ? '<line x1="' + anchorX.toFixed(1) + '" y1="' + anchorY.toFixed(1) + '" x2="' + best.cxp.toFixed(1) + '" y2="' + best.cyp.toFixed(1) + '" stroke="' + stroke + '" stroke-opacity="0.35" stroke-width="1"/>' : "") +
-      '<circle class="const-pulse" cx="' + anchorX.toFixed(1) + '" cy="' + anchorY.toFixed(1) + '" r="4" fill="' + stroke + '"/>' +
-      '<rect class="const-pill-bg" x="' + best.rc.x.toFixed(1) + '" y="' + best.rc.y.toFixed(1) + '" width="' + w + '" height="' + h + '" rx="9.5" fill="' + pal.labelBg + '" stroke="' + stroke + '" stroke-opacity="0.55"/>' +
-      '<text class="const-pill-text" x="' + best.cxp.toFixed(1) + '" y="' + (best.cyp + 3.6).toFixed(1) + '" text-anchor="middle" fill="' + pal.labelText + '" font-size="10.5" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, ui-sans-serif, system-ui, sans-serif">' + escapeHtml(text) + "</text>" +
-      "</g>";
+    const pillGroup = svgEl("g", { class: "const-pill", "data-link-to": link.to ?? "" });
+    if (Math.abs(best.off) > 20) {
+      pillGroup.appendChild(svgEl("line", {
+        x1: anchorX.toFixed(1),
+        y1: anchorY.toFixed(1),
+        x2: best.cxp.toFixed(1),
+        y2: best.cyp.toFixed(1),
+        stroke,
+        "stroke-opacity": "0.35",
+        "stroke-width": "1",
+      }));
+    }
+    pillGroup.appendChild(svgEl("circle", {
+      class: "const-pulse",
+      cx: anchorX.toFixed(1),
+      cy: anchorY.toFixed(1),
+      r: "4",
+      fill: stroke,
+    }));
+    pillGroup.appendChild(svgEl("rect", {
+      class: "const-pill-bg",
+      x: best.rc.x.toFixed(1),
+      y: best.rc.y.toFixed(1),
+      width: w,
+      height: h,
+      rx: "9.5",
+      fill: pal.labelBg,
+      stroke,
+      "stroke-opacity": "0.55",
+    }));
+    const pillText = svgEl("text", {
+      class: "const-pill-text",
+      x: best.cxp.toFixed(1),
+      y: (best.cyp + 3.6).toFixed(1),
+      "text-anchor": "middle",
+      fill: pal.labelText,
+      "font-size": "10.5",
+      "font-weight": "600",
+      "font-family": "-apple-system, BlinkMacSystemFont, ui-sans-serif, system-ui, sans-serif",
+    });
+    pillText.textContent = text;
+    pillGroup.appendChild(pillText);
+    pillsFrag.appendChild(pillGroup);
   }
   // Pills above lines, below node discs so a node always wins visually.
-  if (pillsSvg) svg.querySelector(".const-node").insertAdjacentHTML("beforebegin", pillsSvg);
+  const firstNode = svg.querySelector(".const-node");
+  if (pillsFrag.childNodes.length && firstNode) svg.insertBefore(pillsFrag, firstNode);
 
   svg.querySelectorAll(".const-node").forEach((g) => {
     if (g.dataset.nodeId === focusedId) g.focus({ preventScroll: true });
