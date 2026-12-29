@@ -7,6 +7,7 @@ from dataclasses import replace
 import json
 import os
 import secrets
+import sys
 from threading import Event, Thread
 import time
 from unittest.mock import ANY, AsyncMock, Mock
@@ -163,6 +164,30 @@ def authorized(data, token):
     return f"Authorization: Bearer {token}".encode() in data.split(b"\r\n")
 
 
+class _RecoveryRequestDeadlines:
+    """Let the recovery test expire a request without racing real elapsed time."""
+
+    def __init__(self):
+        self.current = None
+        self.expired = 0
+
+    def __getattr__(self, name):
+        return getattr(asyncio, name)
+
+    def timeout(self, delay):
+        caller = sys._getframe(1)
+        if caller.f_code is remote.HelperStats._request.__code__:
+            assert delay == remote.TIMEOUT and delay > 0
+            self.current = asyncio.timeout(None)
+            return self.current
+        return asyncio.timeout(delay)
+
+    def expire(self):
+        assert self.current is not None
+        self.expired += 1
+        self.current.reschedule(asyncio.get_running_loop().time())
+
+
 @pytest.mark.parametrize("failure", [
     "stale", "future", "unauthorized", "timeout", "offline", "redirect", "media", "size", "length",
     "compression", "invalid-json", "leaked-field", "out-of-range", "bad-type", "bad-total", "nan",
@@ -186,7 +211,8 @@ def test_preserve_previous_and_recover(client, paired, monkeypatch, failure):
             elif failure == "unauthorized":
                 return reply(token.encode(), status=401)
             elif failure == "timeout":
-                await asyncio.sleep(1)
+                deadlines.expire()
+                await asyncio.Event().wait()
             elif failure == "offline":
                 raise ConnectionError("offline")
             elif failure == "redirect":
@@ -220,7 +246,9 @@ def test_preserve_previous_and_recover(client, paired, monkeypatch, failure):
         return reply(json.dumps(data).encode(), headers)
 
     network(monkeypatch, send)
-    monkeypatch.setattr(remote, "TIMEOUT", 0.05)
+    # Exercise the production deadline setting without depending on runner speed.
+    deadlines = _RecoveryRequestDeadlines()
+    monkeypatch.setattr(remote, "asyncio", deadlines)
     # Expire the poll throttle without changing asyncio's monotonic clock.
     clock = type("Clock", (), {"monotonic": lambda: 3 * len(calls), "time": time.time})
     monkeypatch.setattr(remote, "time", clock)
@@ -237,6 +265,34 @@ def test_preserve_previous_and_recover(client, paired, monkeypatch, failure):
     bad = False
     clock.monotonic = lambda: 20
     assert client.get("/api/fleet/helpers").json()["peer"]["state"] == "live"
+    assert deadlines.expired == (1 if failure == "timeout" else 0)
+
+
+def test_recovery_survives_delayed_connected_authorization(client, paired, monkeypatch):
+    original_poll = remote.HelperStats.poll
+    original_verify = remote.HelperStats._verify
+    polls = 0
+    delayed = 0
+
+    async def poll(self):
+        nonlocal polls
+        polls += 1
+        return await original_poll(self)
+
+    async def verify(self, is_remote, connected):
+        nonlocal delayed
+        result = await original_verify(self, is_remote, connected)
+        if polls == 3 and connected:
+            # A scheduling delay longer than the test's former 50 ms deadline,
+            # but still far below the production request deadline.
+            delayed += 1
+            await asyncio.sleep(0.08)
+        return result
+
+    monkeypatch.setattr(remote.HelperStats, "poll", poll)
+    monkeypatch.setattr(remote.HelperStats, "_verify", verify)
+    test_preserve_previous_and_recover(client, paired, monkeypatch, "length")
+    assert delayed == 1
 
 
 @pytest.mark.parametrize("name", ["devices.local.json", "custom-pairing.json"])

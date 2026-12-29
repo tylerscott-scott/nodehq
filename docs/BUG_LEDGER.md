@@ -38,6 +38,7 @@ See [Contributing](../CONTRIBUTING.md#pull-requests) for the entry format.
 - Bound the operation holding a slot as well as the socket using it.
 - Keep blocking configuration reads off the shared executor, and bound how many stalled reads can be outstanding.
 - When a menu is rebuilt, keep the selected action by identity, not by position.
+- Shorten a deadline only for the failure case being tested. Use controlled expiration so successful responses do not depend on runner speed.
 
 ## Fixed bugs
 
@@ -246,6 +247,7 @@ Reviewers must check whether the cited assertions would catch the reported failu
 | BUG-199 | 2026-12-29 | Repeated stalled configuration reads could block uploads and terminal work | Timed-out reads kept running on the shared default executor. Run configuration reads on a small dedicated pool and refuse new reads while both slots are still occupied. | #30 | `tests/test_remote_helper.py::test_repeated_config_stalls_do_not_block_other_dashboard_work` |
 | BUG-200 | 2026-12-29 | Folder listings on Python 3.11 and 3.12 still checked the private configuration for every file | The cached identity avoided explicit stats, but each file still resolved the configuration path, which calls stat on those Python versions. Resolve the configuration once per listing and verify the resolved path before returning. | #30 | `tests/test_files.py::test_directory_listing_resolves_config_once`, `tests/test_files.py::test_directory_listing_retries_when_config_symlink_changes` |
 | BUG-201 | 2026-12-29 | After repeated configuration timeouts, new reads still queued behind stalled workers | Cancelling a timed-out caller marked its asyncio future done while the thread kept running. Track the executor's own future so new reads are rejected immediately until a worker is actually free. | #30 | `tests/test_remote_helper.py::test_cancelled_config_calls_keep_slots_until_threads_finish` |
+| BUG-202 | 2026-12-29 | The helper recovery test intermittently reported offline after the helper returned a valid reading. | The test shortened every request deadline to 50 ms, including successful polls. That deadline also covers the authorization and configuration check after connecting, so a scheduling delay could make a valid recovery offline. The test now expires the request deadline only when the simulated helper withholds a response. | #30 | `tests/test_remote_helper.py::test_recovery_survives_delayed_connected_authorization`, `tests/test_remote_helper.py::test_preserve_previous_and_recover` |
 
 ## Open bugs
 
