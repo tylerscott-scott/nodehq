@@ -158,7 +158,7 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
   }, {once: true});
 
   async function update() {
-    let reloading = false;
+    const removed = new Set();
     try {
       if (document.hidden || !grid.getClientRects().length) return;
       request = new AbortController();
@@ -182,7 +182,7 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
         if (samples && !Object.prototype.hasOwnProperty.call(samples, device.id)) {
           observations.delete(device.id);
           device.helper = {state: "offline"};
-          reloading = true;
+          removed.add(device.id);
         } else {
           device.helper = samples?.[device.id] ?? {...device.helper, state: "offline"};
           remember(device, started);
@@ -191,9 +191,9 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
         showStatus(card);
       }
       // Finish applying replacements, then hand retries to one inventory request.
-      if (reloading) await reloadFleet();
+      if (removed.size) await reloadFleet(removed);
     } finally {
-      if (!signal.aborted && !reloading) timer = setTimeout(update, 5000);
+      if (!signal.aborted && !removed.size) timer = setTimeout(update, 5000);
     }
   }
   const refreshStatus = () => cards.forEach(showStatus);

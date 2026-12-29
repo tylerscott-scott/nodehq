@@ -520,9 +520,10 @@ function retryFleet() {
   fleetRetry = setTimeout(() => document.hidden ? retryFleet() : recoverFleet(), retryDelay);
 }
 
-function recoverFleet() {
+function recoverFleet(removed) {
   if (!fleetRequest) return fetchFleet(true);
   fleetRequest.recovering = true;
+  if (removed) fleetRequest.removed = removed;
   return fleetRequest.promise;
 }
 
@@ -552,6 +553,13 @@ async function loadFleet(request) {
     if (res.ok) {
       const fleet = await Promise.race([res.json(), cancelled]);
       if (!isCurrent()) return;
+      // A joined request may already have captured a now-removed pairing.
+      // If it contradicts the poll, fetch once after that snapshot finishes.
+      const removed = request.removed;
+      if (fleet.mode === "live" && removed && (fleet.devices.some(d => d.helper && removed.has(d.id))
+          || Object.keys(fleet.retained_helpers || {}).some(id => removed.has(id)))) {
+        return fetchFleet(true);
+      }
       if (fleet.mode === "live" && lastFleet?.mode === "live") retainOfflineCards(fleet, lastFleet);
       if (fleet.helpers_pending || fleet.discovery_pending) retryFleet();
       else retryDelay = 0;
@@ -578,7 +586,7 @@ function retainOfflineCards(fleet, previous) {
   if (!fleet.helpers_pending && !fleet.retained_helpers) return;
   const devices = new Map(fleet.devices.map(d => [d.id, d]));
   const retained = new Map(Object.entries(fleet.retained_helpers || {}));
-  for (const {id, name, role, image, helper} of previous.devices) {
+  for (const {id, name, role, image, tier, helper} of previous.devices) {
     if (!helper) continue;
     const current = devices.get(id);
     if (current) {
@@ -588,7 +596,7 @@ function retainOfflineCards(fleet, previous) {
       // Otherwise use the server's still-paired series, even after rotation.
       const sample = fleet.helpers_pending ? helper : retained.get(id);
       if (sample) fleet.devices.push({
-        id, name, role, image, retained: true, status: "offline", status_label: "Offline",
+        id, name, role, image, tier, retained: true, status: "offline", status_label: "Offline",
         helper: {...sample, state: "offline"},
       });
     }

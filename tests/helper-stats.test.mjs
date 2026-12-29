@@ -93,13 +93,14 @@ function dashboard(t, hash = "") {
   const source = readFileSync(new URL("../nodehq/static/app.js", import.meta.url), "utf8")
     .replace(/^import .*$/gm, "").replace(/\ninit\(\);\s*$/, "");
   const requests = [];
+  const location = {hash};
   const fetchFleet = runInNewContext(source + "\nstate.demo = false; fetchFleet;", {
     document, window, helperStats, startStatsRequest, setTimeout, clearTimeout, AbortController,
     watchHelpers(grid, fleet, ...args) {
       paint(fleet.devices);
       watchHelpers(grid, fleet, ...args);
     },
-    localStorage: {getItem: () => "live"}, location: {hash}, liveDeviceSlug: d => d.id,
+    localStorage: {getItem: () => "live"}, location, liveDeviceSlug: d => d.id,
     fetch: (_, options) => new Promise((resolve, reject) => requests.push({resolve, reject, signal: options?.signal})),
   });
   function retry(expected) {
@@ -109,7 +110,7 @@ function dashboard(t, hash = "") {
     timers.delete(timer);
     return timer.fn();
   }
-  return {fetchFleet, requests, grid, timers, elements, cards, responses, retry};
+  return {fetchFleet, requests, grid, timers, elements, cards, responses, retry, location};
 }
 
 test("a missing helper waits for its slow inventory reload", async function slowRemoval(t) {
@@ -130,8 +131,8 @@ test("a missing helper waits for its slow inventory reload", async function slow
   assert.equal(timers.size, 0);
 });
 
-for (const fail of [false, true]) {
-  test("a missing helper joins a " + (fail ? "failed" : "successful") + " refresh", async function joinRecovery(t) {
+for (const outcome of ["success", "failure", "old inventory", "old retained card"]) {
+  test("a missing helper joins a refresh with " + outcome, async function joinRecovery(t) {
     const {fetchFleet, requests, cards, timers, responses, retry} = dashboard(t);
     responses.push({peer: live(12, 1)});
     const initial = fetchFleet();
@@ -145,7 +146,7 @@ for (const fail of [false, true]) {
     const polling = timer.fn();
     await setImmediate();
     assert.equal(requests.length, 1);
-    if (fail) {
+    if (outcome === "failure") {
       requests.shift().reject(new TypeError("Connection failed"));
       await Promise.all([refresh, polling]);
       assert.equal(cards.length, 1);
@@ -154,6 +155,15 @@ for (const fail of [false, true]) {
       requests.shift().resolve(Response.json({mode: "live", devices: [{id: "peer"}]}));
       await next;
     } else {
+      if (outcome !== "success") {
+        const old = live(12, 1);
+        const fleet = outcome === "old inventory" ? {devices: [{id: "peer", helper: old}]} :
+          {devices: [], tailnet: "unavailable", retained_helpers: {peer: old}, discovery_pending: true};
+        requests.shift().resolve(Response.json({mode: "live", ...fleet}));
+        await setImmediate();
+        assert.doesNotMatch(cards[0].values.innerHTML, /12%/);
+        assert.equal(requests.length, 1, "only a conflicting snapshot needs another request");
+      }
       requests.shift().resolve(Response.json({mode: "live", devices: [{id: "peer"}]}));
       await Promise.all([refresh, polling]);
     }
@@ -220,40 +230,51 @@ test("a slow outage can confirm a newer pairing after a poll", async function re
   assert.doesNotMatch(cards[0].values.innerHTML, /97%/);
 });
 
-test("recovery keeps a deep-linked Other card expanded and focused", async function retryDeepLink(t) {
-  const {fetchFleet, requests, grid, elements, retry} = dashboard(t, "#device=peer");
-  let card, group, expanded;
-  const query = grid.querySelectorAll.bind(grid);
-  grid.contains = element => element === card;
-  grid.querySelectorAll = document.querySelectorAll = selector => selector === "[data-device-id]" ? [card] : query(selector);
-  grid.querySelector = selector => selector === ".other-grid" ? group : null;
-  Object.defineProperty(grid, "innerHTML", {set(html) {
-    document.activeElement = null;
-    group = {hidden: html.includes('class="other-grid" hidden'), closest: () => null};
-    expanded = html.includes('aria-expanded="true"');
-    elements.set("other-nodes-toggle", {
-      addEventListener() {}, getAttribute: () => String(expanded),
-      setAttribute(key, value) { if (key === "aria-expanded") expanded = value === "true"; },
-    });
-    card = {
-      dataset: {deviceId: "peer"}, addEventListener() {}, matches: () => false,
-      closest: selector => selector === ".other-grid" ? group : card,
-      classList: {add(name) { this.name = name; }, contains(name) { return this.name === name; }},
-      hasAttribute: () => true, scrollIntoView() {},
-      focus() { if (!group.hidden) document.activeElement = this; },
-    };
-  }});
-  async function respond(request, helpers_pending) {
-    requests.shift().resolve(Response.json({mode: "live", devices: [{id: "peer", tier: "other"}], helpers_pending}));
-    await request;
-    assert.equal(group.hidden, false);
-    assert.equal(expanded, true);
-    assert.equal(document.activeElement, card);
-    assert.ok(card.classList.contains("device-deeplink"));
-  }
-  await respond(fetchFleet(), true);
-  await respond(retry(5000), false);
-});
+for (const failure of ["config timeout", "discovery loss"]) {
+  test("deep-linked Other stays open and focused through " + failure, async function retryDeepLink(t) {
+    const {fetchFleet, requests, grid, elements, retry, location} = dashboard(t);
+    let card, group, expanded;
+    const query = grid.querySelectorAll.bind(grid);
+    grid.contains = element => element === card;
+    grid.querySelectorAll = document.querySelectorAll = selector => selector === "[data-device-id]" ? [card] : query(selector);
+    grid.querySelector = selector => selector === ".other-grid" ? group : null;
+    Object.defineProperty(grid, "innerHTML", {set(html) {
+      document.activeElement = null;
+      group = html.includes('class="other-grid"') ?
+        {hidden: html.includes('class="other-grid" hidden'), closest: () => null} : null;
+      expanded = html.includes('aria-expanded="true"');
+      elements.set("other-nodes-toggle", {
+        addEventListener() {}, getAttribute: () => String(expanded),
+        setAttribute(key, value) { if (key === "aria-expanded") expanded = value === "true"; },
+      });
+      card = {
+        dataset: {deviceId: "peer"}, addEventListener() {}, matches: () => false,
+        closest: selector => selector === ".other-grid" ? group : card,
+        classList: {add(name) { this.name = name; }, contains(name) { return this.name === name; }},
+        hasAttribute: () => true, scrollIntoView() {},
+        focus() { if (!group?.hidden) document.activeElement = this; },
+      };
+    }});
+    const helper = live(12, 1);
+    const devices = [{id: "peer", tier: "other", helper}];
+    async function respond(request, fleet) {
+      requests.shift().resolve(Response.json({mode: "live", ...fleet}));
+      await request;
+      assert.equal(group?.hidden, false);
+      assert.equal(expanded, true);
+      assert.equal(document.activeElement, card);
+      assert.ok(card.classList.contains("device-deeplink"));
+    }
+    const initial = fetchFleet();
+    requests.shift().resolve(Response.json({mode: "live", devices}));
+    await initial;
+    assert.equal(group.hidden, true);
+    location.hash = "#device=peer";
+    const outage = {devices: [], tailnet: "unavailable", discovery_pending: true, retained_helpers: {peer: helper}};
+    await respond(fetchFleet(), failure === "discovery loss" ? outage : {devices, helpers_pending: true});
+    await respond(retry(5000), {devices});
+  });
+}
 
 test("inconclusive config keeps offline values and retries until confirmed", async function retryFleet(t) {
   const {fetchFleet, requests, grid, timers, cards, responses, retry} = dashboard(t);
