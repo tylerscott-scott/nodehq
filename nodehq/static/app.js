@@ -1,3 +1,4 @@
+import { initMapOverlays, drawMapLabels, layoutConstellation } from "./map-overlays.js";
 import { initClipboard } from "./clipboard.js";
 import { liveDeviceSlug, showDeviceQR } from "./qr.js";
 import { initTransfers } from "./transfers.js";
@@ -131,17 +132,6 @@ function chartPalette() {
       waiting: "#334155",
       baseline: "#0369A1",
       baselineText: "#075985",
-      direct: "#0066D6",
-      relay: "#0284C7",
-      labelBg: "rgba(255,255,255,0.92)",
-      labelText: "#0B1B33",
-      unlinked: "rgba(11,27,51,0.35)",
-      nodeFill: "rgba(255,255,255,0.88)",
-      nodeText: "#0B1B33",
-      nodeSub: "#334155",
-      online: "#10B981",
-      idle: "#0284C7",
-      offline: "#64748B",
     };
   }
   return {
@@ -153,17 +143,6 @@ function chartPalette() {
     waiting: "rgba(255,255,255,0.6)",
     baseline: "#fcd34d",
     baselineText: "#fef3c7",
-    direct: "#6ee7b7",
-    relay: "#fcd34d",
-    labelBg: "rgba(16,12,28,0.82)",
-    labelText: "#fff",
-    unlinked: "rgba(255,255,255,0.25)",
-    nodeFill: "rgba(255,255,255,0.14)",
-    nodeText: "#fff",
-    nodeSub: "rgba(255,255,255,0.65)",
-    online: "#4ade80",
-    idle: "#fbbf24",
-    offline: "#9ca3af",
   };
 }
 
@@ -399,7 +378,7 @@ function renderFleet(data) {
       wolBtn.classList.add("hidden");
     }
   }
-  qs("side-tailnet-meta").textContent = selfDev ? selfDev.ip + " · " + selfDev.status : "No host data";
+  qs("side-tailnet-meta").textContent = selfDev ? [selfDev.ip, selfDev.status].filter(Boolean).join(" · ") : "No host data";
   const view = currentView();
   grid.dataset.view = view;
   document.querySelectorAll(".view-switch-btn").forEach((btn) => {
@@ -816,8 +795,6 @@ async function runSpeedTest() {
 }
 
 /* ---------- ANIMATED SVG TAILNET CONSTELLATION MAP ---------- */
-let CONST_W = 920, CONST_H = 540;
-let CONST_MOBILE = false;
 
 function constImageFor(n) {
   const url = safeUrl(n.image);
@@ -840,42 +817,10 @@ function pingText(link) {
 }
 
 function constPillText(link) {
-  const ms = link.latency_ms != null ? Math.round(Number(link.latency_ms)) + "ms" : "";
+  const ms = link.latency_ms != null ? link.latency_ms + "ms" : "";
   if (link.transport === "DIRECT") return ms ? "Direct · " + ms : "Direct";
-  if (link.transport === "DERP") return "Relay · " + (ms || pingText(link));
+  if (link.transport === "DERP") return ms ? "Relay · " + ms : "Relay";
   return ms ? "Link · " + ms : "Idle";
-}
-
-/* Lay the hub in the middle and every other device on a wide ellipse. */
-function layoutConstellation(nodes) {
-  const hub = nodes.find((n) => n.is_hub) || nodes[0];
-  const others = nodes.filter((n) => n !== hub);
-  const cx = CONST_W / 2;
-  const cy = CONST_MOBILE ? 300 : 262;
-  const rx = CONST_MOBILE ? 104 : 345;
-  const ry = CONST_MOBILE ? 196 : 172;
-  const out = [];
-  if (hub) out.push(Object.assign({}, hub, { x: cx, y: cy, r: CONST_MOBILE ? 32 : 36, hub: true }));
-  const n = Math.max(1, others.length);
-  // Phone: fixed slots (top pair, upper sides, bottom pair) so side labels never sit beside the hub label.
-  const slots = [[-128, -196], [128, -196], [-124, -78], [124, -78], [-80, 196], [80, 196]];
-  others.forEach((d, i) => {
-    const ang = -Math.PI / 2 + (2 * Math.PI * i) / n + (n > 1 ? Math.PI / n : 0);
-    if (CONST_MOBILE && n === 6) {
-      out.push(Object.assign({}, d, { x: Math.round(cx + slots[i][0]), y: Math.round(cy + slots[i][1]), r: 25, hub: false }));
-      return;
-    }
-    out.push(Object.assign({}, d, {
-      x: Math.round(cx + rx * Math.cos(ang)),
-      y: Math.round(cy + ry * Math.sin(ang)),
-      r: CONST_MOBILE ? 25 : 27,
-      hub: false,
-    }));
-  });
-  // Labels for nodes in the upper band sit above the circle so the link
-  // running down toward the hub never crosses the device name.
-  out.forEach((p) => { p.labelAbove = !p.hub && p.y < cy - 60; });
-  return out;
 }
 
 function constRectsOverlap(a, b, pad) {
@@ -892,19 +837,21 @@ function constCircleHitsRect(c, rc, pad) {
 function renderTopology(data) {
   state.lastTopology = data;
   const svg = qs("constellation-svg");
-  // Phones get a tall, narrow coordinate space so labels render at readable size.
-  CONST_MOBILE = window.innerWidth <= 640;
-  CONST_W = CONST_MOBILE ? 340 : 920;
-  CONST_H = CONST_MOBILE ? 600 : 540;
-  svg.setAttribute("viewBox", "0 0 " + CONST_W + " " + CONST_H);
-  const placed = layoutConstellation(data.nodes || []);
+  const focusedId = svg.contains(document.activeElement) ? document.activeElement.dataset.nodeId : null;
+  const { placed, width, height } = layoutConstellation(data.nodes || [], window.innerWidth <= 640);
+  svg.classList.toggle("map-dense", placed.length > 9);
+  svg.setAttribute("viewBox", "0 0 " + width + " " + height);
   const empty = qs("constellation-empty");
   empty.hidden = placed.length > 0;
   empty.textContent = placed.length ? "" : data.notice || "No nodes to map. Check Tailscale on the NodeHQ host.";
   svg.classList.toggle("hidden", !placed.length);
   qs("constellation-focus-card").hidden = !placed.length;
   const nodeMap = new Map(placed.map((n) => [n.id, n]));
-  const pal = chartPalette();
+  const pal = {
+    direct: "#0066d6", relay: "#526e90", unlinked: "#7a94b2",
+    online: "#007aff", idle: "#507399", offline: "#8295ab",
+    labelBg: "#fff", labelText: "#173e69",
+  };
 
   let linesSvg = "";
   const links = (data.links || []).filter((l) => nodeMap.has(l.from) && nodeMap.has(l.to));
@@ -939,39 +886,30 @@ function renderTopology(data) {
     const wide = /mini-pc/.test(constImageFor(n)); // wide hardware fills the circle instead of shrinking to a sliver
     const box = wide ? (r - 2.5) * 2 : inner;
     defs += '<clipPath id="' + clipId + '"><circle cx="' + n.x + '" cy="' + n.y + '" r="' + (r - 2.5) + '"/></clipPath>';
-    const titleY = n.labelAbove ? n.y - r - 22 : n.y + r + 17;
-    const subY = n.labelAbove ? n.y - r - 8 : n.y + r + 32;
     nodesSvg +=
-      '<g class="const-node" data-node-id="' + escapeHtml(n.id) + '">' +
+      '<g class="const-node" role="button" tabindex="0" data-node-id="' + escapeHtml(n.id) + '">' +
       '<circle class="const-node-disc" cx="' + n.x + '" cy="' + n.y + '" r="' + r + '" fill="#ffffff" stroke="' + dotColor + '" stroke-width="2.5"/>' +
       '<image class="const-node-img" href="' + escapeHtml(constImageFor(n)) + '" x="' + (n.x - box / 2).toFixed(1) + '" y="' + (n.y - box / 2).toFixed(1) +
       '" width="' + box.toFixed(1) + '" height="' + box.toFixed(1) + '" preserveAspectRatio="' + (wide ? "xMidYMid slice" : "xMidYMid meet") + '" clip-path="url(#' + clipId + ')"/>' +
       '<circle class="const-node-dot" cx="' + (n.x + r * 0.7).toFixed(1) + '" cy="' + (n.y - r * 0.7).toFixed(1) + '" r="5" fill="' + dotColor + '" stroke="#ffffff" stroke-width="1.5"/>' +
-      '<text class="const-node-title" x="' + n.x + '" y="' + titleY + '" text-anchor="middle" fill="' + pal.nodeText + '" font-size="13" font-weight="700">' + escapeHtml(n.label) + "</text>" +
-      '<text class="const-node-sub" x="' + n.x + '" y="' + subY + '" text-anchor="middle" fill="' + pal.nodeSub + '" font-size="10.5">' + escapeHtml(n.sub) + "</text>" +
       "</g>";
   });
   defs += "</defs>";
 
   svg.innerHTML = defs + linesSvg + nodesSvg;
 
-  // Measure every circle and label, then place each latency pill where it hits nothing.
-  const obstacles = [];
+  const obstacles = drawMapLabels(svg, nodeMap, state.mapOverlay, width);
   placed.forEach((n) => obstacles.push({ kind: "circle", x: n.x, y: n.y, r: n.r + 6 }));
-  svg.querySelectorAll(".const-node-title, .const-node-sub").forEach((t) => {
-    const b = t.getBBox();
-    obstacles.push({ kind: "rect", x: b.x, y: b.y, w: b.width, h: b.height });
-  });
   const placedPills = [];
   let pillsSvg = "";
   const hits = (rc) => {
-    if (rc.x < 4 || rc.y < 4 || rc.x + rc.w > CONST_W - 4 || rc.y + rc.h > CONST_H - 4) return true;
+    if (rc.x < 4 || rc.y < 4 || rc.x + rc.w > width - 4 || rc.y + rc.h > height - 4) return true;
     for (const o of obstacles) {
       if (o.kind === "circle" ? constCircleHitsRect(o, rc, 3) : constRectsOverlap(o, rc, 5)) return true;
     }
     return placedPills.some((p) => constRectsOverlap(p, rc, 6));
   };
-  for (const link of links) {
+  for (const link of state.mapOverlay === "host" ? links : []) {
     const a = nodeMap.get(link.from), b = nodeMap.get(link.to);
     const isDirect = link.transport === "DIRECT";
     const stroke = isDirect ? pal.direct : pal.relay;
@@ -999,7 +937,7 @@ function renderTopology(data) {
         const rc = { x: mx - w / 2, y: my - h / 2 - k * 8, w, h };
         if (!hits(rc)) best = { rc, cxp: mx, cyp: my - k * 8, t: 0.5, off: 0 };
       }
-      if (!best) best = { rc: { x: mx - w / 2, y: my - h / 2, w, h }, cxp: mx, cyp: my, t: 0.5, off: 0 };
+      if (!best) continue;
     }
     placedPills.push(best.rc);
     const anchorX = a.x + dx * best.t, anchorY = a.y + dy * best.t;
@@ -1012,17 +950,25 @@ function renderTopology(data) {
       "</g>";
   }
   // Pills above lines, below node discs so a node always wins visually.
-  svg.innerHTML = defs + linesSvg + pillsSvg + nodesSvg;
+  if (pillsSvg) svg.querySelector(".const-node").insertAdjacentHTML("beforebegin", pillsSvg);
 
   svg.querySelectorAll(".const-node").forEach((g) => {
-    g.addEventListener("click", () => {
+    if (g.dataset.nodeId === focusedId) g.focus({ preventScroll: true });
+    g.addEventListener("keydown", event => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        select();
+      }
+    });
+    g.addEventListener("click", select);
+    function select() {
       clearWolToast();
       const n = nodeMap.get(g.dataset.nodeId);
       if (n) {
         qs("focus-node-title").textContent = n.label;
         qs("focus-node-sub").textContent = n.sub + " · Status: " + statusLabel(n.status);
       }
-    });
+    }
   });
 
   qs("constellation-links-list").innerHTML = (data.links || [])
@@ -1034,8 +980,8 @@ function renderTopology(data) {
       return (
         '<div class="list-row"><div class="card-head-row">' +
         '<span><strong>' + escapeHtml(target ? target.label : l.to) + '</strong> <span class="glass-badge ' + (l.transport === "DIRECT" ? "badge-mint" : "badge-amber") + '">' + escapeHtml(l.transport === "DERP" ? "Relay" + (l.relay ? " " + l.relay : "") : l.transport) + "</span></span>" +
-        '<span class="mono">' + escapeHtml(pingText(l)) + "</span></div>" +
-        '<svg width="100" height="22" viewBox="0 0 100 22"><polyline fill="none" stroke="' + chartPalette().line + '" stroke-width="1.8" points="' + pts + '"/></svg></div>'
+        (data.mode === "demo" ? "" : '<span class="mono">' + escapeHtml(pingText(l)) + "</span>") + "</div>" +
+        (vals.length > 1 ? '<svg width="100" height="22" viewBox="0 0 100 22"><polyline fill="none" stroke="#0066d6" stroke-width="1.8" points="' + pts + '"/></svg>' : "") + "</div>"
       );
     })
     .join("");
@@ -1529,7 +1475,8 @@ function deviceAddress(d) {
 }
 
 function canCopySSH(d) {
-  return d && deviceKind(d) === "compute" && /^(?:[0-9.]+|[0-9a-f:]+)$/i.test(d.tailscale_ip || d.ip || "");
+  return d && deviceKind(d) === "compute" &&
+    ((state.demo && Boolean(d.hostname)) || /^(?:[0-9.]+|[0-9a-f:]+)$/i.test(d.tailscale_ip || d.ip || ""));
 }
 
 async function copySSH(d) {
@@ -1846,6 +1793,10 @@ async function init() {
   });
 
   qs("side-blender-card").addEventListener("click", () => switchTab("services"));
+  state.mapOverlay = initMapOverlays(qs("map-overlays"), mode => {
+    state.mapOverlay = mode;
+    if (state.lastTopology) renderTopology(state.lastTopology);
+  });
   qs("side-constellation-card").addEventListener("click", () => switchTab("constellation"));
 
   qs("side-model-select").addEventListener("change", (e) => handleModelSwitch(e.target.value));

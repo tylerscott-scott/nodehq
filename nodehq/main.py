@@ -330,11 +330,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # --- Fleet & Constellation & WoL ---
     @app.get("/api/fleet")
     def api_fleet(demo: bool | None = Query(default=None)) -> dict[str, Any]:
-        return get_fleet_status(
-            demo=_is_demo(demo),
-            windows_hostname=app.state.settings.windows_agent_hostname,
-            wol_allowlist=cfg.wol_allowlist,
-        )
+        fleet = get_fleet_status(demo=_is_demo(demo), wol_allowlist=cfg.wol_allowlist)
+        if fleet["mode"] == "live":
+            for device in fleet["devices"]:
+                device["latency_ms"] = app.state.v2.peer_ping(device)["latency_ms"]
+        return fleet
 
     @app.get("/api/fleet/topology")
     def api_fleet_topology(demo: bool | None = Query(default=None)) -> dict[str, Any]:
@@ -350,10 +350,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/telemetry/windows")
     def api_windows_telemetry(demo: bool | None = Query(default=None)) -> dict[str, Any]:
-        return get_windows_telemetry(
-            demo=_is_demo(demo),
-            hostname=app.state.settings.windows_agent_hostname,
-        )
+        if _is_demo(demo):
+            return get_windows_telemetry(demo=True)
+        return get_windows_telemetry(hostname=app.state.settings.windows_agent_hostname)
 
     # --- Local AI + Models + Throughput Test + 24h Tokens ---
     _PLACEHOLDER_MODELS = {"Not connected", "Not configured", "No model loaded", "Unknown model", "llama-server model", ""}

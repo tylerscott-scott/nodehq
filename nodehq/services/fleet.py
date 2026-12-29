@@ -8,6 +8,7 @@ import time
 from typing import Any
 
 from nodehq.devices import load_wol_allowlist, local_devices as _local_config
+from nodehq.services import map_overlays
 from nodehq.services.tailscale import read_status
 from nodehq.services.windows_telemetry import get_windows_telemetry
 
@@ -77,9 +78,8 @@ def _lan_devices() -> list[dict[str, Any]]:
             continue
         match = item.get("match")
         matches = [str(m).strip().lower() for m in match if str(m).strip()] if isinstance(match, list) else []
-        hostname = str(item.get("hostname") or dev_id).strip()
-        if not matches:
-            matches = [hostname.lower()]
+        hostname = str(item.get("hostname") or "").strip()
+        matches.append((hostname or dev_id).lower())
         out.append({
             "id": dev_id,
             "name": name,
@@ -174,8 +174,12 @@ def _lan_placeholder(lan: dict[str, Any], demo: bool = False) -> dict[str, Any]:
     return {
         "id": lan["id"],
         "name": lan["name"],
-        "hostname": lan["hostname"],
-        "ip": "—" if demo or not lan["lan_ip"] else lan["lan_ip"],
+        "hostname": lan["hostname"] or None,
+        "ip": None,
+        "lan_ip": None if demo else lan["lan_ip"] or None,
+        "mac_address": (map_overlays.mask_mac_for_demo(lan["mac"]) if demo
+                        else map_overlays.normalize_mac(lan["mac"])),
+        "wifi_rssi_dbm": None,
         "role": lan["subtitle"],
         "os": lan["os"],
         "status": "not_joined",
@@ -199,26 +203,26 @@ def _lan_placeholder(lan: dict[str, Any], demo: bool = False) -> dict[str, Any]:
 
 DEMO_LAN_DEVICE = {
     "id": "gaming-pc",
-    "name": "Alienware R7",
-    "hostname": "alienware-r7",
-    "match": ["alienware-r7", "gaming-pc"],
+    "name": "Alienware PC",
+    "hostname": "alienware-pc",
+    "match": ["alienware-pc", "gaming-pc"],
     "subtitle": "Studio LAN",
     "os": "Windows 11 · Local",
     "lan_ip": "",
-    "mac": "",
+    "mac": "xx:xx:xx:xx:xx:47",
     "icon": "gaming",
 }
 
 
-def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") -> dict[str, Any]:
+def _demo_fleet(now: float | None = None) -> dict[str, Any]:
     t = now if now is not None else time.time()
     wave = math.sin(t / 7.0)
     wave2 = math.cos(t / 11.0)
-    win_tel = get_windows_telemetry(demo=True, hostname=windows_hostname)
+    win_tel = get_windows_telemetry(demo=True)
     gen_tps = round(40.2 + 1.4 * wave, 1)
     ram_free = round(win_tel["memory_total_gb"] - win_tel["memory_used_gb"], 1) if (win_tel["memory_total_gb"] and win_tel["memory_used_gb"]) else 19.4
 
-    return {
+    data = {
         "mode": "demo",
         "tailnet": "example.tailnet.ts.net",
         "updated_at": round(t, 2),
@@ -234,14 +238,13 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
                 "id": "workstation",
                 "name": "Mac Studio",
                 "hostname": "mac-studio.tailnet.ts.net",
-                "ip": "100.64.10.10",
+                "ip": "100.64.x.10",
                 "role": "Local Tailscale Host",
                 "os": "macOS (arm64)",
                 "status": "online",
                 "status_label": "This Host",
-                "footer": f"100.64.10.10 · This host · Local AI {gen_tps} tok/s",
+                "footer": f"This host · Local AI {gen_tps} tok/s",
                 "image": "/static/devices/mini-pc.png",
-                "latency_ms": round(1.2 + 0.3 * abs(wave), 1),
                 "cpu_pct": round(34.0 + 6.0 * wave, 1),
                 "ram_used_gb": round(16.0 + 1.1 * wave2, 1),
                 "ram_total_gb": 32.0,
@@ -255,14 +258,13 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
                 "id": "windows-pc",
                 "name": "Workstation PC",
                 "hostname": "workstation-pc.tailnet.ts.net",
-                "ip": "100.64.10.13",
+                "ip": "100.64.x.13",
                 "role": "Tailnet Peer",
                 "os": win_tel["os_version"] or "Windows 11 Pro",
                 "status": win_tel["status"],
                 "status_label": "Direct",
-                "footer": f"100.64.10.13 · Direct · {ram_free} GB RAM free",
+                "footer": f"Direct · {ram_free} GB RAM free",
                 "image": "/static/devices/mini-pc.png",
-                "latency_ms": round(2.6 + 0.5 * abs(wave2), 1),
                 "cpu_pct": win_tel["cpu_percent"],
                 "ram_used_gb": win_tel["memory_used_gb"],
                 "ram_total_gb": win_tel["memory_total_gb"],
@@ -278,14 +280,13 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
                 "id": "iphone",
                 "name": "iPhone 17 Pro",
                 "hostname": "iphone-17-pro.tailnet.ts.net",
-                "ip": "100.64.10.14",
+                "ip": "100.64.x.14",
                 "role": "Tailnet Peer",
                 "os": "iOS",
                 "status": "online",
                 "status_label": "Direct",
-                "footer": f"100.64.10.14 · Direct · {round(18.2 + 2.4 * abs(wave), 1)} ms",
+                "footer": "Direct",
                 "image": "/static/devices/iphone.png",
-                "latency_ms": round(18.2 + 2.4 * abs(wave), 1),
                 "cpu_pct": None,
                 "ram_used_gb": None,
                 "ram_total_gb": None,
@@ -299,14 +300,13 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
                 "id": "ipad",
                 "name": "iPad",
                 "hostname": "ipad.tailnet.ts.net",
-                "ip": "100.64.10.22",
+                "ip": "100.64.x.22",
                 "role": "iPadOS · Desk Display",
                 "os": "iPadOS (arm64)",
                 "status": "idle",
                 "status_label": "Local",
                 "footer": "Low-Power 60fps UI",
                 "image": "/static/devices/ipad.png",
-                "latency_ms": round(24.5 + 1.8 * abs(wave2), 1),
                 "cpu_pct": None,
                 "ram_used_gb": None,
                 "ram_total_gb": None,
@@ -321,14 +321,13 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
                 "id": "mini-pc",
                 "name": "Linux Mini PC",
                 "hostname": "mini-pc.tailnet.ts.net",
-                "ip": "100.64.10.15",
+                "ip": "100.64.x.15",
                 "role": "Linux · Build Server",
                 "os": "Linux (x86_64)",
                 "status": "online",
                 "status_label": "Direct",
                 "footer": "Build server · Ready",
                 "image": "/static/devices/mini-pc.png",
-                "latency_ms": round(14.1 + 1.2 * abs(wave), 1),
                 "cpu_pct": round(12.0 + 3.0 * abs(wave2), 1),
                 "ram_used_gb": 4.2,
                 "ram_total_gb": 16.0,
@@ -342,6 +341,13 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
             _lan_placeholder(DEMO_LAN_DEVICE, demo=True),
         ],
     }
+    for device in data["devices"]:
+        device["ip"] = map_overlays.mask_ip_for_demo(device["ip"])
+        device["mac_address"] = map_overlays.mask_mac_for_demo(device.get("mac_address"))
+        device["wifi_rssi_dbm"] = device["latency_ms"] = None
+        if device["ip"] and device["id"] in {"workstation", "windows-pc", "iphone"}:
+            device["footer"] = f'{device["ip"]} · {device["footer"]}'
+    return data
 
 
 def _pick_device_image(name: str, os_name: str, dns_name: str = "") -> str:
@@ -362,6 +368,11 @@ def _pick_device_image(name: str, os_name: str, dns_name: str = "") -> str:
     if "windows" in low:
         return DEVICE_DIR + ICON_FILES["windows"]
     return DEVICE_DIR + ICON_FILES["linux"]
+
+
+def peer_id(node: dict[str, Any]) -> str:
+    return str(node.get("ID") or node.get("HostName") or
+               (node.get("DNSName") or "").split(".")[0] or "unknown").lower()
 
 
 def peer_transport(node: dict[str, Any]) -> tuple[str, str | None]:
@@ -386,8 +397,7 @@ def parse_tailscale_status(
     linked_lan: set[str] = set()
 
     def _entry_to_device(node: dict[str, Any], is_self: bool) -> dict[str, Any]:
-        ips = node.get("TailscaleIPs") or []
-        ip = ips[0] if ips else "—"
+        ip = map_overlays.tailnet_ipv4(node.get("TailscaleIPs"))
         dns_name = (node.get("DNSName") or "").rstrip(".")
         host = node.get("HostName") or dns_name.split(".")[0] or "unknown"
         os_name = node.get("OS") or "unknown"
@@ -397,7 +407,7 @@ def parse_tailscale_status(
         transport, relay = peer_transport(node)
 
         hostnames = {str(host).lower(), dns_name.lower(), dns_name.split(".")[0].lower()}
-        lan = next((lan for lan in lan_devices if hostnames.intersection([lan["hostname"].lower(), *lan["match"]])), None)
+        lan = next((lan for lan in lan_devices if hostnames.intersection(lan["match"])), None)
         if lan:
             linked_lan.add(lan["id"])
 
@@ -415,17 +425,19 @@ def parse_tailscale_status(
             image = _icon_path(lan["icon"])
 
         device = {
-            "id": str(node.get("ID") or host).lower(),
+            "id": peer_id(node),
             "name": display_name,
-            "hostname": dns_name or host,
+            "hostname": dns_name or node.get("HostName") or None,
             "ip": ip,
             "role": role,
             "os": os_name,
             "status": status,
             "status_label": status_label,
-            "footer": f"{ip} · {status_label}",
+            "footer": f"{ip} · {status_label}" if ip else status_label,
             "image": image,
-            "latency_ms": None,
+            "latency_ms": None if is_self else map_overlays.peer_latency_ms(node),
+            "mac_address": map_overlays.normalize_mac(lan["mac"]) if lan else None,
+            "wifi_rssi_dbm": None,
             "cpu_pct": None,
             "ram_used_gb": None,
             "ram_total_gb": None,
@@ -476,6 +488,14 @@ def parse_tailscale_status(
     }
 
 
+def add_host_network(devices: list[dict[str, Any]]) -> None:
+    host = next((d for d in devices if d["is_self"]), None)
+    if host:
+        signal, mac = map_overlays.local_network()
+        host["wifi_rssi_dbm"] = signal
+        host["mac_address"] = host["mac_address"] or mac
+
+
 def get_fleet_status(
     demo: bool = False, windows_hostname: str = "Windows PC", *, wol_allowlist: tuple[tuple[str, str], ...] | None = None,
 ) -> dict[str, Any]:
@@ -486,7 +506,9 @@ def get_fleet_status(
 
     status = read_status()
     if status is not None:
-        return parse_tailscale_status(status, wol_allowlist=wol_allowlist)
+        data = parse_tailscale_status(status, wol_allowlist=wol_allowlist)
+        add_host_network(data["devices"])
+        return data
 
     # Live mode never falls back to simulated demo devices.
     devices = [_lan_placeholder(lan, demo=False) for lan in _lan_devices()]

@@ -72,15 +72,15 @@ def test_fleet_demo_endpoint_has_six_generic_hardware_cards(client: TestClient) 
     assert data["mode"] == "demo"
     assert data["summary"]["total"] == 6
     names = [d["name"] for d in data["devices"]]
-    assert "Alienware R7" in names
+    assert "Alienware PC" in names
     assert "Mac Studio" in names
     assert "Workstation PC" in names
     assert "iPhone 17 Pro" in names
     assert "Linux Mini PC" in names
     ips = {d["name"]: d["ip"] for d in data["devices"]}
-    assert ips["Mac Studio"] == "100.64.10.10"
-    assert ips["Workstation PC"] == "100.64.10.13"
-    assert ips["iPhone 17 Pro"] == "100.64.10.14"
+    assert ips["Mac Studio"] == "100.64.x.10"
+    assert ips["Workstation PC"] == "100.64.x.13"
+    assert ips["iPhone 17 Pro"] == "100.64.x.14"
     assert all(not str(d["ip"]).startswith("100.64.0.") for d in data["devices"])
 
 
@@ -88,12 +88,12 @@ def test_demo_fleet_ignores_local_device_config(client: TestClient, tmp_path, mo
     _write_devices(tmp_path, monkeypatch, {"lan_devices": [{"id": "gaming-pc", "name": "Office Tower"}]})
     fleet = client.get("/api/fleet?demo=1").json()
     lan = next(d for d in fleet["devices"] if d["id"] == "gaming-pc")
-    assert lan["name"] == "Alienware R7"
+    assert lan["name"] == "Alienware PC"
     assert lan["role"] == "Studio LAN"
     assert "Office Tower" not in str(fleet)
     topo = client.get("/api/fleet/topology?demo=1").json()
     node = next(n for n in topo["nodes"] if n["id"] == "gaming-pc")
-    assert node["label"] == "Alienware R7"
+    assert node["label"] == "Alienware PC"
 
 
 def test_lan_device_mac_is_wake_on_lan_eligible(tmp_path, monkeypatch) -> None:
@@ -120,6 +120,7 @@ def test_cards_and_topology_use_the_current_direct_address(settings, monkeypatch
     cards = parse_tailscale_status(raw)["devices"]
     assert next(card for card in cards if card["id"] == "peer")["status_label"] == "Direct"
     hub = NodeHQV2Manager(settings)
+    monkeypatch.setattr("nodehq.services.map_overlays.local_network", lambda: (None, None))
     monkeypatch.setattr(hub, "_tailscale_status_json", lambda: raw)
     monkeypatch.setattr(hub, "_schedule_pings", lambda targets: None)
     link, = hub.get_topology()["links"]

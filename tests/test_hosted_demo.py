@@ -86,10 +86,10 @@ def test_hosted_demo_is_public_read_only_and_sanitized(settings) -> None:
     fleet = client.get("/api/fleet", headers=headers).json()
     names = [d["name"] for d in fleet["devices"]]
     assert names[:3] == ["Mac Studio", "Workstation PC", "iPhone 17 Pro"] or set(names) >= {
-        "Mac Studio", "Workstation PC", "iPhone 17 Pro", "Alienware R7"
+        "Mac Studio", "Workstation PC", "iPhone 17 Pro", "Alienware PC"
     }
     blob = str(fleet)
-    assert "100.64.10." in blob
+    assert "100.64.x." in blob
     assert "100.64.0." not in blob
     assert "AAA" not in blob
     files = client.get("/api/files/list", headers=headers).json()

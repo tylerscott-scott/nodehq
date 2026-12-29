@@ -81,6 +81,38 @@ async function assertNoHorizontalOverflow(page, label) {
   );
 }
 
+async function verifyMapOverlays(page) {
+  const group = page.getByRole("radiogroup", { name: "Map labels" });
+  const radio = name => group.getByRole("radio", { name, exact: true });
+  const labels = page.locator("#constellation-svg .const-node-title");
+  assert.ok(await radio("Host").isChecked());
+  assert.ok((await labels.allTextContents()).includes("mac-studio"));
+  await radio("Host").press("ArrowRight");
+  assert.ok(await radio("IP").isChecked());
+  assert.equal(await labels.count(), 5);
+  assert.ok((await labels.allTextContents()).every(value => /^100\.64\.x\.\d+$/.test(value)));
+  assert.equal(await page.evaluate(() => localStorage.getItem("nodehq.mapOverlay")), "ip");
+  assert.ok(await group.evaluate(bar =>
+    bar.getBoundingClientRect().bottom <= document.getElementById("constellation-svg").getBoundingClientRect().top));
+  assert.ok(await labels.evaluateAll(texts => {
+    const boxes = texts.map(t => t.previousElementSibling.getBBox());
+    const width = texts[0].ownerSVGElement.viewBox.baseVal.width;
+    return boxes.every((b, i) => b.x >= 0 && b.x + b.width <= width && boxes.slice(i + 1).every(c =>
+      b.x + b.width <= c.x || c.x + c.width <= b.x || b.y + b.height <= c.y || c.y + c.height <= b.y));
+  }));
+  const { width, height } = page.viewportSize();
+  await assertNoHorizontalOverflow(page, "map-ip-" + width);
+  await screenshot(page, `map-ip-${width}x${height}.png`);
+  for (const name of ["Wi-Fi", "Latency"]) {
+    await radio(name).check();
+    assert.equal(await labels.count(), 0);
+    assert.equal(await page.locator(".const-node").count(), 6);
+  }
+  await radio("MAC").check();
+  assert.deepEqual(await labels.allTextContents(), ["xx:xx:xx:xx:xx:47"]);
+  await radio("Host").check();
+}
+
 async function verifyQR(page, theme) {
   const errors = [];
   const collect = message => { if (message.type() === "error") errors.push(message.text()); };
@@ -193,7 +225,7 @@ async function verifyDemo(BASE_URL) {
   assert.ok(await page.locator("#mode-dot.dot-amber").count());
   assert.ok(await page.locator("#tailnet-dot.dot-amber").count());
   assert.ok(title.includes("NodeHQ"), `Expected NodeHQ title, got ${title}`);
-  assert.ok((await page.textContent("#fleet-grid")).includes("Alienware R7"));
+  assert.ok((await page.textContent("#fleet-grid")).includes("Alienware PC"));
   assert.ok((await page.textContent("#fleet-grid")).includes("Mac Studio"));
   assert.ok((await page.textContent("#fleet-grid")).includes("Workstation PC"));
   assert.ok((await page.textContent("#fleet-grid")).includes("iPhone 17 Pro"));
@@ -259,6 +291,7 @@ async function verifyDemo(BASE_URL) {
   // Constellation Map + WoL
   await page.click("#tab-btn-constellation");
   await page.waitForSelector("#constellation-svg .const-node");
+  await verifyMapOverlays(page);
   await page.click('.const-node[data-node-id="gaming-pc"]');
   assert.match(await page.textContent("#focus-node-sub"), /Status: Not on Tailscale$/);
   await page.click("#wol-device-btn");
@@ -541,6 +574,7 @@ async function verifyDemo(BASE_URL) {
   // Mobile Constellation
   await mPage.click('.mobile-bottom-nav [data-tab="constellation"]');
   await mPage.waitForSelector("#constellation-svg .const-node");
+  await verifyMapOverlays(mPage);
   await assertNoHorizontalOverflow(mPage, "constellation-390x844");
   await screenshot(mPage, "v2-fleet-constellation-390x844.png");
 
