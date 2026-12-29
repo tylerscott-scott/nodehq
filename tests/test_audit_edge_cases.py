@@ -167,10 +167,16 @@ def test_dotenv_quoted_values_with_trailing_comments(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("quote", ['"', "'"])
 def test_dotenv_comment_ending_in_value_quote(monkeypatch, tmp_path, quote):
-    monkeypatch.setattr(os, "environ", {})
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(os, "environ", {
+        "NODEHQ_TESTING": "1",
+        "FILE_BROWSER_ROOT": str(tmp_path / "shared"),
+    })
     config = tmp_path / "settings.txt"
     config.write_text(
         f"LOCAL_LLM_LABEL={quote}Lab #2{quote} # note ends with {quote}\n",
         encoding="utf-8",
     )
-    assert load_settings(config).local_llm_label == "Lab #2"
+    settings = load_settings(config)
+    assert settings.local_llm_label == "Lab #2"
+    assert settings.file_browser_root == (tmp_path / "shared").resolve()
