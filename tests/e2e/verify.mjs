@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createServer } from "node:net";
 import { once } from "node:events";
 import path from "node:path";
+import { verifyLive, verifyReadOnly, verifyFeedback, verifyIdle } from "./regressions.mjs";
+
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
-const PROOF_DIR = process.env.NODEHQ_PROOF_DIR || path.join(ROOT, "proof");
+const PROOF_DIR = path.resolve(process.env.NODEHQ_PROOF_DIR || path.join(ROOT, "proof"));
 
 function findChrome() {
   const names = ["chromium", "google-chrome", "chromium-browser"];
@@ -44,17 +46,7 @@ if (process.argv.includes("--check")) {
   process.exit(0);
 }
 
-const listener = createServer();
-listener.listen(0, "127.0.0.1");
-await once(listener, "listening");
-const PORT = listener.address().port;
-await new Promise(resolve => listener.close(resolve));
-
 mkdirSync(PROOF_DIR, { recursive: true });
-const work = mkdtempSync(path.join(PROOF_DIR, "e2e-"));
-const SHARED_DIR = path.join(work, "shared");
-mkdirSync(SHARED_DIR);
-const BASE_URL = `http://127.0.0.1:${PORT}`;
 
 async function waitForHealth(url, timeoutMs = 15000) {
   const start = Date.now();
@@ -131,38 +123,62 @@ async function verifyQR(page, theme) {
   assert.deepEqual(errors, []);
 }
 
-const server = spawn(
-  existsSync(path.join(ROOT, ".venv/bin/python")) ? path.join(ROOT, ".venv/bin/python") : "python3",
-  ["-m", "nodehq"],
-  {
+async function withServer(mode, check) {
+  const listener = createServer();
+  listener.listen(0, "127.0.0.1");
+  await once(listener, "listening");
+  const port = listener.address().port;
+  await new Promise(resolve => listener.close(resolve));
+
+  const work = mkdtempSync(path.join(PROOF_DIR, "e2e-"));
+  const shared = path.join(work, "shared");
+  mkdirSync(shared);
+  // Exercise the live API and storage without discovering the developer's devices.
+  writeFileSync(path.join(work, "tailscale"), `#!/bin/sh
+echo '{"BackendState":"Running","Self":{"HostName":"lab","OS":"linux","Online":true},"Peer":{}}'
+`, {mode: 0o755});
+  // The launcher must discover settings in its working directory, as after init.
+  writeFileSync(path.join(work, ".env"), 'NODEHQ_PORT="' + port + '" # temporary port\n');
+  const python = path.join(ROOT, ".venv/bin/python");
+  const server = spawn(existsSync(python) ? python : "python3", ["-m", "nodehq"], {
     cwd: work,
     env: {
-      ...process.env,
-      PYTHONPATH: ROOT,
-      TMPDIR: work,
+      PATH: work + path.delimiter + process.env.PATH,
+      HOME: work, TMPDIR: work, PYTHONPATH: ROOT, PYTHONDONTWRITEBYTECODE: "1",
       NODEHQ_HOST: "127.0.0.1",
-      NODEHQ_PORT: String(PORT),
-      TAILSCALE_ALLOWED_USERS: "",
-      NODEHQ_API_TOKEN: "",
-      NODEHQ_ALLOWED_ORIGINS: "",
-      FILE_BROWSER_ROOT: SHARED_DIR,
-      NODEHQ_DB_PATH: ":memory:",
-      NODEHQ_DEMO: "1",
-      NODEHQ_ALLOW_NO_AUTH: "1",
-      TERMINAL_MODE: "sandbox",
+      TAILSCALE_ALLOWED_USERS: mode === "live" ? "operator@example.test" : "",
+      FILE_BROWSER_ROOT: shared, NODEHQ_DB_PATH: ":memory:", TERMINAL_MODE: "sandbox",
+      NODEHQ_DEMO: mode === "live" ? "0" : "1",
+      NODEHQ_ALLOW_NO_AUTH: mode === "demo" ? "1" : "0",
+      NODEHQ_HOSTED_DEMO: mode === "hosted" ? "1" : "0",
     },
     stdio: ["ignore", "ignore", "inherit"],
+  });
+  const stopped = new Promise(resolve => server.once("close", resolve));
+  server.on("error", error => console.error(error.message));
+  const url = `http://127.0.0.1:${port}`;
+  try {
+    await waitForHealth(url + "/api/health");
+    await check(url);
+  } finally {
+    server.kill("SIGTERM");
+    const forceStop = setTimeout(() => server.kill("SIGKILL"), 5000);
+    await stopped;
+    clearTimeout(forceStop);
+    rmSync(work, { recursive: true, force: true });
   }
-);
+}
 
-const stopped = new Promise(resolve => server.once("close", resolve));
-server.on("error", error => console.error(error.message));
-let browser;
+const browser = await chromium.launch(launchOptions);
 try {
-  await waitForHealth(`${BASE_URL}/api/health`);
+  await withServer("live", url => verifyLive(browser, url, screenshot, assertNoHorizontalOverflow));
+  await withServer("hosted", url => verifyReadOnly(browser, url));
+  await withServer("demo", verifyDemo);
+} finally {
+  await browser.close();
+}
 
-  browser = await chromium.launch(launchOptions);
-
+async function verifyDemo(BASE_URL) {
   // 1. Desktop 1440x900 @ 2x
   const desktopCtx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2, permissions: ["clipboard-read", "clipboard-write"] });
   const page = await desktopCtx.newPage();
@@ -182,6 +198,11 @@ try {
   assert.ok((await page.textContent("#fleet-grid")).includes("Workstation PC"));
   assert.ok((await page.textContent("#fleet-grid")).includes("iPhone 17 Pro"));
   await assertNoHorizontalOverflow(page, "connections-1440x900");
+  const logo = page.locator("header .brand-logo");
+  assert.ok(await logo.isVisible());
+  assert.equal(await logo.getAttribute("src"), "/static/icon-192.png");
+  await logo.evaluate(img => img.decode());
+  assert.equal(await logo.evaluate(img => img.naturalWidth), 192);
   await screenshot(page, "v2-connections-home-1440x900.png");
   await screenshot(page, "v21-library-1440x900.png");
   await verifyQR(page, "glacier");
@@ -253,6 +274,8 @@ try {
   await assertNoHorizontalOverflow(page, "local-ai-1440x900");
   await screenshot(page, "v2-local-ai-speedtest-1440x900.png");
 
+  await verifyFeedback(page);
+
   // Files & Clipboard Sync
   await page.click("#tab-btn-files");
   await page.waitForSelector(".file-row");
@@ -321,6 +344,7 @@ try {
     document.querySelector("#term-input-form").requestSubmit();
   });
   await page.waitForFunction(() => document.querySelector("#term-output").textContent.includes("$ help"));
+  assert.equal(await page.textContent("#term-cwd"), "/demo/models");
   assert.equal(await page.textContent("#term-active-label"), "mac-studio.tailnet.ts.net · local-ai");
 
   // Exercise failure and recovery without connecting the test server to a real tailnet.
@@ -361,6 +385,7 @@ try {
   assert.equal(await page.textContent("#kpi-draft-pct"), "N/A");
   assert.equal(await page.textContent("#kpi-ttft"), "");
   assert.ok(await page.locator("#job-blender").isHidden());
+  await verifyIdle(page);
   await page.route("**/api/services?*", route => route.fulfill({ status: 500, json: { detail: "Service probe failed" } }));
   await page.click("#tab-btn-services");
   await page.waitForFunction(() => document.querySelector("#connection-message").textContent.includes("Service probe failed"));
@@ -374,6 +399,7 @@ try {
   await page.route("**/api/files/list?*", route => route.fulfill({ status: 500, json: { detail: "Directory unavailable" } }));
   await page.click("#tab-btn-files");
   await page.waitForFunction(() => document.querySelector("#connection-message").textContent.includes("Directory unavailable"));
+  await page.locator("#files-list").getByText("Directory unavailable").waitFor();
   await page.unroute("**/api/files/list?*");
   await page.click("#tab-btn-files");
   await page.waitForSelector("#connection-error", { state: "hidden" });
@@ -580,13 +606,4 @@ try {
   await mobileCtx.close();
 
   console.log("NodeHQ desktop and mobile browser checks passed.");
-} finally {
-  try { await browser?.close(); }
-  finally {
-    server.kill("SIGTERM");
-    const forceStop = setTimeout(() => server.kill("SIGKILL"), 5000);
-    await stopped;
-    clearTimeout(forceStop);
-    rmSync(work, { recursive: true, force: true });
-  }
 }

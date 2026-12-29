@@ -2,14 +2,20 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-if [[ -x .venv/bin/pytest ]]; then
-  .venv/bin/pytest -q
-elif command -v pytest >/dev/null; then
-  pytest -q
-else
-  echo "pytest is missing. Install requirements-dev.txt in your virtual environment." >&2
-  exit 1
+# Use the same interpreter as the browser test server.
+python=python3
+if [[ -x .venv/bin/python ]]; then
+  python=.venv/bin/python
 fi
+if ! "$python" -c 'import pytest' 2>/dev/null; then
+  if [[ ! -x .venv/bin/python ]]; then
+    python3 -m venv .venv
+    python=.venv/bin/python
+  fi
+  "$python" -m pip --require-virtualenv install -r requirements-dev.txt
+fi
+"$python" -m pytest -q
+
 node --check nodehq/static/app.js
 node --check nodehq/static/clipboard.js
 node --check nodehq/static/transfers.js

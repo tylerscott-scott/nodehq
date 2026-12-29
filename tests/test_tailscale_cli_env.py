@@ -44,3 +44,19 @@ def test_macos_app_fallback_when_tailscale_not_on_path(monkeypatch):
     monkeypatch.setattr(tailscale.os, "access", lambda path, mode: path == tailscale.MAC_APP_CLI)
     monkeypatch.setattr(tailscale.os.path, "isfile", lambda path: path == tailscale.MAC_APP_CLI)
     assert tailscale.tailscale_cli() == tailscale.MAC_APP_CLI
+
+
+def test_ping_uses_cli_environment(settings, monkeypatch):
+    from nodehq.services.v2_hub import NodeHQV2Manager
+
+    monkeypatch.delenv("TERM", raising=False)
+    monkeypatch.delenv("SHLVL", raising=False)
+
+    def fake_run(cmd, **kwargs):
+        assert cmd[1] == "ping"
+        assert kwargs["env"]["TERM"] == "dumb"
+        assert kwargs["env"]["TAILSCALE_BE_CLI"] == "1"
+        return subprocess.CompletedProcess(cmd, 0, stdout="pong from lab via DERP(test) in 7ms", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert NodeHQV2Manager(settings)._ping_once("lab") == (7.0, "derp")

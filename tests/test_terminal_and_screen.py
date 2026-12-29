@@ -193,3 +193,19 @@ def test_real_tmux_immediate_and_delayed_output(settings, monkeypatch):
                     reader.submit(wait_for_delayed_output).result(timeout=6)
         finally:
             subprocess.run(["tmux", "kill-server"], timeout=5, check=False)
+
+
+def test_demo_session_paths_match_attach_and_pwd(client: TestClient) -> None:
+    path = "/api/terminal/sessions?demo=1"
+    created = client.post(path, json={"name": "scratch"}).json()["session"]
+    assert created["cwd"] == "/demo"
+    sessions = client.get(path).json()["sessions"]
+    expected = {"local-ai": "/demo/models", "dev": "/demo/app", "scratch": "/demo"}
+    assert {s["name"]: s["cwd"] for s in sessions} == expected
+    for name, cwd in expected.items():
+        with client.websocket_connect(
+            f"ws://localhost/ws/terminal?demo=1&session={name}", headers={"Origin": "http://localhost"}
+        ) as ws:
+            assert ws.receive_json()["cwd"] == cwd
+            ws.send_json({"type": "input", "data": "pwd"})
+            assert ws.receive_json()["lines"] == [cwd]

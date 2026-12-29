@@ -459,6 +459,8 @@ export function initTransfers({ state, apiUrl, onDelivered }) {
     card.classList.toggle("is-readonly", ro);
     notice.hidden = !ro;
     pick.disabled = ro;
+    if (ro) pick.title = notice.textContent;
+    else pick.removeAttribute("title");
     input.disabled = ro;
 
     if (ro) {
