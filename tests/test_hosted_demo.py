@@ -84,9 +84,9 @@ def test_hosted_demo_is_public_read_only_and_sanitized(settings) -> None:
     assert meta["demo_mode"] is True
     assert meta["read_only"] is True
     fleet = client.get("/api/fleet", headers=headers).json()
-    names = [d["name"] for d in fleet["devices"]]
-    assert names[:3] == ["Mac Studio", "Workstation PC", "iPhone 17 Pro"] or set(names) >= {
-        "Mac Studio", "Workstation PC", "iPhone 17 Pro", "Alienware PC"
+    names = {d["name"] for d in fleet["devices"]}
+    assert names == {
+        "Mac Studio", "Workstation PC", "iPhone 17 Pro", "iPad", "Linux Mini PC", "Alienware PC"
     }
     blob = str(fleet)
     assert "100.64.10." in blob

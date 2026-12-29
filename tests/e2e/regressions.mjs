@@ -102,7 +102,7 @@ export async function verifyReadOnly(browser, url) {
   await page.clock.fastForward(4 * 86400000);
   assert.equal(await page.textContent("#fleet-grid .device-last-seen"), "Last seen 4d ago");
   assert.equal(await badge.textContent(), "Key expired");
-  assert.equal(await page.textContent("#cmd-device-times"), "Key expired — re-authenticate on device");
+  assert.equal(await page.textContent("#cmd-device-times .device-key-warning"), "Key expired — re-authenticate on device");
   await page.click("#cmd-close-btn");
   await page.click("#tab-btn-files");
   for (const id of ["quick-upload-btn", "nodehq-upload-btn", "clipboard-push-btn", "clipboard-pull-btn",
@@ -208,9 +208,84 @@ async function verifyPreview(page) {
   await visibleText(page, "#preview-content", "sample text");
 }
 
+async function verifyLiveKeyWindow(browser, url, days, screenshot, checkWidth) {
+  const mobile = days === 0;
+  const page = await browser.newPage({
+    viewport: mobile ? {width: 390, height: 844} : {width: 1440, height: 900},
+    hasTouch: mobile, isMobile: mobile, timezoneId: "America/Denver",
+    extraHTTPHeaders: {"Tailscale-User-Login": "operator@example.test"},
+  });
+  const start = Date.parse("2026-06-01T12:00:00Z");
+  const iso = seconds => new Date(start + seconds * 1000).toISOString();
+  // The browser is three minutes fast. Only the server can decide when
+  // the warning window opens, and its clock advances between snapshots.
+  await page.clock.install({time: new Date(start + 180000)});
+  let elapsed = 0;
+  await page.route("**/api/fleet?demo=0", route => route.fulfill({json: {
+    mode: "live", updated_at: start / 1000 + elapsed,
+    devices: [
+      {id: "lab", name: "Lab", status: elapsed >= 60 ? "online" : "offline",
+        last_seen: iso(-890), key_expiry: iso(elapsed >= 60 ? 90 * 86400 : 30 + days * 86400),
+        key_expiry_warning: elapsed === 30, key_expired: days === 0 && elapsed === 30},
+      {id: "soon", name: "Soon", status: "online", key_expiry: iso(120), key_expiry_warning: days > 0},
+      {id: "expired", name: "Expired", status: "online", key_expiry: null,
+        key_expired: true, key_expiry_warning: true},
+    ],
+  }}));
+  await page.goto(url);
+  const lab = '[data-device-id="lab"]';
+  await visibleText(page, lab + " .device-last-seen", "Last seen 14m ago");
+  if (days > 0) {
+    assert.equal(await page.textContent('[data-device-id="soon"] .device-key-warning'), "Key expires in under an hour");
+  }
+  const warning = lab + " .device-key-warning";
+  const detail = "#cmd-device-times .device-key-warning";
+  assert.equal(await page.locator(warning).count(), 0);
+  if (mobile) await page.tap(lab + " .hw-name");
+  else await page.locator(lab + " [data-menu-device]").press("Enter");
+  await page.waitForSelector("#cmd-device-times .device-key-schedule");
+  assert.equal(await page.locator(detail).count(), 0);
+  await page.fill("#cmd-filter-input", "copy");
+  await page.clock.fastForward(15000);
+  assert.equal(await page.textContent("#cmd-device-times .device-last-seen"), "Last seen 15m ago");
+  elapsed = 30;
+  await page.clock.fastForward(15000);
+  const expected = days ? "Key expires in 7 days" : "Key expired";
+  await visibleText(page, warning, expected);
+  await visibleText(page, detail, days ? expected : "Key expired — re-authenticate on device");
+  assert.equal(await page.inputValue("#cmd-filter-input"), "copy");
+  assert.equal(await page.locator("#cmd-device-times .device-time-absolute").count(), 2);
+  await checkWidth(page, "key warning window " + days);
+  await screenshot(page, "live-key-window-" + days + ".png");
+  // The peer comes back online with a renewed key while details are open.
+  elapsed = 60;
+  await page.clock.fastForward(30000);
+  await page.waitForSelector("#cmd-device-times .device-key-schedule");
+  assert.equal(await page.locator(warning).count(), 0);
+  assert.equal(await page.locator(detail).count(), 0);
+  assert.equal(await page.locator(".device-last-seen").count(), 0);
+  await page.click("#cmd-close-btn");
+  await page.click('[data-device-id="expired"] .device-key-warning');
+  await page.clock.fastForward(15000);
+  assert.equal(await page.textContent(detail), "Key expired — re-authenticate on device");
+  assert.equal(await page.locator("#cmd-device-times .device-time-absolute").count(), 0);
+  if (!mobile) {
+    await page.click("#cmd-close-btn");
+    const qr = page.locator(lab + " .hw-qr");
+    await qr.press("Enter");
+    await page.waitForSelector(".qr-sheet[open]");
+    await page.clock.fastForward(30000);
+    await page.keyboard.press("Escape");
+    await page.waitForSelector(".qr-sheet", {state: "hidden"});
+    assert.ok(await qr.evaluate(el => document.activeElement === el));
+  }
+  await page.close();
+}
+
 export async function verifyLive(browser, url, screenshot, checkWidth) {
   const setup = await fetch(url);
   assert.ok(setup.ok && (await setup.text()).includes("serve --bg --https=" + new URL(url).port));
+  for (const days of [7, 0]) await verifyLiveKeyWindow(browser, url, days, screenshot, checkWidth);
   for (const width of [1440, 390]) {
     const mobile = width === 390;
     const page = await browser.newPage({

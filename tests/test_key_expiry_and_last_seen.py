@@ -23,6 +23,7 @@ def isolated_fleet(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 def assert_no_times(device: dict) -> None:
     assert device["key_expiry"] is None
     assert device["key_expires_in_days"] is None
+    assert device["key_expired"] is False
     assert device["key_expiry_warning"] is False
     assert device["last_seen"] is None
 
@@ -45,8 +46,41 @@ def test_host_and_peer_expiry_window(delta: timedelta, warning: bool) -> None:
     for device in devices:
         assert datetime.fromisoformat(device["key_expiry"]) == expiry
         assert device["key_expires_in_days"] == pytest.approx(delta.total_seconds() / 86400)
+        assert device["key_expired"] is (delta <= timedelta(0))
         assert device["key_expiry_warning"] is warning
         assert device["last_seen"] is None
+
+
+@pytest.mark.parametrize("expiry", [None, "invalid", "2026-07-01T12:00:00Z", "2026-05-31T12:00:00Z"])
+def test_expired_flag_overrides_missing_or_future_expiry(monkeypatch: pytest.MonkeyPatch, expiry: str | None) -> None:
+    monkeypatch.setenv(WARN_ENV, "0")
+    node = {"Expired": True}
+    if expiry is not None:
+        node["KeyExpiry"] = expiry
+    raw = {"Self": dict(node, ID="host"), "Peer": {"p": dict(node, ID="peer")}}
+    devices = fleet.parse_tailscale_status(raw, now=NOW.timestamp(), wol_allowlist=())["devices"]
+    assert {d["id"] for d in devices} == {"host", "peer"}
+    for device in devices:
+        assert device["key_expired"] is True
+        assert device["key_expiry_warning"] is True
+        if expiry == "2026-05-31T12:00:00Z":
+            assert device["key_expiry"] == (NOW - timedelta(days=1)).isoformat()
+            assert device["key_expires_in_days"] == -1
+        else:
+            assert device["key_expiry"] is None
+            assert device["key_expires_in_days"] is None
+
+
+@pytest.mark.parametrize("days", [7, 0])
+def test_warning_begins_at_cutoff_on_next_snapshot(monkeypatch: pytest.MonkeyPatch, days: int) -> None:
+    monkeypatch.setenv(WARN_ENV, str(days))
+    expiry = NOW + timedelta(days=days)
+    raw = {"Self": {"KeyExpiry": expiry.isoformat(), "Expired": False}}
+    for offset, warning in [(-1, False), (0, True)]:
+        data = fleet.parse_tailscale_status(raw, now=NOW.timestamp() + offset, wol_allowlist=())
+        device, = data["devices"]
+        assert device["key_expiry_warning"] is warning
+        assert device["key_expired"] is (warning and days == 0)
 
 
 @pytest.mark.parametrize("value", [
@@ -74,13 +108,15 @@ def test_last_seen_is_independent_of_connection_and_expiry() -> None:
     raw = {"Peer": {
         "a": {"ID": "a", "Online": True, "LastSeen": "2026-06-01T05:46:00.123456789-06:00",
               "KeyExpiry": "invalid"},
-        "b": {"ID": "b", "Online": False, "LastSeen": "2026-06-01T11:46:00Z",
+        "b": {"ID": "b", "Online": False, "Active": True, "LastSeen": "2026-06-01T11:46:00Z",
               "KeyExpiry": "2026-06-08T14:00:00+02:00"},
         "c": {"ID": "c", "Online": False, "LastSeen": "invalid", "KeyExpiry": "2026-06-01T08:00:00Z"},
     }}
     data = fleet.parse_tailscale_status(raw, now=NOW.timestamp(), wol_allowlist=())
     a, b, c = data["devices"]
     assert a["status"] == "online" and b["status"] == "offline"
+    assert b["status_label"] == "Offline"
+    assert data["summary"]["offline"] == 2 and data["summary"]["idle"] == 0
     assert datetime.fromisoformat(a["last_seen"]) == NOW - timedelta(minutes=14) + timedelta(microseconds=123456)
     assert a["key_expiry_warning"] is False
     assert datetime.fromisoformat(b["last_seen"]) == NOW - timedelta(minutes=14)

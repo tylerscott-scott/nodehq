@@ -99,6 +99,11 @@ async function verifyDeviceTimes(page, openDetails = false) {
     await detail.waitFor();
     assert.equal(await detail.getAttribute("title"), await label.getAttribute("title"));
     assert.equal(await detail.innerText(), await label.innerText());
+    const absolute = page.locator("#cmd-device-times .device-time-absolute");
+    assert.ok(await absolute.isVisible());
+    assert.equal(await absolute.textContent(), await label.getAttribute("title"));
+    assert.ok(await absolute.evaluate(el => el.scrollWidth <= el.clientWidth + 1 &&
+      el.getBoundingClientRect().bottom <= document.getElementById("cmd-device-head").getBoundingClientRect().bottom));
     const kind = label === warning ? "expiry" : "last-seen";
     await screenshot(page, `device-${kind}-${page.viewportSize().width}.png`);
     await page.click("#cmd-close-btn");
@@ -214,8 +219,8 @@ async function verifyDemo(BASE_URL) {
   await page.waitForFunction(() => document.querySelectorAll(".hw-card").length === 6);
   const title = await page.title();
   assert.equal(await page.textContent("#mode-label"), "Demo");
-  assert.ok(await page.locator("#mode-dot.dot-amber").count());
-  assert.ok(await page.locator("#tailnet-dot.dot-amber").count());
+  assert.ok(await page.locator("#mode-dot.dot-info").count());
+  assert.ok(await page.locator("#tailnet-dot.dot-info").count());
   assert.ok(title.includes("NodeHQ"), `Expected NodeHQ title, got ${title}`);
   assert.ok((await page.textContent("#fleet-grid")).includes("Alienware PC"));
   assert.ok((await page.textContent("#fleet-grid")).includes("Mac Studio"));
@@ -249,6 +254,15 @@ async function verifyDemo(BASE_URL) {
   await verifyDeviceTimes(page);
   for (const theme of ["glacier", "slate", "dusk"]) {
     await page.waitForSelector("body.theme-" + theme);
+    const dot = await page.locator("#mode-dot").evaluate(el => getComputedStyle(el).backgroundColor);
+    assert.equal(dot, theme === "glacier" ? "rgb(11, 79, 168)" : "rgb(120, 199, 255)");
+    const wallpaper = page.locator(".wallpaper-layer");
+    if (theme === "slate") {
+      assert.match(await wallpaper.evaluate(el => getComputedStyle(el).backgroundImage), /rgba\(10, 132, 255,/);
+    }
+    if (theme === "dusk") {
+      assert.match(await wallpaper.evaluate(el => getComputedStyle(el).backgroundBlendMode), /luminosity/);
+    }
     if (theme !== "glacier") await verifyQR(page, theme);
     await screenshot(page, "desktop-metrics-" + theme + ".png");
     await page.click("#theme-cycle-btn");
@@ -573,6 +587,13 @@ async function verifyDemo(BASE_URL) {
   await mPage.waitForSelector("#constellation-svg .const-node");
   await assertNoHorizontalOverflow(mPage, "constellation-390x844");
   await screenshot(mPage, "v2-fleet-constellation-390x844.png");
+  await mPage.click("#mob-theme-btn");
+  const idle = mPage.locator('[data-node-id="ipad"] .const-node-dot');
+  const relay = mPage.locator('#constellation-svg line[stroke-dasharray="6 4"]');
+  assert.equal(await idle.evaluate(el => getComputedStyle(el).fill), "rgb(120, 199, 255)");
+  assert.equal(await relay.evaluate(el => getComputedStyle(el).stroke), "rgb(120, 199, 255)");
+  await mPage.click("#mob-theme-btn");
+  await mPage.click("#mob-theme-btn");
 
   // Mobile Quick-Action bottom sheet
   await mPage.click("#mob-bottom-search-btn");

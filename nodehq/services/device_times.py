@@ -33,12 +33,17 @@ def tailscale_time(value: object) -> datetime | None:
 
 def device_times(
     now: datetime, *, expiry: datetime | None = None, seen: datetime | None = None,
-    warn_days: int = DEFAULT_WARN_DAYS,
+    warn_days: int = DEFAULT_WARN_DAYS, expired: bool = False,
 ) -> dict[str, Any]:
+    # A scheduled expiry in the future cannot tell us when an already
+    # expired key stopped working. Don't publish a contradictory countdown.
+    if expired and expiry and expiry > now:
+        expiry = None
     days = (expiry - now) / timedelta(days=1) if expiry else None
     return {
         "key_expiry": expiry.isoformat() if expiry else None,
         "key_expires_in_days": days,
-        "key_expiry_warning": days is not None and days <= warn_days,
+        "key_expired": expired or (expiry is not None and expiry <= now),
+        "key_expiry_warning": expired or (days is not None and days <= warn_days),
         "last_seen": seen.isoformat() if seen else None,
     }

@@ -225,7 +225,7 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
     return {
         "mode": "demo",
         "tailnet": "example.tailnet.ts.net",
-        "updated_at": round(t, 2),
+        "updated_at": snapshot.timestamp(),
         "summary": {
             "total": 6,
             "online": 3,
@@ -403,8 +403,8 @@ def parse_tailscale_status(
         host = node.get("HostName") or dns_name.split(".")[0] or "unknown"
         os_name = node.get("OS") or "unknown"
         online = bool(node.get("Online", is_self))
-        active = bool(node.get("Active", online))
-        status = "online" if online else ("idle" if active else "offline")
+        # Active describes recent traffic, even for a peer that went offline.
+        status = "online" if online else "offline"
         transport, relay = peer_transport(node)
 
         hostnames = {str(host).lower(), dns_name.lower(), dns_name.split(".")[0].lower()}
@@ -436,6 +436,7 @@ def parse_tailscale_status(
             "status_label": status_label,
             **device_times(
                 snapshot, expiry=tailscale_time(node.get("KeyExpiry")),
+                expired=node.get("Expired") is True,
                 seen=tailscale_time(node.get("LastSeen")), warn_days=warn_days,
             ),
             "footer": f"{ip} · {status_label}",
@@ -485,7 +486,7 @@ def parse_tailscale_status(
         "mode": "live",
         "tailnet": magic_suffix or "local-tailnet",
         "notice": "" if peers else "No peers found. Check that your other devices have joined this tailnet.",
-        "updated_at": round(t, 2),
+        "updated_at": snapshot.timestamp(),
         "summary": summary,
         "devices": devices,
     }

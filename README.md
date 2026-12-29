@@ -147,9 +147,11 @@ Uploads accept up to **256 MiB per file** and up to 4 MiB per chunk. Each share 
 
 Connections shows a warning on the host or a peer when its key has expired or falls within the warning window, including the exact cutoff. Open the device for details. If the key has expired, sign back in to Tailscale on that device. NodeHQ only reads the status and cannot renew keys.
 
-Offline cards show **Last seen** in minutes, hours or days. Hover over the time on the card or in device details for the exact date and time in your local time zone. If Tailscale supplies no usable time, the card shows **Offline**. In Demo, Workstation PC has four days left and the iPhone was last seen 14 minutes ago. These examples stay the same regardless of live settings.
+Live Connections refreshes every 30 seconds while visible, including any open device details. Countdown and **Last seen** labels use the server's clock. Open a device to see exact dates and times in your local time zone.
 
-Each device in `GET /api/fleet` includes `key_expiry` and `last_seen` as UTC ISO timestamps, `key_expires_in_days` as signed fractional days, and `key_expiry_warning` as a boolean. Missing, zero or invalid timestamps become `null`. A disabled or unknown expiry has no countdown or warning. Online peers can report `last_seen`, but only offline devices display it.
+Offline cards show **Last seen** even if the device recently exchanged traffic. If Tailscale supplies no usable time, the card shows **Offline**. In Demo, Workstation PC starts with four days left and the iPhone was last seen 14 minutes ago. Live settings do not affect these examples.
+
+Each device in `GET /api/fleet` includes `key_expiry` and `last_seen` as UTC ISO timestamps, `key_expires_in_days` as signed fractional days, and the booleans `key_expired` and `key_expiry_warning`. Missing, zero or invalid timestamps become `null`. If Tailscale reports `Expired: true`, NodeHQ shows **Key expired** even without a date. A conflicting future expiry and its countdown become `null`. Otherwise an unknown or disabled expiry produces no warning.
 
 ### Devices and Wake-on-LAN
 
