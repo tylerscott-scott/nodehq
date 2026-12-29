@@ -17,7 +17,7 @@ def _flag(value: Any) -> bool:
     return value is None or type(value) is bool
 
 
-def validate_updates(data: Any) -> dict[str, Any] | None:
+def validate_updates(data: Any, sampled_at: float) -> dict[str, Any] | None:
     """Reject malformed extensions without sacrificing the original v1 counters."""
     if not isinstance(data, dict) or data.keys() != {
         "os", "tailscale", "containers", "boot_time", "uptime_seconds", "reboot_required"
@@ -46,7 +46,12 @@ def validate_updates(data: Any) -> dict[str, Any] | None:
             return None
         try:
             when = datetime.fromisoformat(boot)
-            if when.tzinfo is None or boot != when.isoformat(timespec="seconds"):
+            if when.tzinfo != timezone.utc or boot != when.isoformat(timespec="seconds"):
+                return None
+            # Both reported values truncate fractions. The other counters can
+            # take another 650 ms before the helper stamps the whole sample.
+            elapsed = int(sampled_at) - int(when.timestamp())
+            if not uptime <= elapsed <= uptime + 2:
                 return None
         except ValueError:
             return None
@@ -102,10 +107,12 @@ def for_device(device: dict[str, Any], *, demo: bool, timeout: float = 0.05) -> 
     if device.get("is_self"):
         # The fleet CLI status can be newer than the local daemon cache.
         measured, ts = ts, measured
-    return {**sample, "tailscale": {
-        key: measured.get(key) if measured.get(key) is not None else ts.get(key)
-        for key in ("version", "update_available")
-    }}
+    version, advice = measured.get("version"), measured.get("update_available")
+    if version is None and advice is None:
+        version, advice = ts.get("version"), ts.get("update_available")
+    elif version and version == ts.get("version") and advice is None:
+        advice = ts.get("update_available")
+    return {**sample, "tailscale": {"version": version, "update_available": advice}}
 
 
 def update_count(info: dict[str, Any]) -> int | None:

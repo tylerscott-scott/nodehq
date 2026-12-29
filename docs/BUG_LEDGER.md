@@ -1,5 +1,25 @@
 # Bug ledger
 
+## 2026-12-28 · CC-390 · Update tracking review
+
+Local fixes on `cc390-update-tracking` against `33952d7`.
+
+| Symptom | Cause and fix | Regression |
+| --- | --- | --- |
+| Fleet rendering and the ledger conflicted with the helper changes | Keep both ledger entries and draw badges before passing the fleet request start time to helper tracking. | `tests/e2e/regressions.mjs::verifyHelperCards`, `tests/test_bug_ledger.py::test_bug_ledger_references` |
+| The peer test required a listening helper | Mock connection setup with the shared in-memory transport and parse a real metrics response. | `tests/test_update_tracking.py::test_live_peer_ownership_badges_and_unpairing` |
+| Stalled Tailscale reads could accumulate workers and handles | Run cancellable pipe operations inside the existing probe worker. | `tests/test_update_tracking.py::test_cancel_stalled_pipe`, `tests/test_update_tracking.py::test_stalled_probe_single_flight_discards_late_result` |
+| Docker could exceed its time budget | Share one deadline across pipe writes, reads, socket operations and version retries. | `tests/test_update_tracking.py::test_docker_trickle_cannot_reset_deadline`, `tests/test_update_tracking.py::test_cancel_stalled_pipe`, `tests/test_update_tracking.py::test_docker_age_uses_running_images_and_one_deadline` |
+| Library and Compact kept expired counts | Schedule badge expiry independently of the Live meters and keep only fleet advice after expiry. | `tests/e2e/regressions.mjs::verifyUpdateBadges` |
+| A delayed detail response could overwrite a newer poll | Include helper freshness and compare timestamps and deadlines before replacing counts. | `tests/test_update_tracking.py::test_live_peer_ownership_badges_and_unpairing`, `tests/e2e/regressions.mjs::verifyUpdateBadges` |
+| Duplicate IDs shared a badge | Only unique IDs can own a badge. | `tests/test_update_tracking.py::test_ambiguous_fleet_id_is_not_resolved`, `tests/e2e/regressions.mjs::verifyUpdateBadges` |
+| Tailscale advice could describe a different installed version | Reuse advice for a known version only on an exact match. | `tests/test_update_tracking.py::test_advice_requires_matching_versions`, `tests/e2e/regressions.mjs::verifyUpdateBadges` |
+| Invalid reboot data reached the dashboard | Require canonical UTC and compare uptime with the helper timestamp. | `tests/test_update_tracking.py::test_helper_boot_matches_sample` |
+| Demo Windows telemetry included a configured hostname | Use a synthetic name for both identity fields in every demo mode. | `tests/test_update_tracking.py::test_synthetic_windows_identity_and_uptime` |
+| Demo uptime values drifted apart | Use the same simulated boot for both values. | `tests/test_update_tracking.py::test_synthetic_windows_identity_and_uptime` |
+| Orange and purple appeared in themes and charts | Use blues and neutrals for glass, status and chart colors. | `tests/test_update_tracking.py::test_dashboard_palette_excludes_orange_and_purple` |
+| The device sheet stayed translucent under accessibility preferences | Use the opaque theme surface and turn off both blur properties. | `tests/e2e/verify.mjs::verifyUpdates` |
+
 ## 2026-12-28 · CC-390 · Demo desktop label
 
 Local change on `cc390-update-tracking`. No pull request opened.
@@ -92,6 +112,7 @@ Local fixes on `cc7-nodehq-live-stats-helper`. No pull request opened.
 - Cover the entire observation series in race tests, from the first pending response through recovery and replacement.
 - Count connection attempts separately from credential writes in authorization tests.
 - Treat a failed config read as inconclusive. Only a confirmed pairing change invalidates its readings.
+- Track sample identity and expiry across every view and response that can change a count.
 - Recheck authorization after connection setup, on the socket that will carry the credentials.
 - Apply one filename policy when accepting, publishing and reading files on each platform.
 - Test every route to a private file, including aliases and collision names.

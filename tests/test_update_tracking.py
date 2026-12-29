@@ -1,20 +1,24 @@
 """Synthetic update sources only. No package, daemon or registry access."""
 
+from colorsys import rgb_to_hsv
 from dataclasses import replace
 from datetime import datetime
 import json
 import plistlib
+import re
 import secrets
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import MagicMock, Mock
 
 from fastapi.testclient import TestClient
 import pytest
 
-from nodehq.helper import metrics
+from helper_network import authorized, network, reply, sample
+from nodehq.helper import __main__ as cli, local_http, metrics
 from nodehq.helper import updates as collector
-from nodehq.main import create_app
+from nodehq.helper.updates import _docker_request, _tailscale
+from nodehq.main import STATIC_DIR, create_app
 from nodehq.services import fleet, remote_helper, telemetry, updates
 
 
@@ -53,7 +57,7 @@ def test_linux_os_uptime_and_reboot_marker(machine, tmp_path):
     assert info["reboot_required"] is True
     (tmp_path / "reboot-required").unlink()
     assert collector._reboot_required() is False
-    assert updates.validate_updates(info) == info
+    assert updates.validate_updates(info, machine.time()) == info
     assert telemetry.collect_host_telemetry()["updates"] == info
 
 
@@ -161,7 +165,7 @@ def test_stalled_probe_single_flight_discards_late_result(machine):
     read = Mock(side_effect=lambda: release.wait(2))
     first = probe.start(read)
     try:
-        machine.monotonic = lambda: 102
+        machine.monotonic = lambda: 100 + collector.TTL + 1
         assert probe.start(read) is first
     finally:
         release.set()
@@ -193,6 +197,7 @@ def test_ambiguous_fleet_id_is_not_resolved(client, monkeypatch, tmp_path):
 
 
 def test_helper_optional_extension_and_legacy_metrics(machine, monkeypatch):
+    machine.time = remote_helper.time.time
     for name, value in (("cpu_pct", 10), ("ram", (1, 2)), ("disk", (2, 3)), ("gpu_pct", None)):
         monkeypatch.setattr(metrics._workers[name], "submit",
                             lambda read, value=value: (collector.Probe().start(lambda: value), float("inf")))
@@ -268,20 +273,153 @@ def test_live_peer_ownership_badges_and_unpairing(client, monkeypatch, tmp_path,
                        "Hostinfo": {"Version": "1.70.0"}}},
     })
     collector.collect_updates(1)
-    read = AsyncMock(return_value={"timestamp": remote_helper.time.time(), "updates": updates.demo_updates("windows-pc")})
-    monkeypatch.setattr(remote_helper, "read_snapshot", read)
+    snapshot = {"updates": updates.demo_updates("windows-pc"), **sample()}
+
+    async def respond(host, request):
+        assert authorized(request, token)
+        return reply(json.dumps(snapshot).encode())
+
+    writes = network(monkeypatch, respond)
     host = client.get("/api/fleet/host/updates").json()
     assert host["update_count"] == 13 and host["os"]["name"] == "Ubuntu"
     phone = client.get("/api/fleet/phone/updates").json()
     assert phone["tailscale"] == {"version": "1.70.0", "update_available": None}
     assert phone["boot_time"] is None and phone["update_count"] is None
-    read.assert_not_called()
+    assert not writes
     peer = client.get("/api/fleet/peer/updates").json()
     assert peer["os"]["name"] == "Windows" and peer["update_count"] == 1
+    assert peer["helper"]["timestamp"] == snapshot["timestamp"]
+    assert peer["helper"]["state"] == "live" and 0 < peer["helper"]["fresh_ms"] <= 30000
     assert token not in str(peer)
     devices = client.get("/api/fleet").json()["devices"]
     assert next(d for d in devices if d["id"] == "peer")["update_count"] == 1
     path.write_text("{}")
     unpaired = client.get("/api/fleet/peer/updates").json()
     assert unpaired["boot_time"] is None and unpaired["tailscale"]["version"] is None
-    read.assert_awaited_once()
+    assert writes == ["127.0.0.1"]
+
+
+@pytest.mark.parametrize("is_self", [True, False])
+@pytest.mark.parametrize(("other_version", "expected"), [("1.80.2", True), ("1.78.1", None), (None, None)])
+def test_advice_requires_matching_versions(monkeypatch, is_self, other_version, expected):
+    current = {"version": "1.80.2", "update_available": None}
+    other = {"version": other_version, "update_available": True}
+    info = updates.demo_updates("iphone")
+    info["tailscale"] = other if is_self else current
+    monkeypatch.setattr(collector, "collect_updates", lambda timeout: info)
+    device = {"is_self": is_self, "tailscale": current if is_self else other,
+              "helper": {"state": "live", "updates": info}}
+    result = updates.for_device(device, demo=False)
+    assert result["tailscale"] == {"version": "1.80.2", "update_available": expected}
+    assert updates.update_count(result) == int(expected is True)
+
+
+@pytest.mark.parametrize(("boot", "uptime", "valid"), [
+    ("2026-01-01T00:00:00+00:00", 60, True),
+    ("2026-01-01T00:00:00+00:00", 58, True),
+    ("2026-01-01T00:00:00+00:00", 57, False),
+    ("2026-01-01T00:00:00+00:00", 61, False),
+    ("2026-01-01T00:01:01+00:00", 0, False),
+    ("2026-01-01T01:00:00+01:00", 60, False),
+    ("2026-01-01T00:00:00Z", 60, False),
+    ("2026-01-01T00:00:00", 60, False),
+])
+def test_helper_boot_matches_sample(boot, uptime, valid):
+    info = {**updates.demo_updates("iphone"), "boot_time": boot, "uptime_seconds": uptime}
+    stamp = datetime.fromisoformat("2026-01-01T00:01:00.5+00:00").timestamp()
+    clean = remote_helper.validate({**sample(), "timestamp": stamp, "updates": info})
+    assert ("updates" in clean) is valid
+    assert clean["cpu_pct"] == 20
+
+
+@pytest.mark.parametrize("mode", ["hosted", "forced", "query"])
+def test_synthetic_windows_identity_and_uptime(settings, monkeypatch, mode):
+    cfg = replace(settings, hosted_demo=mode == "hosted", demo_mode=mode != "query",
+                  windows_agent_hostname="private-machine.example.invalid")
+    clock = SimpleNamespace(time=lambda: updates._DEMO_START + 123)
+    monkeypatch.setattr(updates, "time", clock)
+    monkeypatch.setattr("nodehq.main.collect_updates", Mock(side_effect=AssertionError))
+    with TestClient(create_app(cfg), base_url="http://localhost", headers={"X-API-Token": cfg.api_token}) as client:
+        def snapshot():
+            response = client.get("/api/telemetry/windows", params={"demo": int(mode == "query")})
+            assert response.status_code == 200 and cfg.windows_agent_hostname not in response.text
+            data = response.json()
+            assert data["hostname"] == data["source_host"] == "Windows PC"
+            boot = datetime.fromisoformat(data["updates"]["boot_time"]).timestamp()
+            assert data["uptime_seconds"] == data["updates"]["uptime_seconds"] == clock.time() - boot
+            return boot
+
+        first = snapshot()
+        clock.time = lambda: updates._DEMO_START + 3600
+        assert snapshot() == first
+
+
+@pytest.mark.parametrize("stage", ["write", "read"])
+@pytest.mark.parametrize("daemon", ["tailscale", "docker"])
+def test_cancel_stalled_pipe(monkeypatch, windows_pipe, daemon, stage):
+    windows = SimpleNamespace(platform="win32")
+    monkeypatch.setattr(cli, "sys", windows)
+    monkeypatch.setattr(collector, "sys", windows)
+    monkeypatch.setattr(local_http, "time", SimpleNamespace(monotonic=lambda: 10))
+    monkeypatch.setattr(collector, "time", local_http.time)
+    monkeypatch.setattr(cli, "time", local_http.time)
+    windows_pipe.WaitForSingleObject.side_effect = [258] if stage == "write" else [0, 258]
+    # Run directly in the probe worker. A nested timeout thread must never start.
+    monkeypatch.setattr(cli, "threading", Mock(Thread=Mock(side_effect=AssertionError)))
+    if daemon == "tailscale":
+        assert _tailscale() == {"version": None, "update_available": None}
+    else:
+        with pytest.raises(TimeoutError):
+            _docker_request(b"GET /containers/json", 11.5)
+    path, _, _, _, _, flags, _ = windows_pipe.CreateFile.call_args.args
+    assert flags & 0x40000000
+    if daemon == "docker":
+        assert path == r"\\.\pipe\docker_engine" and flags & 0x00100000
+    else:
+        assert path == cli.DAEMON_PIPE
+    assert windows_pipe.WaitForSingleObject.call_args.args[1] == 1500
+    stalled = windows_pipe.operations[-1]
+    stalled.cancel.assert_called_once_with()
+    stalled.GetOverlappedResult.assert_called_once_with(True)
+    windows_pipe.CloseHandle.assert_called_once_with(42)
+
+
+def test_docker_trickle_cannot_reset_deadline(monkeypatch, tmp_path):
+    clock = SimpleNamespace(now=10)
+    clock.monotonic = lambda: clock.now
+    monkeypatch.setattr(collector, "time", clock)
+    monkeypatch.setattr(local_http, "time", clock)
+    monkeypatch.setattr(collector, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(collector, "Path", lambda _: tmp_path)
+    conn = MagicMock()
+    conn.__enter__.return_value = conn
+    monkeypatch.setattr(local_http.socket, "socket", Mock(return_value=conn))
+    chunks = iter([b"HTTP/1.1 200 OK\r\n", b"Content-Length: 2\r\n\r\n", b"[", b"]"])
+
+    def receive(buffer):
+        chunk = next(chunks)
+        clock.now += 0.5
+        buffer[:len(chunk)] = chunk
+        return len(chunk)
+
+    conn.recv_into.side_effect = receive
+    with pytest.raises(TimeoutError):
+        _docker_request(b"GET /containers/json", 11.5)
+    assert conn.recv_into.call_count == 3
+    assert [c.args[0] for c in conn.settimeout.call_args_list] == [1.5, 1.5, 1.5, 1, 0.5]
+    conn.__exit__.assert_called_once()
+
+
+@pytest.mark.parametrize("asset", ["styles.css", "updates-panel.css", "app.js"])
+def test_dashboard_palette_excludes_orange_and_purple(asset):
+    source = (STATIC_DIR / asset).read_text()
+    colors = [tuple(bytes.fromhex(value)) for value in re.findall(r"#([a-fA-F0-9]{6})(?:[a-fA-F0-9]{2})?\b", source)]
+    colors.extend(tuple(map(int, values)) for values in re.findall(
+        r"rgba?\((\d+)[, ]+(\d+)[, ]+(\d+)", source
+    ))
+    assert colors
+    for rgb in colors:
+        hue, saturation, _ = rgb_to_hsv(*(channel / 255 for channel in rgb))
+        if saturation:
+            degrees = hue * 360
+            assert not (15 <= degrees <= 55 or 245 <= degrees <= 315), (asset, rgb)

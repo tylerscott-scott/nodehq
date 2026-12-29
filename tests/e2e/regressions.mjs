@@ -399,3 +399,80 @@ export async function verifyHelperCards(browser, url, screenshot, checkWidth) {
     console.log("Mixed cards, timed-out poll, recovery and delayed responses passed at " + width + "px.");
   }
 }
+
+export async function verifyUpdateBadges(browser, url) {
+  const page = await browser.newPage({
+    viewport: {width: 1440, height: 900},
+    extraHTTPHeaders: {"Tailscale-User-Login": "operator@example.test"},
+  });
+  await page.clock.install();
+  const client = {version: "1.78.1", update_available: true};
+  const reading = (timestamp, pending, version = "1.80.2") => ({
+    state: "live", timestamp, fresh_ms: 5000,
+    updates: {os: {name: "Ubuntu", pending_updates: pending}, tailscale: {version, update_available: null}},
+  });
+  let sample = reading(10, 6);
+  let duplicate = false;
+  let polls = 0;
+  await page.route("**/api/fleet?*", async route => {
+    const peer = {id: "peer", name: "Peer", hostname: "peer", status: "online", os: "linux",
+      tailscale: client, helper: sample, update_count: 6, actions: []};
+    const devices = duplicate ? [{...peer, update_count: 1}, peer] : [peer];
+    await route.fulfill({json: {mode: "live", devices}});
+  });
+  await page.route("**/api/fleet/helpers", route => {
+    polls++;
+    return route.fulfill({json: {peer: reading(13, 2, client.version)}});
+  });
+  const badge = page.locator("#fleet-grid .update-count");
+  await page.goto(url);
+  await visibleText(page, ".update-count", "6 updates");
+  await page.clock.fastForward(5500);
+  assert.equal(await badge.textContent(), "1 update", "Library kept expired helper updates");
+  sample = reading(11, 6);
+  await page.click("#refresh-btn");
+  await visibleText(page, ".update-count", "6 updates");
+  await page.clock.fastForward(3000);
+  await page.click('.view-switch-btn[data-view="compact"]');
+  assert.equal(await badge.textContent(), "6 updates", "New client inherited old version advice");
+  await page.clock.fastForward(2500);
+  assert.equal(await badge.textContent(), "1 update", "Compact restarted the expiry clock");
+  assert.equal(polls, 0);
+
+  // Keep a detail response in flight while the Live view receives a later sample.
+  await page.evaluate(() => {
+    const fetch = window.fetch;
+    window.fetch = async (path, options) => {
+      if (!String(path).startsWith("/api/fleet/peer/updates?")) return fetch(path, options);
+      return new Promise(resolve => { window.finishDetail = info => resolve(Response.json(info)); });
+    };
+  });
+  await page.click('[data-menu-device="peer"]');
+  await page.waitForFunction(() => !!window.finishDetail);
+  await page.evaluate(() => document.querySelector('.view-switch-btn[data-view="live"]').click());
+  await visibleText(page, ".update-count", "3 updates");
+  const older = reading(12, 4);
+  await page.evaluate(info => window.finishDetail(info), {
+    device_id: "peer", helper: older, update_count: 4, ...older.updates,
+  });
+  await page.waitForFunction(() => !document.querySelector("#updates-body").textContent.includes("Checking"));
+  assert.equal(await badge.textContent(), "3 updates", "Late detail replaced a newer poll");
+  await page.click("#cmd-close-btn");
+  await page.click('.view-switch-btn[data-view="library"]');
+  await page.evaluate(() => { delete window.finishDetail; });
+  await page.click('[data-menu-device="peer"]');
+  await page.waitForFunction(() => !!window.finishDetail);
+  const newer = reading(14, 5);
+  await page.evaluate(info => window.finishDetail(info), {
+    device_id: "peer", helper: newer, update_count: 5, ...newer.updates,
+  });
+  await visibleText(page, ".update-count", "5 updates");
+  await page.clock.fastForward(5500);
+  assert.equal(await badge.textContent(), "1 update", "Fresh detail escaped expiry");
+  await page.click("#cmd-close-btn");
+  duplicate = true;
+  await page.click("#refresh-btn");
+  await page.waitForFunction(() => document.querySelectorAll('[data-device-id="peer"]').length === 2);
+  assert.equal(await badge.count(), 0, "Duplicate IDs shared a badge");
+  await page.close();
+}

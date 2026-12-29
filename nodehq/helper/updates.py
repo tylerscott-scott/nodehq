@@ -8,16 +8,17 @@ import os
 import plistlib
 import re
 import shutil
-import socket
 import sys
 import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, wait
 from datetime import datetime, timezone
-from http.client import HTTPException, HTTPResponse
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
+
+from nodehq.helper.local_http import pipe_request, socket_request
 
 TTL = 15 * 60
 TIMEOUT = 1.5
@@ -153,58 +154,28 @@ def _tailscale() -> dict[str, Any]:
     # Reuse the helper's local-only, peers=false daemon reader, including its Windows pipe.
     from nodehq.helper.__main__ import _local_status
 
-    status = _local_status() or {}
+    status = _local_status(TIMEOUT) or {}
     return tailscale_info(status.get("Self") or {}, status)
 
 
-def _docker_body(conn: Any, deadline: float) -> bytes | None:
-    with HTTPResponse(conn) as response:
-        response.begin()
-        if response.status == 400:
-            return None
-        if response.status != 200:
-            raise ValueError
-        limit = 2 * 1024 * 1024
-        body = response.read(limit + 1)
-        if len(body) > limit or time.monotonic() > deadline:
-            raise ValueError
-        return body
-
-
-def _docker_pipe(request: bytes, deadline: float) -> bytes | None:
-    import _winapi
-    import msvcrt
-    from nodehq.helper.__main__ import _PipeReader
-
-    # SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS prevents a pipe server
-    # from impersonating the helper. Never use a network pipe.
-    handle = _winapi.CreateFile(r"\\.\pipe\docker_engine", 0xC0000000, 0, 0, 3, 0x00100000, 0)
-    try:
-        fd = msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY)
-    except OSError:
-        _winapi.CloseHandle(handle)
-        raise
-    with os.fdopen(fd, "r+b", buffering=0) as pipe:
-        if pipe.write(request) != len(request):
-            raise OSError
-        return _docker_body(_PipeReader(pipe), deadline)
-
-
 def _docker_request(request: bytes, deadline: float) -> bytes | None:
-    # The helper must never spawn a CLI. Ignore remote contexts and proxy variables.
+    # Ignore remote contexts and proxy variables. Docker must not impersonate us.
+    limit = 2 * 1024 * 1024
     if time.monotonic() >= deadline:
         raise TimeoutError
     if sys.platform == "win32":
-        return _docker_pipe(request, deadline)
-    path = Path("/var/run/docker.sock")
-    if not path.exists():
-        path = (Path.home() / ".docker/run/docker.sock" if sys.platform == "darwin"
-                else Path(f"/run/user/{os.getuid()}/docker.sock"))
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-        conn.settimeout(max(0, deadline - time.monotonic()))
-        conn.connect(str(path))
-        conn.sendall(request)
-        return _docker_body(conn, deadline)
+        code, body = pipe_request(r"\\.\pipe\docker_engine", request, deadline, limit, anonymous=True)
+    else:
+        path = Path("/var/run/docker.sock")
+        if not path.exists():
+            path = (Path.home() / ".docker/run/docker.sock" if sys.platform == "darwin"
+                    else Path(f"/run/user/{os.getuid()}/docker.sock"))
+        code, body = socket_request(str(path), request, deadline, limit)
+    if code == 400:
+        return None
+    if code != 200:
+        raise ValueError
+    return body
 
 
 def _docker_get(resource: str, deadline: float) -> list[dict[str, Any]]:

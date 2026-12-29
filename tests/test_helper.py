@@ -316,32 +316,22 @@ def test_remote_bind_requires_kernel_tunnel(monkeypatch, token, fields):
     bind.assert_not_called()
 
 
-def test_windows_protected_pipe_status(monkeypatch):
-    import io
-
-    class Pipe(io.BytesIO):
-        def write(self, data):
-            sent.append(bytes(data))
-            return len(data)
-
-    monkeypatch.setattr(cli, "DAEMON_SOCKET", "absent.sock")
-    sent = []
+def test_windows_protected_pipe_status(monkeypatch, windows_pipe):
     body = json.dumps({"BackendState": "Running", "TUN": True, "Self": {
         "ID": "self", "InNetworkMap": True, "TailscaleIPs": ["100.64.10.12"]}}).encode()
-    pipe = Pipe(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
-    connect = Mock(return_value=pipe)
+    windows_pipe.response = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body
     monkeypatch.setattr(cli.sys, "platform", "win32")
-    monkeypatch.setattr("builtins.open", connect)
     cli._check_bind("100.64.10.12")
-    connect.assert_called_once_with(r"\\.\pipe\ProtectedPrefix\Administrators\Tailscale\tailscaled", "r+b", buffering=0)
-    assert pipe.closed and len(sent) == 1
-    assert sent[0].startswith(b"GET /localapi/v0/status?peers=false HTTP/1.1\r\n")
-    assert b"Authorization" not in sent[0]
+    assert windows_pipe.CreateFile.call_args.args[0] == r"\\.\pipe\ProtectedPrefix\Administrators\Tailscale\tailscaled"
+    windows_pipe.CloseHandle.assert_called_once_with(42)
+    sent = windows_pipe.WriteFile.call_args.args[1]
+    assert sent.startswith(b"GET /localapi/v0/status?peers=false HTTP/1.1\r\n")
+    assert b"Authorization" not in sent
     for response in (b"HTTP/1.0 403 Forbidden\r\n\r\n" + body, b"invalid"):
-        connect.return_value = Pipe(response)
+        windows_pipe.response = response
         with pytest.raises(ValueError):
             cli._check_bind("100.64.10.12")
-    connect.side_effect = PermissionError
+    windows_pipe.CreateFile.side_effect = PermissionError
     with pytest.raises(ValueError):
         cli._check_bind("100.64.10.12")
 

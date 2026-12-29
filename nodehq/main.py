@@ -402,7 +402,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         fleet = await asyncio.to_thread(
             get_fleet_status,
             demo=demo,
-            windows_hostname=app.state.settings.windows_agent_hostname,
+            windows_hostname="Windows PC" if demo else app.state.settings.windows_agent_hostname,
             wol_allowlist=cfg.wol_allowlist,
         )
         if not demo:
@@ -431,8 +431,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if device["helper"]["state"] != "live":
                 device["helper"] = (await helpers.poll()).get(device_id, {})
         info = await asyncio.to_thread(updates.for_device, device, demo=simulated, timeout=1.5)
+        helper = device.get("helper", {}) if not simulated and not device.get("is_self") else {}
+        freshness = {key: helper[key] for key in ("state", "timestamp", "fresh_ms") if key in helper}
         return {"mode": fleet["mode"], "device_id": device_id,
-                "update_count": updates.update_count(info), **info}
+                "helper": freshness or None, "update_count": updates.update_count(info), **info}
 
     @app.get("/api/fleet/helpers")
     async def api_helpers(demo: bool | None = Query(default=None)) -> dict[str, Any]:
@@ -452,11 +454,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/telemetry/windows")
     def api_windows_telemetry(demo: bool | None = Query(default=None)) -> dict[str, Any]:
-        telemetry = get_windows_telemetry(
-            demo=_is_demo(demo),
-            hostname=app.state.settings.windows_agent_hostname,
-        )
-        telemetry["updates"] = updates.demo_updates("windows-pc") if _is_demo(demo) else collect_updates()
+        if _is_demo(demo):
+            return get_windows_telemetry(demo=True, hostname="Windows PC")
+        telemetry = get_windows_telemetry(hostname=app.state.settings.windows_agent_hostname)
+        telemetry["updates"] = collect_updates()
         return telemetry
 
     # --- Local AI + Models + Throughput Test + 24h Tokens ---

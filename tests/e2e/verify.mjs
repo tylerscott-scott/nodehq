@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { createServer } from "node:net";
 import { once } from "node:events";
 import path from "node:path";
-import { verifyHelperCards, verifyLive, verifyReadOnly, verifyFeedback, verifyIdle } from "./regressions.mjs";
+import { verifyUpdateBadges, verifyHelperCards, verifyLive, verifyReadOnly, verifyFeedback, verifyIdle } from "./regressions.mjs";
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const PROOF_DIR = path.resolve(process.env.NODEHQ_PROOF_DIR || path.join(ROOT, "proof"));
@@ -136,6 +136,19 @@ async function verifyUpdates(page) {
   assert.ok(await panel.evaluate(el => el.scrollWidth <= el.clientWidth));
   await assertNoHorizontalOverflow(page, "updates-" + width);
   await screenshot(page, `updates-${width}x${height}.png`);
+  if (width >= 1024) {
+    const session = await page.context().newCDPSession(page);
+    for (const [name, value] of [["prefers-contrast", "more"], ["prefers-reduced-transparency", "reduce"]]) {
+      await session.send("Emulation.setEmulatedMedia", {features: [{name, value}]});
+      const style = await page.locator("#cmd-sheet.device-scoped").evaluate(sheet => {
+        const css = getComputedStyle(sheet);
+        return [css.backgroundColor, css.backgroundImage, css.backdropFilter, css.webkitBackdropFilter || "none"];
+      });
+      assert.deepEqual(style, ["rgb(248, 251, 255)", "none", "none", "none"], name);
+    }
+    await session.send("Emulation.setEmulatedMedia", {features: []});
+    await session.detach();
+  }
   await page.click("#cmd-close-btn");
   await page.click('[data-device-id="iphone"] .hw-dots-btn');
   await panel.getByText("None pending").waitFor();
@@ -209,6 +222,7 @@ try {
   await withServer("live", async url => {
     await verifyLive(browser, url, screenshot, assertNoHorizontalOverflow);
     await verifyHelperCards(browser, url, screenshot, assertNoHorizontalOverflow);
+    await verifyUpdateBadges(browser, url);
   });
   await withServer("hosted", url => verifyReadOnly(browser, url));
   await withServer("demo", verifyDemo);

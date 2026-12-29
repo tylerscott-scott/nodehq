@@ -104,6 +104,7 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
     const incoming = device.helper;
     remember(device, started);
     if (device.helper !== incoming) restored.add(device.id);
+    if (fleet.mode === "live") refreshHelperBadge(device, started);
   }
   if (!grid.querySelector(".helper-stats")) return;
   activePoll = new AbortController();
@@ -138,7 +139,6 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
     const status = block.querySelector('[role="status"]');
     status.textContent = `${device.name || device.hostname || device.id}. ${message}`;
     card.state = state;
-    refreshHelperBadge(card.block, card.device);
   }
 
   let timer;
@@ -172,6 +172,7 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
         if (samples && !Object.hasOwn(samples, device.id)) return reloadFleet();
         device.helper = samples?.[device.id] ?? {...device.helper, state: "offline"};
         remember(device, started);
+        refreshHelperBadge(device, started);
         block.querySelector(".helper-values").innerHTML = rows(device.helper);
         showStatus(card);
       }

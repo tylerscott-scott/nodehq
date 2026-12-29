@@ -76,7 +76,7 @@ def validate(data: Any) -> dict[str, Any]:
     if any(not valid_value(key, data[key]) for key in METRICS if key not in missing):
         raise ValueError
     sample = {key: data[key] for key in (*METRICS, "timestamp")}
-    updates = validate_updates(data.get("updates"))
+    updates = validate_updates(data.get("updates"), data["timestamp"])
     if updates is not None:
         sample["updates"] = updates
     return sample

@@ -213,7 +213,7 @@ The dashboard reads its own machine. Pair a [live stats helper](#optional-live-s
 
 Each machine caches local checks in memory for 15 minutes, including unavailable results. Uptime advances between checks. Docker has a shared 1.5-second budget for both reads. Slow readings can appear on the next refresh. Fleet requests use cached helper samples. Opening a paired device can refresh a missing or expired sample. No elevated permissions or new settings are required.
 
-`GET /api/fleet/{device_id}/updates` uses the same authentication as the fleet. It returns `os`, `tailscale`, `containers`, `boot_time`, `uptime_seconds`, `reboot_required` and the fleet's `update_count`. Unknown readings are `null`. The helper's optional `updates` object and host telemetry include only the readings, without container names, image identifiers, package titles or raw daemon output. Demo requests use simulated data only.
+`GET /api/fleet/{device_id}/updates` uses the same authentication as the fleet. It returns `os`, `tailscale`, `containers`, `boot_time`, `uptime_seconds`, `reboot_required` and the fleet's `update_count`. For a paired peer, `helper` reports its state and, when available, the sample's Unix timestamp and remaining freshness in milliseconds (`fresh_ms`). Cards drop helper counts when that time runs out. Unknown readings are `null`. The helper's optional `updates` object and host telemetry include only the readings, without container names, image identifiers, package titles or raw daemon output. Demo requests use simulated data only.
 
 ### Host and model telemetry
 

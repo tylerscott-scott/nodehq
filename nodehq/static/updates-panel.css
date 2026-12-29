@@ -74,6 +74,11 @@
 .update-count { background: #005abb; color: white; }
 
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  #cmd-sheet.device-scoped {
+    background: var(--sheet-bg);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
   #updates-panel, #updates-body, #updates-body small, #updates-body dd {
     background: white;
     color: #07162e;
