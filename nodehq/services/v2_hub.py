@@ -732,12 +732,17 @@ class NodeHQV2Manager:
                 pass
             return "", {}
 
-        chunk_events: list[tuple[float, int]] = []
+        # Each bucket is measured at its last reported token count. Preserve
+        # that event even if a poll runs before the completion is published.
+        buckets: dict[int, int] = {}
+        sample_stamps: dict[int, tuple[int, float]] = {}
+        previous = 0
+        increasing = True
         final: dict[str, Any] = {}
         stamp: tuple[int, float, float] | None = None
         try:
             with httpx.Client(timeout=timeout) as client:
-                before, _ = metadata(client)
+                before, initial = metadata(client)
                 started = time.perf_counter()
                 with client.stream(
                     "POST",
@@ -767,21 +772,37 @@ class NodeHQV2Manager:
                             continue
                         if not isinstance(obj, dict):
                             continue
-                        now = time.perf_counter()
                         # The final stop event can carry the last tokens_predicted
                         # with empty content. Count it, or samples never reach
                         # predicted_n and peak_tps stays unknown.
-                        if isinstance(obj.get("tokens_predicted"), int):
-                            chunk_events.append((now, obj["tokens_predicted"]))
+                        count = obj.get("tokens_predicted")
+                        if not isinstance(count, int) and obj.get("stop") is not True:
+                            continue
+                        now = time.perf_counter()
+                        event = measurement_order(), time.time()
+                        if isinstance(count, int):
+                            increasing = increasing and count >= previous
+                            second = int(now - started) + 1
+                            buckets[second] = buckets.get(second, 0) + count - previous
+                            sample_stamps[second] = event
+                            previous = count
                         if obj.get("stop") is True:
                             final = obj
-                            stamp = measurement_order(), time.time(), now
+                            stamp = (*event, now)
                             break
-                model_path = str(final.get("model_path") or final.get("model") or "")
-                props: dict[str, Any] = {}
-                if stamp and not model_path and before:
+                reported = str(final.get("model_path") or final.get("model") or final.get("model_alias") or "")
+                reported = reported.replace("\\", "/")
+                model_path, props = reported, initial
+                if stamp and before and reported != before:
+                    # A short name cannot identify a file across a model switch.
+                    # Resolve it only against the same path on both sides of the stream.
+                    model_path = ""
                     after, details = metadata(client)
-                    if before == after:
+                    alias = initial.get("model_alias")
+                    if before == after and (
+                        not reported or reported == before.rsplit("/", 1)[-1]
+                        or reported == alias == details.get("model_alias")
+                    ):
                         model_path, props = before, details
         except SpeedtestUnavailableError:
             raise
@@ -795,7 +816,7 @@ class NodeHQV2Manager:
             raise SpeedtestUnavailableError("Incomplete generation stream; no speed test recorded")
         order, completed_at, finished = stamp
         timings = final.get("timings") if isinstance(final.get("timings"), dict) else {}
-        predicted_n = int(timings.get("predicted_n") or final.get("tokens_predicted") or (chunk_events[-1][1] if chunk_events else 0))
+        predicted_n = int(timings.get("predicted_n") or final.get("tokens_predicted") or previous)
         if predicted_n <= 0:
             raise SpeedtestUnavailableError(
                 f"llama-server at {_llama_host_port(base)} returned no generated tokens; no speed test recorded"
@@ -806,24 +827,16 @@ class NodeHQV2Manager:
         prompt_tps = timings.get("prompt_per_second")
         prompt_n = int(timings.get("prompt_n") or 0)
 
-        # Bucket only token counts reported by llama.cpp. Text chunks can contain
-        # arbitrary numbers of tokens, so an aggregate timing alone has no peak.
-        buckets: dict[int, int] = {}
-        previous = 0
-        for timestamp, count in chunk_events:
-            if count < previous:
-                buckets.clear()
-                break
-            second = int(timestamp - started) + 1
-            buckets[second] = buckets.get(second, 0) + count - previous
-            previous = count
-        samples = [{"sec": k, "tps": v} for k, v in sorted(buckets.items())] if previous == predicted_n else []
+        # An aggregate timing alone cannot establish a peak.
+        samples = []
+        if increasing and previous == predicted_n:
+            samples = [{"sec": k, "tps": v} for k, v in buckets.items()]
 
         draft_acc, draft_n = draft_counts(final)
         draft_pct = round(draft_acc / draft_n * 100.0, 1) if draft_n > 0 else None
         # Ollama-backed GGUF files are named sha256-<digest>; show the friendly name.
-        model_path = model_path.replace("\\", "/")
-        model_name = friendly_model_name(model_path, props) if model_path else ""
+        display_path = model_path or reported
+        model_name = friendly_model_name(display_path, props) if display_path else ""
         tps_vals = [x["tps"] for x in samples]
         return SpeedtestResult({
             "ok": True,
@@ -842,7 +855,7 @@ class NodeHQV2Manager:
             "tokens_generated": predicted_n,
             "samples": samples,
             "completed_at": round(completed_at, 2),
-        }, ModelId("llama.cpp", model_path), order)
+        }, ModelId("llama.cpp", model_path), order, sample_stamps)
 
     # --- Allowlisted Services & Blender Render Monitor ---
     def get_blender_status(self, demo: bool = False) -> dict[str, Any]:

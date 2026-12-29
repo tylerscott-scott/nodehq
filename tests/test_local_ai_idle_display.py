@@ -718,3 +718,313 @@ def test_partial_slot_counts_do_not_invent_acceptance(slot, expected):
     idle = service.build_live_snapshot({}, props, IDLE_SLOTS, "", host_telemetry={})
     assert idle["performance"]["draft_accept_pct"] == expected
     assert idle["performance"]["metrics_source"] == ("speedtest" if expected else "last_run")
+
+
+@pytest.mark.parametrize("completion", ["first/sample.gguf", "sample.gguf", "alias", "", "other", "other/sample.gguf"])
+@pytest.mark.parametrize("after", ["stable", "switch", "missing", "renamed"])
+@pytest.mark.parametrize("late_delivery", [False, True])
+def test_benchmark_model_evidence(monkeypatch, settings, completion, after, late_delivery):
+    """Only matching metadata can expand a short completion name to a path."""
+    from nodehq.services.v2_hub import NodeHQV2Manager
+
+    before = {"model_path": r"first\sample.gguf", "model_alias": "alias"}
+    confirmed = {
+        "stable": {**before, "model_path": "first/sample.gguf"},
+        "switch": {**before, "model_path": "second/sample.gguf"},
+        "missing": {},
+        "renamed": {**before, "model_alias": "changed"},
+    }[after]
+    metadata = iter([before, confirmed])
+
+    def respond(request):
+        if request.url.path == "/props":
+            return httpx.Response(200, json=next(metadata))
+        assert request.url.path == "/completion"
+        return httpx.Response(200, json={
+            "stop": True, "model": completion, "tokens_predicted": 17,
+            "timings": {"predicted_per_second": 17, "prompt_per_second": 88, "draft_n": 4, "draft_n_accepted": 1},
+        })
+
+    factory = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kw: factory(transport=httpx.MockTransport(respond)))
+    result = NodeHQV2Manager(settings)._live_speedtest_llamacpp()
+    assert result["avg_tps"] == result["peak_tps"] == 17
+    assert "first/" not in str(result) and "other/" not in str(result)
+    service = LocalAITelemetryService("http://example.invalid")
+    if late_delivery:
+        # A slower generation completes after the stream but before publication.
+        live = service.build_live_snapshot({}, confirmed or before, BUSY_SLOTS, "llamacpp:predicted_tokens_seconds 14",
+                                           host_telemetry={}, now=result["completed_at"])
+        assert live["performance"]["gen_tps"] == 14
+    service.record_speedtest(result)
+    idle = service.build_live_snapshot({}, confirmed or before, [], "", host_telemetry={})
+    perf = idle["performance"]
+    usable = (completion == "first/sample.gguf" and after != "switch"
+              or completion in ("sample.gguf", "") and after in ("stable", "renamed")
+              or completion == "alias" and after == "stable")
+    fields = ("gen_tps", "prompt_tps", "draft_accept_pct", "peak_tps")
+    expected = dict(zip(fields, (17, 88, 25, 17))) if usable else {}
+    sources = dict.fromkeys(expected, "speedtest")
+    if late_delivery:
+        expected["gen_tps"] = 14
+        sources["gen_tps"] = "last_run"
+        expected.setdefault("peak_tps", 14)
+        sources.setdefault("peak_tps", "last_run")
+    assert {k: perf.get(k) for k in fields if perf.get(k) is not None} == expected
+    assert perf.get("metrics_sources", {}) == sources
+    assert perf.get("metrics_measured_at", {}) == dict.fromkeys(expected, result["completed_at"])
+    assert [p["gen_tps"] for p in idle["history"]] == ([17] if usable else []) + ([14] if late_delivery else []) + [None]
+    assert sum(p.get("source") == "speedtest" for p in idle["history"]) == int(usable)
+    assert "first/" not in str(idle) and "second/" not in str(idle)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("busy", [False, True])
+@pytest.mark.parametrize("tie", [False, True])
+@pytest.mark.parametrize("delay", ["slots", "metrics", "host"])
+@pytest.mark.parametrize("intervening", ["empty", "generation", "draft_and_generation", "benchmark", "switch"])
+async def test_endpoint_measurement_order(monkeypatch, busy, tie, delay, intervening):
+    """Pause a mixed poll on either side of /metrics, with or without clock resolution."""
+    service = LocalAITelemetryService("http://example.invalid")
+    waiting, release = asyncio.Event(), asyncio.Event()
+    model = "first/sample"
+    clock = 10
+    monkeypatch.setattr("nodehq.services.local_ai.time", Mock(time=lambda: clock))
+
+    async def pause():
+        waiting.set()
+        await release.wait()
+
+    async def host_lookup(collect):
+        if delay == "host" and not waiting.is_set():
+            await pause()
+        return {}
+
+    monkeypatch.setattr(asyncio, "to_thread", host_lookup)
+
+    async def poll(kind):
+        async def respond(request):
+            path = request.url.path
+            if kind == "slow" and path == "/" + delay:
+                await pause()
+            if path == "/props":
+                return httpx.Response(200, json={"model_path": model})
+            if path == "/slots":
+                slot = {"is_processing": busy if kind == "slow" else kind in ("generation", "draft_and_generation")}
+                if kind in ("slow", "draft_and_generation"):
+                    slot.update(n_accept=1 if kind == "slow" else 3, n_draft=4)
+                return httpx.Response(200, json=[slot])
+            if path == "/metrics":
+                rates = {"slow": "prompt_tokens_seconds 88", "generation": "predicted_tokens_seconds 24",
+                         "draft_and_generation": "predicted_tokens_seconds 24"}
+                return httpx.Response(200, text="llamacpp:" + rates[kind] if kind in rates else "")
+            return httpx.Response(200, json={})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            return await service.get_snapshot(client=client)
+
+    mid, late, end = (10, 10, 10) if tie else (11, 12, 13)
+    async with asyncio.timeout(5):
+        slow = asyncio.create_task(poll("slow"))
+        try:
+            await waiting.wait()
+            clock = mid
+            if intervening == "switch":
+                model = "second/sample"
+            if intervening == "benchmark":
+                service.record_speedtest({"model": model, "avg_tps": 17, "peak_tps": 30}, now=mid)
+            fast = await poll(intervening)
+        finally:
+            clock = late
+            release.set()
+            delayed = await slow
+        clock = end
+        idle = await poll("idle")
+
+    performance = idle["performance"]
+    if intervening == "switch":
+        for snap in (fast, delayed, idle):
+            assert not any(p["prompt_tps"] or p["draft_accept_pct"] for p in snap["history"])
+            assert "metrics_sources" not in snap["performance"]
+        assert performance["draft_accept_pct"] is performance["prompt_tps"] is None
+        return
+
+    has_draft = intervening == "draft_and_generation"
+    benchmark = intervening == "benchmark"
+    speed = 17 if benchmark else None if intervening == "empty" else 24
+    assert fast["performance"]["gen_tps"] == speed
+    assert fast["performance"]["draft_accept_pct"] == (75 if has_draft else None)
+    returned = delayed["performance"]
+    assert returned["gen_tps"] == (None if busy else speed)
+    assert returned["prompt_tps"] == 88
+    if has_draft and not busy:
+        assert returned["draft_accept_pct"] == 75
+        assert returned["draft_accepted"] is returned["draft_total"] is None
+    else:
+        assert returned["draft_accept_pct"] == 25
+        assert (returned["draft_accepted"], returned["draft_total"]) == (1, 4)
+    assert performance["draft_accepted"] is performance["draft_total"] is None
+    assert (performance["gen_tps"], performance["prompt_tps"], performance["draft_accept_pct"],
+            performance.get("peak_tps")) == (speed, 88, 75 if has_draft else 25, 30 if benchmark else speed)
+
+    prompt_time = late if delay == "slots" else 10
+    times = {"prompt_tps": prompt_time, "draft_accept_pct": mid if has_draft else 10}
+    sources = {
+        "prompt_tps": "last_run" if busy and (delay == "slots" or speed is None) else "cached",
+        "draft_accept_pct": "last_run" if has_draft or (busy and speed is None) else "cached",
+    }
+    if speed is not None:
+        times.update(gen_tps=mid, peak_tps=mid)
+        source = "speedtest" if benchmark else "last_run"
+        sources.update(gen_tps=source, peak_tps=source)
+    assert performance["metrics_measured_at"] == times
+    assert performance["metrics_sources"] == sources
+    assert set(performance["metrics_filled"]) == sources.keys() - {"peak_tps"}
+    labels = set(sources.values())
+    assert performance["metrics_source"] == (labels.pop() if len(labels) == 1 else "mixed")
+    filled = set() if busy else sources.keys() - {"prompt_tps", "draft_accept_pct"}
+    if not busy and has_draft:
+        filled.add("draft_accept_pct")
+    assert returned.get("metrics_sources", {}) == {key: sources[key] for key in filled}
+    assert returned.get("metrics_measured_at", {}) == {key: times[key] for key in filled}
+
+    def trace(snap, field):
+        return [(p["ts"], p[field]) for p in snap["history"] if p[field] is not None]
+
+    for snap in (delayed, idle):
+        assert trace(snap, "prompt_tps") == [(prompt_time, 88)]
+        assert trace(snap, "gen_tps") == ([(mid, speed)] if speed else [])
+        assert trace(snap, "draft_accept_pct") == ([(mid, 75)] if has_draft else [(10, 25)])
+        assert not any(p["draft_accept_pct"] is not None and p["prompt_tps"] is not None for p in snap["history"])
+        assert [p["ts"] for p in snap["history"]] == sorted(p["ts"] for p in snap["history"])
+        assert sum(p.get("source") == "speedtest" for p in snap["history"]) == int(benchmark)
+    assert idle["history"][:-1] == delayed["history"]
+    assert idle["history"][-1]["ts"] == end
+    # Ties still follow acquisition order. The delayed prefill was acquired
+    # after the intervening generation only if /slots was held up.
+    sequence = [key for point in idle["history"] for key in ("draft_accept_pct", "gen_tps", "prompt_tps")
+                if point[key] is not None]
+    if not speed:
+        assert sequence == ["draft_accept_pct", "prompt_tps"]
+    elif delay == "slots":
+        assert sequence == ["draft_accept_pct", "gen_tps", "prompt_tps"]
+    elif has_draft:
+        assert sequence == ["prompt_tps", "draft_accept_pct", "gen_tps"]
+    else:
+        assert sequence == ["draft_accept_pct", "prompt_tps", "gen_tps"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("tie", [False, True])
+@pytest.mark.parametrize("shared_connection", [False, True])
+@pytest.mark.parametrize("delayed_fields", ["prompt", "predicted", "both"])
+async def test_shared_counter_order(tmp_path, monkeypatch, tie, shared_connection, delayed_fields):
+    from nodehq.services.token_store import TokenUsageStore
+
+    db = tmp_path / "usage.db"
+    store = TokenUsageStore(":memory:" if shared_connection else db)
+    first = LocalAITelemetryService("http://example.invalid", token_store=store)
+    second = LocalAITelemetryService("http://example.invalid",
+                                     token_store=store if shared_connection else TokenUsageStore(db))
+    waiting, release = asyncio.Event(), asyncio.Event()
+    clock = 10
+    monkeypatch.setattr("nodehq.services.local_ai.time", Mock(time=lambda: clock))
+    monkeypatch.setattr("nodehq.services.local_ai.collect_host_telemetry", lambda: {})
+
+    async def poll(worker, prompt, generated, hold=False):
+        async def respond(request):
+            if request.url.path == "/props":
+                return httpx.Response(200, json={"model_path": "first/sample"})
+            if request.url.path != "/metrics":
+                return httpx.Response(200, json={})
+            if hold:
+                waiting.set()
+                await release.wait()
+            text = "\n".join(f"llamacpp:{field}_tokens_total {count}"
+                             for field, count in (("prompt", prompt), ("predicted", generated))
+                             if not hold or delayed_fields in ("both", field))
+            return httpx.Response(200, text=text)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            snap = await worker.get_snapshot(client=client)
+        assert snap["reachable"] and snap["performance"]["gen_tps"] is None
+        assert "metrics_sources" not in snap["performance"] and "peak_tps" not in snap["performance"]
+        usage = snap["token_usage_24h"]
+        return usage["prompt_tokens_24h"], usage["gen_tokens_24h"], usage["total_tokens_24h"]
+
+    async with asyncio.timeout(5):
+        assert await poll(first, 200, 100) == (0, 0, 0)
+        old = asyncio.create_task(poll(first, 201, 101, hold=True))
+        try:
+            await waiting.wait()
+            clock = 10 if tie else 11
+            assert await poll(second, 203, 102) == (3, 2, 5)
+        finally:
+            release.set()
+            delayed = await old
+        assert delayed == (3, 2, 5)
+        assert await poll(first, 203, 102) == (3, 2, 5)
+        if tie:
+            # A decrease in one counter must not suppress growth in the other.
+            assert await poll(first, 202, 104) == (3, 4, 7)
+        assert await poll(second, 204, 105) == (4, 5, 9)
+        clock += 1
+        assert await poll(first, 2, 1) == (6, 6, 12)
+        assert await poll(second, 4, 2) == (8, 7, 15)
+
+
+@pytest.mark.parametrize("tie", [False, True])
+@pytest.mark.parametrize("first_count", [7, 10])
+@pytest.mark.parametrize("completion", ["first/sample", "sample", "alias", ""])
+def test_benchmark_samples_interleave_with_poll(monkeypatch, settings, tie, first_count, completion):
+    """A recording pause and an intervening poll must not backdate the final timings."""
+    import json
+    from nodehq.services.v2_hub import NodeHQV2Manager
+
+    props = {"model_path": "first/sample", "model_alias": "alias"}
+    service = LocalAITelemetryService("http://example.invalid")
+    elapsed = 0.0
+
+    def wall():
+        return 10 if tie else 10 + elapsed
+
+    monkeypatch.setattr("nodehq.services.v2_hub.time", Mock(time=wall, perf_counter=lambda: elapsed))
+
+    class Stream(httpx.SyncByteStream):
+        def __iter__(self):
+            nonlocal elapsed
+            elapsed = 0.5
+            yield json.dumps({"tokens_predicted": first_count}).encode() + b"\n"
+            elapsed = 1.0
+            live = service.build_live_snapshot({}, props, BUSY_SLOTS, "llamacpp:predicted_tokens_seconds 8",
+                                               host_telemetry={}, now=wall())
+            assert live["performance"]["gen_tps"] == 8
+            elapsed = 1.2
+            yield json.dumps({"stop": True, "model": completion, "tokens_predicted": 17,
+                              "timings": {"predicted_per_second": 9, "prompt_per_second": 88,
+                                          "draft_n": 4, "draft_n_accepted": 1}}).encode() + b"\n"
+
+    def respond(request):
+        if request.url.path == "/props":
+            return httpx.Response(200, json=props)
+        assert request.url.path == "/completion"
+        return httpx.Response(200, stream=Stream())
+
+    factory = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kw: factory(transport=httpx.MockTransport(respond)))
+    result = NodeHQV2Manager(settings)._live_speedtest_llamacpp()
+    assert result["samples"] == [{"sec": 1, "tps": first_count}, {"sec": 2, "tps": 17 - first_count}]
+    service.record_speedtest(result)
+    idle = service.build_live_snapshot({}, props, [], "", host_telemetry={}, now=12)
+    perf = idle["performance"]
+    assert (perf["gen_tps"], perf["prompt_tps"], perf["draft_accept_pct"], perf["peak_tps"]) == (9, 88, 25, 10)
+    assert perf["metrics_source"] == "speedtest"
+    start, mid, stop = (10, 10, 10) if tie else (10.5, 11, 11.2)
+    assert perf["metrics_measured_at"] == {
+        "gen_tps": stop, "prompt_tps": stop, "draft_accept_pct": stop,
+        "peak_tps": start if first_count == 10 else stop,
+    }
+    assert [(p["ts"], p["gen_tps"], p["prompt_tps"], p["draft_accept_pct"]) for p in idle["history"]] == [
+        (start, first_count, None, None), (mid, 8, None, None),
+        (stop, 17 - first_count, 88, 25), (12, None, None, None),
+    ]

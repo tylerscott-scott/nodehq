@@ -13,6 +13,10 @@ from nodehq.services import tailscale, terminal
 
 
 def _clear_nodehq_env(monkeypatch):
+    # The parser writes directly to the environment. Register absent inputs
+    # with monkeypatch too, so teardown removes values introduced by the file.
+    for key in ("NODEHQ_PORT", "NODEHQ_DEMO", "LOCAL_LLM_LABEL", "WINDOWS_AGENT_HOSTNAME"):
+        monkeypatch.setenv(key, "")
     for key in list(os.environ):
         if key.startswith("NODEHQ_") or key in {
             "DEMO", "PORT", "TERMINAL_MODE", "LLAMA_SERVER_URL", "LOCAL_LLM_URL", "LOCAL_LLM_LABEL",
@@ -187,9 +191,6 @@ def test_shell_demo_alias_wins_over_dotenv_default_off(monkeypatch, tmp_path):
 def test_dotenv_quoted_values_with_trailing_comments(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     _clear_nodehq_env(monkeypatch)
-    for name in ("NODEHQ_PORT", "LOCAL_LLM_LABEL"):
-        monkeypatch.setenv(name, "")
-        monkeypatch.delenv(name)
     config = tmp_path / "settings.txt"
     config.write_text(
         '\ufeffexport NODEHQ_PORT="9123" # custom port\n'
@@ -205,9 +206,6 @@ def test_dotenv_quoted_values_with_trailing_comments(monkeypatch, tmp_path):
 def test_dotenv_comment_ending_in_value_quote(monkeypatch, tmp_path, quote):
     monkeypatch.chdir(tmp_path)
     _clear_nodehq_env(monkeypatch)
-    # Register cleanup even if the label was absent before the parser added it.
-    monkeypatch.setenv("LOCAL_LLM_LABEL", "")
-    monkeypatch.delenv("LOCAL_LLM_LABEL")
     monkeypatch.setenv("FILE_BROWSER_ROOT", str(tmp_path / "shared"))
     config = tmp_path / "settings.txt"
     config.write_text(

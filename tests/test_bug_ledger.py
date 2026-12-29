@@ -705,3 +705,65 @@ def test_ci_actions_pinned_to_commits() -> None:
     external = [ref for ref in references if not ref.startswith('./')]
     mutable = [ref for ref in external if not re.search(r'@[0-9a-f]{40}$', ref)]
     assert not mutable, f'CI actions are not pinned to full commit SHAs: {mutable}'
+
+
+@pytest.mark.parametrize("case", [
+    "test_dotenv_export_inline_comment_and_bom",
+    "test_shell_demo_alias_wins_over_dotenv_default_off",
+    "test_dotenv_quoted_values_with_trailing_comments",
+])
+@pytest.mark.parametrize("inherited", [False, True])
+def test_parser_restores_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                     case: str, inherited: bool) -> None:
+    audit = runpy.run_path(str(ROOT / "tests/test_audit_edge_cases.py"))
+    keys = ("NODEHQ_PORT", "NODEHQ_DEMO", "LOCAL_LLM_LABEL", "WINDOWS_AGENT_HOSTNAME")
+    for key in keys:
+        monkeypatch.setenv(key, "inherited")
+        if not inherited:
+            monkeypatch.delenv(key)
+    with monkeypatch.context() as isolated:
+        audit[case](isolated, tmp_path)
+    assert [os.environ.get(key) for key in keys] == ["inherited" if inherited else None] * len(keys)
+
+
+@pytest.fixture(scope="module")
+def actions_during_poll() -> str:
+    # Replay the actual handlers in Node without a browser or a running server.
+    script = r"""
+    import {readFileSync} from "node:fs";
+    import {runInNewContext} from "node:vm";
+    const app = readFileSync("nodehq/static/app.js", "utf8");
+    const handlers = app.slice(app.indexOf("async function fetchLocalAI("),
+                               app.indexOf("\n}", app.indexOf("async function runSpeedTest(")) + 2);
+    for (const action of ["handleModelSwitch", "runSpeedTest"]) for (const oldFirst of [true, false]) {
+      const requests = [], rendered = [];
+      const context = {
+        state: {demo: true}, apiUrl: p => p, qs: () => null, formatMetric: String,
+        renderLocalAI: data => rendered.push(data.models.active_model_id),
+        apiFetch: async path => {
+          if (path.endsWith("/switch")) return {ok: true, json: async () => null};
+          if (path.endsWith("/speedtest")) return {ok: true, json: async () => ({ok: true})};
+          return {ok: true, json: () => new Promise(resolve => requests.push(resolve))};
+        },
+      };
+      runInNewContext(handlers, context);
+      const old = context.fetchLocalAI();
+      await context[action]("new");
+      // A periodic tick must still share the action's pending request.
+      await context.fetchLocalAI();
+      const finish = async (index, id) => {
+        requests[index]?.({models: {active_model_id: id}});
+        await new Promise(resolve => setImmediate(resolve));
+      };
+      if (oldFirst) await finish(0, "old");
+      await finish(1, "new");
+      if (!oldFirst) await finish(0, "old");
+      await old;
+      console.log(action, requests.length, rendered.join(","));
+    }
+    """
+    return subprocess.check_output(["node", "--input-type=module", "-e", script], cwd=ROOT, text=True, timeout=10)
+
+
+def test_switch_refresh_supersedes_pending_poll(actions_during_poll: str) -> None:
+    assert actions_during_poll.splitlines() == ["handleModelSwitch 2 new"] * 2 + ["runSpeedTest 2 new"] * 2

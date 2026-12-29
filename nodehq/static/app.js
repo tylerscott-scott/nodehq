@@ -732,14 +732,21 @@ function renderLocalAI(data) {
     gpuRow;
 }
 
-async function fetchLocalAI() {
-  if (state.localAIHidden || state.fetchingLocalAI) return;
-  state.fetchingLocalAI = true;
+async function fetchLocalAI({ refresh = false } = {}) {
+  if (state.localAIHidden || (state.fetchingLocalAI && !refresh)) return;
+  // A completed action supersedes any poll that started before it.
+  const request = apiFetch(apiUrl("/api/local-ai"));
+  state.fetchingLocalAI = request;
   try {
-    const res = await apiFetch(apiUrl("/api/local-ai"));
-    if (res.ok) renderLocalAI(await res.json());
+    const res = await request;
+    if (res.ok) {
+      const data = await res.json();
+      if (state.fetchingLocalAI === request) renderLocalAI(data);
+    }
   } catch (e) { console.error(e); }
-  finally { state.fetchingLocalAI = false; }
+  finally {
+    if (state.fetchingLocalAI === request) state.fetchingLocalAI = null;
+  }
 }
 
 function revertModelSelects() {
@@ -763,7 +770,7 @@ async function handleModelSwitch(modelId) {
     if (res.ok) {
       const data = await res.json().catch(() => ({}));
       if (qs("side-model-label") && data?.active_model?.label) qs("side-model-label").textContent = data.active_model.label;
-      fetchLocalAI();
+      fetchLocalAI({ refresh: true });
       return;
     }
     const err = await res.json().catch(() => ({}));
@@ -820,7 +827,7 @@ async function runSpeedTest() {
         .map((s) => '<div class="speed-bar-col" style="height:' + Math.max(15, (s.tps / maxT) * 100).toFixed(0) + '%" title="Sec ' + escapeHtml(s.sec) + ": " + escapeHtml(s.tps) + ' tok/s"></div>')
         .join("");
     }
-    fetchLocalAI();
+    fetchLocalAI({ refresh: true });
   } catch (e) {
     const msg = "Speed test failed: " + (e?.message || "request error");
     if (qs("speedtest-badge")) qs("speedtest-badge").textContent = "Failed";
