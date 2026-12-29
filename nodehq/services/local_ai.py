@@ -7,7 +7,7 @@ import re
 import time
 from collections import deque
 from pathlib import Path, PurePath
-from typing import Any
+from typing import Any, NamedTuple
 
 import httpx
 
@@ -17,6 +17,13 @@ from nodehq.services.telemetry import collect_host_telemetry
 from nodehq.services.token_store import TokenUsageStore
 
 _PLACEHOLDER_MODEL_NAMES = {"Not connected", "Not configured", "No model loaded", "Unknown model", "llama-server model", ""}
+
+
+class _Reading(NamedTuple):
+    value: float
+    source: str
+    measured_at: float
+
 
 # Handles quoted label values containing spaces/braces, optional trailing timestamp,
 # and rejects NaN/Inf/+Inf via _safe_float.
@@ -201,9 +208,8 @@ class LocalAITelemetryService:
         self._live_history: deque[dict[str, Any]] = deque(maxlen=history_size)
         self._demo_history: deque[dict[str, Any]] = deque(maxlen=history_size)
         self._demo_model_id = None
-        # Latest completed measurement (throughput test or live generation), kept so the
-        # sidebar still shows real numbers after llama-server returns to idle.
-        self._last_measured: dict[str, Any] | None = None
+        self._readings: dict[str, _Reading] = {}
+        self._measured_model: str | None = None
         self._last_model_name: str | None = None
 
     def _ensure_demo_history(self, now: float, model: dict[str, Any]) -> None:
@@ -687,55 +693,50 @@ class LocalAITelemetryService:
             # Unloaded or unreachable: never keep advertising a stale model.
             self._last_model_name = None
 
-    def _apply_idle_fallback(self, snap: dict[str, Any], generating: bool) -> dict[str, Any]:
-        """Fill blank idle telemetry from the latest real measurement.
+    def _record_readings(
+        self, model: str | None, perf: dict[str, Any], source: str, now: float,
+    ) -> None:
+        if self._measured_model not in (None, model):
+            self._readings.clear()
+        self._measured_model = model
+        # Polls have no generation ID. Even two busy polls with the same rounded
+        # timestamp can belong to different runs. Only the new fields are current.
+        fields = ("gen_tps", "prompt_tps", "draft_accept_pct", "peak_tps")
+        if source != "cached" or any(perf.get(key) is not None for key in fields):
+            for key, old in self._readings.items():
+                if old.source == "last_run" or source == "speedtest":
+                    self._readings[key] = old._replace(source="cached")
+        for key in fields:
+            if perf.get(key) is not None:
+                self._readings[key] = _Reading(perf[key], source, now)
+        speed = perf.get("gen_tps")
+        peak = self._readings.get("peak_tps")
+        if source == "last_run" and speed is not None and (peak is None or speed > peak.value):
+            self._readings["peak_tps"] = _Reading(speed, source, now)
 
-        Live telemetry always wins: values are only filled when the live reading is
-        null and no slot is generating. History and 24h token totals are untouched.
-        """
+    def _apply_idle_fallback(self, snap: dict[str, Any], generating: bool) -> dict[str, Any]:
+        """Cache raw measurements before filling gaps. Never feed idle values back into history."""
         self._remember_model(snap)
-        perf = snap.get("performance") or {}
-        if generating or not snap.get("reachable"):
-            if generating and perf.get("gen_tps") is not None:
-                prev = self._last_measured or {}
-                same_model = prev.get("model") in (None, self._last_model_name)
-                merged = dict(prev) if same_model else {}
-                merged.update(ts=snap.get("updated_at"), model=self._last_model_name)
-                # A partial poll replaces only the readings it actually measured.
-                sources = dict(merged.get("sources", {}))
-                for key in ("gen_tps", "prompt_tps", "draft_accept_pct"):
-                    if perf.get(key) is not None:
-                        merged[key] = perf[key]
-                        sources[key] = "last_run"
-                if merged.get("peak_tps") is None or perf["gen_tps"] > merged["peak_tps"]:
-                    merged["peak_tps"] = perf["gen_tps"]
-                    sources["peak_tps"] = "last_run"
-                merged["sources"] = sources
-                self._last_measured = merged
+        if not snap.get("reachable"):
             return snap
-        last = self._last_measured
-        if last is not None and last.get("model") not in (None, self._last_model_name):
-            last = None
-            self._last_measured = None
-        if not last:
+        perf = snap["performance"]
+        self._record_readings(self._last_model_name, perf, "last_run" if generating else "cached", snap["updated_at"])
+        if generating:
             return snap
-        filled = []
-        for key in ("gen_tps", "draft_accept_pct", "prompt_tps"):
-            if perf.get(key) is None and last.get(key) is not None:
-                perf[key] = last[key]
-                filled.append(key)
-        if filled:
-            perf["metrics_filled"] = filled
-        cached = list(filled)
-        if last.get("peak_tps") is not None:
-            perf["peak_tps"] = last["peak_tps"]
-            cached.append("peak_tps")
+        cached = {key: reading for key, reading in self._readings.items() if perf.get(key) is None}
         if cached:
-            sources = {key: last["sources"][key] for key in cached}
-            perf["metrics_sources"] = sources
-            unique = set(sources.values())
-            perf["metrics_source"] = unique.pop() if len(unique) == 1 else "mixed"
-            perf["measured_at"] = last.get("ts")
+            perf.update({key: reading.value for key, reading in cached.items()})
+            # Keep the original wire format: peak is separate from the three live fields.
+            filled = [key for key in cached if key != "peak_tps"]
+            if filled:
+                perf["metrics_filled"] = filled
+            perf["metrics_sources"] = {key: reading.source for key, reading in cached.items()}
+            perf["metrics_measured_at"] = {key: reading.measured_at for key, reading in cached.items()}
+            sources = set(perf["metrics_sources"].values())
+            perf["metrics_source"] = sources.pop() if len(sources) == 1 else "mixed"
+            times = set(perf["metrics_measured_at"].values())
+            if len(times) == 1:
+                perf["measured_at"] = times.pop()
         return snap
 
     async def active_model_name(self) -> str | None:
@@ -788,16 +789,9 @@ class LocalAITelemetryService:
                 "draft_accept_pct": result.get("draft_accept_pct"),
                 "source": "speedtest",
             })
-        if result.get("avg_tps") is not None or result.get("draft_accept_pct") is not None:
-            self._last_measured = {
-                "gen_tps": result.get("avg_tps"),
-                "peak_tps": result.get("peak_tps"),
-                "prompt_tps": prompt_tps,
-                "draft_accept_pct": result.get("draft_accept_pct"),
-                "ts": round(t, 2),
-                "sources": {key: "speedtest" for key in ("gen_tps", "prompt_tps", "draft_accept_pct", "peak_tps")},
-                "model": (str(result.get("model") or "").strip() if str(result.get("model") or "").strip() not in _PLACEHOLDER_MODEL_NAMES else "") or self._last_model_name,
-            }
+        name = str(result.get("model") or "").strip()
+        model = self._last_model_name if name in _PLACEHOLDER_MODEL_NAMES else name
+        self._record_readings(model, {**result, "gen_tps": result.get("avg_tps")}, "speedtest", round(t, 2))
         # llama.cpp exposes cumulative /metrics counters, which already include
         # benchmark tokens. Never book llama.cpp benchmark tokens separately,
         # even when the benchmark runs before the first metrics scrape.

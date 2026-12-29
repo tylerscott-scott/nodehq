@@ -5,6 +5,8 @@ import asyncio
 import os
 import re
 import runpy
+import subprocess
+import sys
 from datetime import date
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
@@ -65,6 +67,9 @@ def browser_guards(path: Path) -> set[str]:
     runner = path.with_name("verify.mjs")
     source = runner.read_text()
     entry = masked(source)
+    server = re.search(r"^async function withServer\(mode, (\w+)\) \{(.*?)^\}", entry, re.M | re.S)
+    if not server or not re.search(rf"^ +await {server[1]}\(url\);?\s*$", server[2], re.M):
+        return set()
     registered = set(re.findall(r"^  await withServer\( *, (?:url => )?(verify\w+)[(,)]", entry, re.M))
     functions: dict[str, set[str]] = {}
     local: set[str] = set()
@@ -109,11 +114,18 @@ def declared_tests(path: Path) -> set[str]:
                             for call in ast.walk(node))}
     if path.suffix == ".mjs":
         return browser_guards(path)
-    return {name for traits, name in re.findall(r'^\s*@Test(\(.*\))?\s+func (\w+)\s*\(', masked(source), re.M)
-            if ".disabled" not in traits and ".enabled(if: false)" not in traits}
+    code = masked(source)
+    # SwiftPM lists disabled tests too. Check the traits in the source as well.
+    code = re.sub(r"^\s*#if\s+false\b.*?^\s*#(?:else|endif)\b", "", code, flags=re.M | re.S)
+    disabled = re.compile(r"\.(?:disabled\b|enabled\s*\(\s*if\s*:\s*false\b)")
+    suites = re.findall(r"^\s*@Suite\s*\((.*?)\)\s*(?=@|\w)", code, re.M | re.S)
+    if any(disabled.search(traits) for traits in suites):
+        return set()
+    return {name for traits, name in re.findall(r'^\s*@Test(\(.*?\))?\s+func (\w+)\s*\(', code, re.M | re.S)
+            if not disabled.search(traits)}
 
 
-def check_ledger(text: str, root: Path) -> None:
+def check_ledger(text: str, root: Path, swift_tests: set[str] | None = None) -> None:
     intro, header, table = text.partition(HEADER)
     assert header and table.strip(), "missing header or zero entries"
     assert "|" not in intro, "row outside the ledger"
@@ -149,6 +161,10 @@ def check_ledger(text: str, root: Path) -> None:
             if path not in files:
                 files[path] = declared_tests(path)
             assert name in files[path], f"{bug}: missing test {file}::{name}"
+            if path.suffix == ".swift" and swift_tests is not None:
+                # Companion suites use the source file stem as their type name.
+                spec = f"{path.parent.name}.{path.stem}/{name}()"
+                assert spec in swift_tests, f"{bug}: SwiftPM did not discover {spec}"
             if file.startswith("tests/") and file.endswith(".py"):
                 python_refs.append((bug, path, name, state))
             else:
@@ -162,8 +178,20 @@ def check_ledger(text: str, root: Path) -> None:
             )
 
 
-def test_bug_ledger() -> None:
-    check_ledger((ROOT / "docs/BUG_LEDGER.md").read_text(encoding="utf-8"), ROOT)
+@pytest.fixture(scope="module")
+def swift_inventory() -> set[str] | None:
+    # Use the job that already builds the companion. Other hosts need no Swift toolchain.
+    if sys.platform != "darwin" or sys.version_info[:2] != (3, 12) or os.getenv("GITHUB_ACTIONS") != "true":
+        return None
+    output = subprocess.check_output(
+        ["swift", "test", "--package-path", "companion/macos-notch", "-j", "1", "list"],
+        cwd=ROOT, text=True,
+    )
+    return set(output.splitlines())
+
+
+def test_bug_ledger(swift_inventory: set[str] | None) -> None:
+    check_ledger((ROOT / "docs/BUG_LEDGER.md").read_text(encoding="utf-8"), ROOT, swift_inventory)
 
 
 def sample(ref: str = "`tests/test_example.py::test_save`") -> str:
@@ -219,7 +247,9 @@ def test_exact_scenario_names(tmp_path: Path, file: str, declaration: str, name:
     ledger = sample(f"`{file}::{name}`")
     if file.endswith(".mjs"):
         path.with_name("verify.mjs").write_text(
-            'import { verifySave } from "./example.mjs";\n  await withServer("demo", verifySave);'
+            'import { verifySave } from "./example.mjs";\n'
+            'async function withServer(mode, check) {\n  await check(url);\n}\n'
+            '  await withServer("demo", verifySave);'
         )
         declaration = declaration.replace("{}", "{\n}")
     path.write_text('const glob = "**/api/*";\n' + declaration + '\n// */' if file.endswith(".mjs") else declaration)
@@ -268,7 +298,9 @@ def test_rejects_uninvoked_scenario(tmp_path: Path) -> None:
     folder = tmp_path / "tests/e2e"
     folder.mkdir(parents=True)
     (folder / "verify.mjs").write_text(
-        'import { verifyLive } from "./regressions.mjs";\n  await withServer("live", url => verifyLive(url));'
+        'import { verifyLive } from "./regressions.mjs";\n'
+        'async function withServer(mode, check) {\n  await check(url);\n}\n'
+        '  await withServer("live", url => verifyLive(url));'
     )
     scenarios = folder / "regressions.mjs"
     source = """export async function verifyLive(page) {
@@ -282,18 +314,73 @@ async function verifyClipboard(page) {
     check_ledger(ref, tmp_path)
     runner = folder / "verify.mjs"
     original = runner.read_text()
-    runner.write_text(original.replace("  await", "  // await"))
-    with pytest.raises(AssertionError, match="missing test"):
-        check_ledger(ref, tmp_path)
+    for call in ("await withServer", "await check(url)"):
+        runner.write_text(original.replace(call, "// " + call))
+        with pytest.raises(AssertionError, match="missing test"):
+            check_ledger(ref, tmp_path)
     runner.write_text(original)
     scenarios.write_text(source.replace("  await", "  // await"))
     with pytest.raises(AssertionError, match="missing test"):
         check_ledger(ref, tmp_path)
 
 
+def test_rejects_disabled_or_undiscovered_swift_tests(tmp_path: Path) -> None:
+    file = "companion/macos-notch/Tests/Example/SettingsTests.swift"
+    path = tmp_path / file
+    path.parent.mkdir(parents=True)
+    ref = sample(f"`{file}::save`")
+    source = "struct SettingsTests {\n    @Test\n    func save() {}\n}\n"
+    path.write_text(source)
+    check_ledger(ref, tmp_path, {"Example.SettingsTests/save()"})
+    with pytest.raises(AssertionError, match="did not discover"):
+        check_ledger(ref, tmp_path, {"Example.OtherTests/save()"})
+    for mutation in ("#if false\n" + source + "#endif", "@Suite(.disabled())\n" + source,
+                     "@Suite(.enabled(if: false))\n" + source, source.replace("@Test", "@Test(.disabled())")):
+        path.write_text(mutation)
+        with pytest.raises(AssertionError, match="missing test"):
+            check_ledger(ref, tmp_path)
+
+
 # Focused guards for historical gaps on main.
 STATIC = ROOT / "nodehq/static"
 COMPANION = ROOT / "companion/macos-notch/Sources/nodehq-notch"
+
+
+def test_companion_token_example_uses_https() -> None:
+    guide = (ROOT / "companion/macos-notch/README.md").read_text()
+    examples = [block for block in re.findall(r"^```\w*\n(.*?)^```", guide, re.M | re.S)
+                if "NODEHQ_API_TOKEN=" in block]
+    assert examples
+    for block in examples:
+        urls = re.findall(r"""NODEHQ_URL=["']?([^\s"'\\]+)""", block)
+        assert urls and all(url.startswith("https://") for url in urls)
+
+
+def test_browser_retry_evidence() -> None:
+    scenarios = masked((ROOT / "tests/e2e/regressions.mjs").read_text())
+    feedback = scenarios.split("async function verifyFeedback(", 1)[1].split("\n}", 1)[0]
+    assert "assert.ok(wake.ok())" in feedback
+    assert "assert.equal((await wake.json()).ok, true)" in feedback
+    transfers = scenarios.split("async function verifyTransfers(", 1)[1].split("\n}", 1)[0]
+    assert "assert.equal(failed.response.status(), 503)" in transfers
+    assert "assert.equal(retried.id, failed.id)" in transfers
+    assert "assert.ok(retried.response.ok())" in transfers
+
+
+def test_companion_guide_link() -> None:
+    guide = "companion/macos-notch/README.md"
+    assert f"]({guide})" in (ROOT / "README.md").read_text() and (ROOT / guide).is_file()
+
+
+def test_dashboard_assets_have_no_merge_markers() -> None:
+    for file in ("app.js", "styles.css"):
+        assert not re.search(r"^(?:<{7}|={7}|>{7})(?: |$)", (STATIC / file).read_text(), re.M), file
+
+
+def test_ci_exercises_platform_guards() -> None:
+    workflow = (ROOT / ".github/workflows/ci.yml").read_text()
+    assert re.search(r"^ +run: swift test --package-path companion/macos-notch\s*$", workflow, re.M)
+    assert re.search(r"^ +run: command -v tmux\b.*install -y tmux\)", workflow, re.M)
 
 
 def test_favicon_documentation_matches_response(client: TestClient) -> None:

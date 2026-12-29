@@ -215,9 +215,12 @@ final class TelemetryStore {
         return nil
     }
 
-    func resetSettings() {
-        NotchConfig.resetUserPreferences()
-        let loaded = NotchConfig.load()
+    func resetSettings(
+        defaults: UserDefaults = .standard,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) {
+        NotchConfig.resetUserPreferences(in: defaults)
+        let loaded = NotchConfig.load(environment: environment, userDefaults: defaults)
         config = NotchConfig(
             nodehqURL: loaded.nodehqURL,
             llmURL: loaded.llmURL,

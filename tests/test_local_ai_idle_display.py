@@ -79,6 +79,76 @@ def test_idle_retains_each_measurement_source():
     assert updated["metrics_sources"] == {**idle["metrics_sources"], "peak_tps": "last_run"}
 
 
+def test_successive_generations_keep_original_reading_times():
+    svc = LocalAITelemetryService("http://example.invalid")
+
+    def poll(now, metrics=""):
+        return svc.build_live_snapshot({}, {"model_path": "one"}, BUSY_SLOTS if metrics else IDLE_SLOTS,
+                                       metrics, host_telemetry={}, now=now)["performance"]
+
+    poll(1, "llamacpp:predicted_tokens_seconds 12\nllamacpp:prompt_tokens_seconds 80\n"
+            "llamacpp:draft_acceptance_rate 0.4")
+    assert poll(2)["metrics_source"] == "last_run"
+    poll(3, "llamacpp:predicted_tokens_seconds 8")
+    idle = poll(4)
+    assert (idle["gen_tps"], idle["prompt_tps"], idle["draft_accept_pct"], idle["peak_tps"]) == (8, 80, 40, 12)
+    assert idle["metrics_sources"] == {
+        "gen_tps": "last_run", "prompt_tps": "cached", "draft_accept_pct": "cached", "peak_tps": "cached",
+    }
+    assert idle["metrics_measured_at"] == {"gen_tps": 3, "prompt_tps": 1, "draft_accept_pct": 1, "peak_tps": 1}
+    assert poll(5)["metrics_sources"] == idle["metrics_sources"]
+    assert "measured_at" not in idle
+
+
+@pytest.mark.parametrize("busy", [True, False])
+def test_partial_readings_replace_only_measured_fields(busy):
+    svc = LocalAITelemetryService("http://example.invalid")
+    svc.record_speedtest({"model": "one", "avg_tps": 4, "prompt_tps": 75,
+                          "draft_accept_pct": 25, "peak_tps": 10}, now=1)
+
+    def poll(now, slots=IDLE_SLOTS, metrics=""):
+        return svc.build_live_snapshot({}, {"model_path": "one"}, slots, metrics,
+                                       host_telemetry={}, now=now)["performance"]
+
+    slots = BUSY_SLOTS if busy else IDLE_SLOTS
+    partial = poll(2, slots, "llamacpp:prompt_tokens_seconds 90\nllamacpp:draft_acceptance_rate 0.5")
+    assert partial["prompt_tps"] == 90 and partial["draft_accept_pct"] == 50
+    if busy:
+        assert partial["gen_tps"] is None and "metrics_sources" not in partial
+    poll(3, BUSY_SLOTS, "llamacpp:predicted_tokens_seconds 8")
+    idle = poll(4)
+    assert (idle["gen_tps"], idle["prompt_tps"], idle["draft_accept_pct"], idle["peak_tps"]) == (8, 90, 50, 10)
+    assert idle["metrics_sources"] == {
+        "gen_tps": "last_run", "prompt_tps": "cached", "draft_accept_pct": "cached", "peak_tps": "speedtest",
+    }
+    assert idle["metrics_measured_at"] == {"gen_tps": 3, "prompt_tps": 2, "draft_accept_pct": 2, "peak_tps": 1}
+    poll(5, slots, "llamacpp:draft_acceptance_rate 0")
+    assert poll(6)["draft_accept_pct"] == 0
+    poll(7, slots, "llamacpp:prompt_tokens_seconds 95")
+    assert poll(8)["prompt_tps"] == 95
+
+
+def test_prompt_only_poll_survives_next_generation():
+    svc = LocalAITelemetryService("http://example.invalid")
+    svc.record_speedtest({"model": "one", "avg_tps": 4, "prompt_tps": 75, "draft_accept_pct": 25}, now=1)
+
+    def poll(slots, metrics=""):
+        # Two consecutive polls can share the same rounded timestamp.
+        return svc.build_live_snapshot({}, {"model_path": "one"}, slots, metrics,
+                                       host_telemetry={}, now=10)["performance"]
+
+    poll(BUSY_SLOTS, "llamacpp:prompt_tokens_seconds 90")
+    poll(BUSY_SLOTS, "llamacpp:predicted_tokens_seconds 8")
+    idle = poll(IDLE_SLOTS)
+    assert idle["prompt_tps"] == 90 and idle["metrics_sources"]["prompt_tps"] == "cached"
+    assert idle["draft_accept_pct"] == 25 and idle["metrics_sources"]["draft_accept_pct"] == "speedtest"
+    assert idle["metrics_sources"]["gen_tps"] == "last_run"
+    svc.record_speedtest({"model": "one", "prompt_tps": 100}, now=11)
+    updated = svc.build_live_snapshot({}, {"model_path": "one"}, IDLE_SLOTS, "", host_telemetry={}, now=12)
+    assert updated["performance"]["prompt_tps"] == 100
+    assert updated["performance"]["metrics_sources"]["draft_accept_pct"] == "cached"
+
+
 def test_idle_without_any_measurement_stays_blank():
     svc = LocalAITelemetryService("http://localhost:8080")
     snap = svc.build_live_snapshot({"status": "ok"}, {"model_path": "/models/m.gguf"}, IDLE_SLOTS, "", host_telemetry={})

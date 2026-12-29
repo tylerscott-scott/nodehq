@@ -130,10 +130,34 @@ struct SettingsTests {
 
     @Test
     func settingsDiscardInFlightRefresh() async throws {
+        try await checkRefreshAfterChange { store, defaults in
+            let error = store.applySettings(nodehqURLString: "https://new.invalid",
+                llmURLString: "https://runtime.invalid", pollInterval: 5, defaults: defaults)
+            #expect(error == nil)
+        }
+    }
+
+    @Test
+    func resetWithholdsTokenAndDiscardsInFlightRefresh() async throws {
+        try await checkRefreshAfterChange { store, defaults in
+            store.config.saveUserPreferences(to: defaults)
+            #expect(defaults.string(forKey: NotchConfig.DefaultsKey.nodehqURL) != nil)
+            store.resetSettings(defaults: defaults, environment: [
+                NotchConfig.EnvKey.nodehqURL: "https://new.invalid",
+                NotchConfig.EnvKey.apiToken: "sample",
+            ])
+            #expect(defaults.string(forKey: NotchConfig.DefaultsKey.nodehqURL) == nil)
+            #expect(store.config.nodehqURL.host == "new.invalid")
+            #expect(store.tokenWithheldForOrigin)
+            #expect(store.config.apiToken == nil)
+        }
+    }
+
+    private func checkRefreshAfterChange(_ change: (TelemetryStore, UserDefaults) -> Void) async throws {
         let suite = UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        // Save while the old request is outstanding, then let its result arrive.
+        // Hold the old response until the replacement server has answered.
         let (started, signal) = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
         let http = Recorder {
             await withCheckedContinuation { continuation in
@@ -141,16 +165,16 @@ struct SettingsTests {
                 signal.finish()
             }
         }
-        let store = TelemetryStore(config: NotchConfig(), aggregator: TelemetryAggregator(http: http))
+        let launch = try #require(URL(string: "https://launch.invalid"))
+        let config = NotchConfig(nodehqURL: launch, apiToken: "sample")
+        let store = TelemetryStore(config: config, aggregator: TelemetryAggregator(http: http))
         let refresh = Task {
             await store.refreshNow()
             signal.finish()
         }
         for await pending in started {
-            let error = store.applySettings(nodehqURLString: "https://new.invalid",
-                llmURLString: "https://runtime.invalid", pollInterval: 5, defaults: defaults)
+            change(store, defaults)
             store.stopPolling()
-            #expect(error == nil)
             #expect(!store.isRefreshing)
             await store.refreshNow()
             #expect(store.snapshot.nodehq.state == .authRequired)
@@ -158,5 +182,9 @@ struct SettingsTests {
         }
         await refresh.value
         #expect(store.snapshot.nodehq.state == .authRequired)
+        let requests = await http.requests
+        let changed = requests.filter { $0.0.host == "new.invalid" }
+        #expect(!changed.isEmpty)
+        #expect(changed.allSatisfy { $0.1["Authorization"] == nil })
     }
 }

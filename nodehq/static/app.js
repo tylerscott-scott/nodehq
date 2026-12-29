@@ -630,14 +630,25 @@ function renderLocalAI(data) {
     }
     const filled = new Set(perf.metrics_filled || []);
     const measurementTitle = key => {
-      if (!filled.has(key) && !(key === "peak_tps" && Number.isFinite(perf.peak_tps))) return "";
-      const source = perf.metrics_sources?.[key] ?? perf.metrics_source;
+      if (!Number.isFinite(perf[key]) || (!filled.has(key) && key !== "peak_tps")) return "";
+      const source = perf.metrics_sources ? perf.metrics_sources[key] : perf.metrics_source;
       if (source === "speedtest") return "From the latest throughput test";
-      return source === "last_run" ? "From the last generation" : "";
+      return source === "last_run" ? "From the last generation" : "From an earlier reading";
     };
-    qs("side-prompt-tps").title = measurementTitle(Number.isFinite(perf.prompt_tps) ? "prompt_tps" : "peak_tps");
-    qs("side-gen-tps").title = measurementTitle("gen_tps");
-    qs("side-draft-pct").title = measurementTitle("draft_accept_pct");
+    const prefill = Number.isFinite(perf.prompt_tps);
+    const sources = qs("side-reading-sources");
+    let hasSources = false;
+    for (const [id, key, label] of [
+      ["gen-tps", "gen_tps", "Speed"],
+      ["draft-pct", "draft_accept_pct", "Draft acceptance"],
+      ["prompt-tps", prefill ? "prompt_tps" : "peak_tps", prefill ? "Prefill" : "Peak"],
+    ]) {
+      const title = measurementTitle(key);
+      qs("side-" + id).title = title;
+      qs("side-" + id + "-source").textContent = title ? label + " " + title.toLowerCase() : "";
+      if (title) hasSources = true;
+    }
+    sources.hidden = !hasSources;
     qs("side-local-ai-mode").textContent = isDemo ? "Demo" : "Live";
     qs("side-saved-usd").textContent = tok.cloud_saved_usd_24h == null ? "—" : "$" + formatMetric(tok.cloud_saved_usd_24h, 2);
     qs("side-tokens-24h").textContent = tok.total_tokens_24h?.toLocaleString() ?? "—";

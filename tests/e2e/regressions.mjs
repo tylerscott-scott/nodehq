@@ -129,14 +129,15 @@ export async function verifyIdle(page) {
   assert.equal(await subtitle.textContent(), "Lab model");
   assert.equal(await subtitle.getAttribute("title"), "");
 
-  async function checkReading(fields, text, fromTest, fromRun = []) {
+  async function checkReading(fields, text, fromTest, fromRun = [], cached = []) {
     Object.assign(performance, fields);
     await page.click("#tab-btn-local-ai");
     await page.waitForFunction(value => document.querySelector("#side-prompt-tps").textContent === value, text);
     for (const field of ["gen-tps", "prompt-tps", "draft-pct"]) {
       const title = await page.getAttribute("#side-" + field, "title");
       const expected = fromTest.includes(field) ? "From the latest throughput test"
-        : fromRun.includes(field) ? "From the last generation" : "";
+        : fromRun.includes(field) ? "From the last generation"
+        : cached.includes(field) ? "From an earlier reading" : "";
       assert.equal(title, expected, field);
     }
   }
@@ -149,6 +150,7 @@ export async function verifyIdle(page) {
     "80 t/s prefill", ["gen-tps", "prompt-tps", "draft-pct"]);
   await checkReading({gen_tps: 8, prompt_tps: null, draft_accept_pct: null, peak_tps: null,
     metrics_filled: [], metrics_source: null}, "Lab model", []);
+  assert.equal(await page.locator("#side-reading-sources").evaluate(el => el.hidden), true);
   await checkReading({prompt_tps: 80, draft_accept_pct: 23.3, peak_tps: 9, metrics_source: "mixed",
     metrics_filled: ["gen_tps", "prompt_tps", "draft_accept_pct"],
     metrics_sources: {gen_tps: "last_run", prompt_tps: "speedtest", draft_accept_pct: "speedtest", peak_tps: "speedtest"}},
@@ -157,6 +159,21 @@ export async function verifyIdle(page) {
   assert.equal(await page.textContent("#side-draft-pct"), "23.3%");
   await checkReading({prompt_tps: null, metrics_filled: ["gen_tps", "draft_accept_pct"]},
     "Peak 9.0 tok/s", ["prompt-tps", "draft-pct"], ["gen-tps"]);
+  // The second run supplies only generation speed. Other readings predate it.
+  const previous = {gen_tps: "last_run", prompt_tps: "cached", draft_accept_pct: "cached", peak_tps: "cached"};
+  await checkReading({prompt_tps: 90, draft_accept_pct: 50, peak_tps: 12, metrics_sources: previous,
+    metrics_filled: ["gen_tps", "prompt_tps", "draft_accept_pct"]},
+    "90 t/s prefill", [], ["gen-tps"], ["prompt-tps", "draft-pct"]);
+  await page.click("#tab-btn-connections");
+  const summary = page.locator("#side-reading-sources summary");
+  await summary.press("Enter");
+  await visibleText(page, "#side-prompt-tps-source", "Prefill from an earlier reading");
+  await visibleText(page, "#side-draft-pct-source", "Draft acceptance from an earlier reading");
+  await visibleText(page, "#side-gen-tps-source", "Speed from the last generation");
+  await summary.click();
+  assert.ok(await page.isHidden("#side-gen-tps-source"));
+  await checkReading({prompt_tps: null, metrics_filled: ["gen_tps", "draft_accept_pct"]},
+    "Peak 12.0 tok/s", [], ["gen-tps"], ["prompt-tps", "draft-pct"]);
 }
 
 export async function verifyReadOnly(browser, url) {
@@ -226,6 +243,7 @@ async function verifyClipboard(page) {
 async function verifyTransfers(page) {
   const file = name => ({name, mimeType: "text/plain", buffer: Buffer.from("sample text")});
   assert.equal(await page.locator('#transfer-dropzone[role=button]').count(), 0);
+  assert.ok(await page.locator("#transfer-dropzone").evaluate(el => el.tabIndex < 0));
   assert.equal(await page.getAttribute("#transfer-list", "aria-live"), null);
   await page.evaluate(() => Object.defineProperty(crypto, "subtle", {configurable: true, value: undefined}));
   await page.setInputFiles("#transfer-file-input", file("sample.txt"));
