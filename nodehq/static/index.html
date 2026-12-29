@@ -47,7 +47,7 @@
       </div>
     </header>
 
-    <div class="deck-body" tabindex="0">
+    <div class="deck-body">
       <!-- Desktop Floating Frosted-Glass Left Icon Rail -->
       <aside class="left-rail glass-pill" aria-label="NodeHQ Navigation">
         <button class="rail-btn active" data-tab="connections" id="tab-btn-connections" title="Connections" aria-label="Connections">
@@ -531,7 +531,7 @@
                 <span id="screen-transport">—</span>
               </div>
               <div class="screen-frame-wrap">
-                <img id="screen-snapshot-img" class="screen-img" alt="NodeHQ host display" />
+                <img id="screen-snapshot-img" class="screen-img hidden" alt="NodeHQ host display" />
                 <div id="screen-unavailable" class="screen-unavailable hidden" role="status"><strong>Live Screen Sharing not connected yet</strong><span>Grant macOS Screen Recording permission to NodeHQ on this Mac, then press Refresh.</span></div>
               </div>
             </article>
@@ -603,7 +603,7 @@
   </nav>
 
   <!-- ⌘K Command Palette (Desktop) / Quick-Action Bottom Sheet (Mobile) -->
-  <div class="cmd-backdrop hidden" id="cmd-modal" role="dialog" aria-modal="true" aria-labelledby="cmd-dialog-title">
+  <dialog class="cmd-backdrop" id="cmd-modal" aria-labelledby="cmd-dialog-title">
     <div class="cmd-sheet" id="cmd-sheet">
       <div class="cmd-sheet-handle" aria-hidden="true"></div>
       <div class="cmd-device-head hidden" id="cmd-device-head">
@@ -613,17 +613,18 @@
       </div>
       <div class="cmd-header">
         <span id="cmd-dialog-title" class="sr-only">NodeHQ Quick Actions</span>
-        <input type="text" id="cmd-filter-input" class="cmd-input" placeholder="Search quick actions" autocomplete="off" aria-label="Filter quick actions" />
-        <button type="button" class="cmd-close-btn" id="cmd-close-btn" title="Close (Esc)">Close</button>
+        <input type="text" id="cmd-filter-input" aria-controls="cmd-list" class="cmd-input" placeholder="Search quick actions" autocomplete="off" aria-label="Filter quick actions" />
+        <button type="button" class="cmd-close-btn" id="cmd-close-btn" aria-label="Close" title="Close (Esc)">Close</button>
       </div>
       <div class="cmd-list" id="cmd-list" role="group" aria-label="Quick actions"></div>
+      <span class="sr-only" role="status" id="cmd-selection"></span>
       <div class="cmd-footer mono">
         <span>↑↓ Navigate</span>
         <span>↵ Run</span>
         <span>Esc Close</span>
       </div>
     </div>
-  </div>
+  </dialog>
 
   <div class="deck-toast mono hidden" id="deck-toast" role="status" aria-live="polite"></div>
 

@@ -151,10 +151,10 @@ function chartPalette() {
     grid: "rgba(255,255,255,0.12)",
     axis: "rgba(255,255,255,0.55)",
     waiting: "rgba(255,255,255,0.6)",
-    baseline: "#fcd34d",
-    baselineText: "#fef3c7",
+    baseline: "#8bd1ff",
+    baselineText: "#c5e4ff",
     direct: "#6ee7b7",
-    relay: "#fcd34d",
+    relay: "#8bd1ff",
     labelBg: "rgba(16,12,28,0.82)",
     labelText: "#fff",
     unlinked: "rgba(255,255,255,0.25)",
@@ -162,7 +162,7 @@ function chartPalette() {
     nodeText: "#fff",
     nodeSub: "rgba(255,255,255,0.65)",
     online: "#4ade80",
-    idle: "#fbbf24",
+    idle: "#8bd1ff",
     offline: "#9ca3af",
   };
 }
@@ -187,7 +187,7 @@ function cycleTheme() {
     const perf = state.lastLocalAI.performance || {};
     renderHistoryChart(state.lastLocalAI.history || [], perf.baseline_tps);
   }
-  if (state.lastTopology) renderTopology(state.lastTopology);
+  if (state.activeTab === "constellation" && state.lastTopology) renderTopology(state.lastTopology);
 }
 
 let syncClipboardVisibility;
@@ -206,7 +206,11 @@ function switchTab(tabName) {
 
   if (tabName === "connections") { fetchFleet(); fetchLocalAI(); fetchServices(); }
   if (tabName === "local-ai") fetchLocalAI();
-  if (tabName === "constellation") fetchTopology();
+  if (tabName === "constellation") {
+    // SVG text has no measurable bounds while the panel is hidden.
+    if (state.lastTopology) renderTopology(state.lastTopology);
+    fetchTopology();
+  }
   if (tabName === "terminal") ensureTerminalWS();
   if (tabName === "files") fetchFiles(state.currentPath);
   syncClipboardVisibility?.();
@@ -601,7 +605,9 @@ function applyLocalAIVisibility(data) {
   document.querySelectorAll('[data-tab="local-ai"]').forEach((el) => { el.hidden = hide; });
   ["job-local-ai", "side-local-ai-block", "side-local-ai-savings", "side-open-local-ai", "side-local-ai-controls"].forEach((id) => { const el = qs(id); if (el) el.hidden = hide; });
   document.querySelectorAll(".job-k").forEach((el) => { if (el.closest("#job-local-ai")) el.textContent = label; });
-  document.querySelectorAll('.mob-nav-btn[data-tab="local-ai"] span').forEach((el) => { el.textContent = label; });
+  // The short tab caption stays legible even with a custom server name.
+  document.querySelector('.mob-nav-btn[data-tab="local-ai"]').setAttribute("aria-label",
+    label === "Local AI" ? label : "Local AI, " + label);
   if (hide && state.activeTab === "local-ai") switchTab("connections");
 }
 
@@ -861,6 +867,11 @@ function layoutConstellation(nodes) {
   const slots = [[-128, -196], [128, -196], [-124, -78], [124, -78], [-80, 196], [80, 196]];
   others.forEach((d, i) => {
     const ang = -Math.PI / 2 + (2 * Math.PI * i) / n + (n > 1 ? Math.PI / n : 0);
+    if (CONST_MOBILE && n === 2) {
+      // Keep both links above the hub caption, with space for wide names.
+      out.push({ ...d, x: i ? 65 : 275, y: 100, r: 25, hub: false });
+      return;
+    }
     if (CONST_MOBILE && n === 6) {
       out.push(Object.assign({}, d, { x: Math.round(cx + slots[i][0]), y: Math.round(cy + slots[i][1]), r: 25, hub: false }));
       return;
@@ -891,11 +902,12 @@ function constCircleHitsRect(c, rc, pad) {
 
 function renderTopology(data) {
   state.lastTopology = data;
+  if (state.activeTab !== "constellation") return;
   const svg = qs("constellation-svg");
   // Phones get a tall, narrow coordinate space so labels render at readable size.
   CONST_MOBILE = window.innerWidth <= 640;
   CONST_W = CONST_MOBILE ? 340 : 920;
-  CONST_H = CONST_MOBILE ? 600 : 540;
+  CONST_H = CONST_MOBILE ? (data.nodes?.length === 3 ? 390 : 600) : 540;
   svg.setAttribute("viewBox", "0 0 " + CONST_W + " " + CONST_H);
   const placed = layoutConstellation(data.nodes || []);
   const empty = qs("constellation-empty");
@@ -931,6 +943,8 @@ function renderTopology(data) {
 
   let defs = "<defs>";
   let nodesSvg = "";
+  // Keep a 44px target around the hardware independently of the text bounds.
+  const tapRadius = 22.5 / (svg.getScreenCTM()?.a || 1);
   placed.forEach((n, i) => {
     const dotColor = n.status === "online" ? pal.online : n.status === "idle" ? pal.idle : pal.offline;
     const r = n.r;
@@ -947,6 +961,7 @@ function renderTopology(data) {
       '<image class="const-node-img" href="' + escapeHtml(constImageFor(n)) + '" x="' + (n.x - box / 2).toFixed(1) + '" y="' + (n.y - box / 2).toFixed(1) +
       '" width="' + box.toFixed(1) + '" height="' + box.toFixed(1) + '" preserveAspectRatio="' + (wide ? "xMidYMid slice" : "xMidYMid meet") + '" clip-path="url(#' + clipId + ')"/>' +
       '<circle class="const-node-dot" cx="' + (n.x + r * 0.7).toFixed(1) + '" cy="' + (n.y - r * 0.7).toFixed(1) + '" r="5" fill="' + dotColor + '" stroke="#ffffff" stroke-width="1.5"/>' +
+      '<circle class="const-hit" cx="' + n.x + '" cy="' + n.y + '" r="' + Math.max(r, tapRadius) + '" fill="transparent"/>' +
       '<text class="const-node-title" x="' + n.x + '" y="' + titleY + '" text-anchor="middle" fill="' + pal.nodeText + '" font-size="13" font-weight="700">' + escapeHtml(n.label) + "</text>" +
       '<text class="const-node-sub" x="' + n.x + '" y="' + subY + '" text-anchor="middle" fill="' + pal.nodeSub + '" font-size="10.5">' + escapeHtml(n.sub) + "</text>" +
       "</g>";
@@ -958,9 +973,34 @@ function renderTopology(data) {
   // Measure every circle and label, then place each latency pill where it hits nothing.
   const obstacles = [];
   placed.forEach((n) => obstacles.push({ kind: "circle", x: n.x, y: n.y, r: n.r + 6 }));
-  svg.querySelectorAll(".const-node-title, .const-node-sub").forEach((t) => {
-    const b = t.getBBox();
-    obstacles.push({ kind: "rect", x: b.x, y: b.y, w: b.width, h: b.height });
+  // Move title and subtitle as a pair. Measure in viewBox units before
+  // placing link pills so they also avoid the final caption positions.
+  svg.querySelectorAll(".const-node").forEach((group, i) => {
+    const labels = group.querySelectorAll("text");
+    for (const text of labels) {
+      if (text.getBBox().width > CONST_W - 12) {
+        text.setAttribute("textLength", CONST_W - 12);
+        text.setAttribute("lengthAdjust", "spacingAndGlyphs");
+      }
+    }
+    const [title, sub] = [...labels].map(t => t.getBBox());
+    const w = Math.max(title.width, sub.width);
+    const h = sub.y + sub.height - title.y;
+    const x = Math.max(5, Math.min(CONST_W - w - 5, placed[i].x - w / 2));
+    const rect = { kind: "rect", x, y: title.y, w, h };
+    const clear = () => rect.y >= 4 && rect.y + h <= CONST_H - 4 &&
+      !obstacles.some(o => o.kind === "circle" ? constCircleHitsRect(o, rect, 0) : constRectsOverlap(o, rect, 3));
+    for (let step = 1; !clear() && step < CONST_H / 4; step++) {
+      const offset = step * (placed[i].labelAbove ? -4 : 4);
+      rect.y = title.y + offset;
+      if (!clear()) rect.y = title.y - offset;
+    }
+    if (!clear()) rect.y = Math.max(4, Math.min(title.y, CONST_H - h - 4));
+    labels.forEach(t => {
+      t.setAttribute("x", x + w / 2);
+      t.setAttribute("y", Number(t.getAttribute("y")) + rect.y - title.y);
+    });
+    obstacles.push(rect);
   });
   const placedPills = [];
   let pillsSvg = "";
@@ -1012,7 +1052,7 @@ function renderTopology(data) {
       "</g>";
   }
   // Pills above lines, below node discs so a node always wins visually.
-  svg.innerHTML = defs + linesSvg + pillsSvg + nodesSvg;
+  svg.querySelector(".const-node")?.insertAdjacentHTML("beforebegin", pillsSvg);
 
   svg.querySelectorAll(".const-node").forEach((g) => {
     g.addEventListener("click", () => {
@@ -1396,6 +1436,12 @@ async function fetchPreview(relPath) {
 }
 
 /* ---------- SCREEN VIEW & TOUCH TRACKPAD ---------- */
+// The host permits one live capture per second. Coalesce manual, pointer
+// and auto refreshes, including clicks during a still-pending response.
+let captureTimer;
+let nextCapture = 0;
+let captureQueued = false;
+
 function setScreenEnabled(enabled) {
   state.screenEnabled = enabled;
   const card = qs("screen-unavailable");
@@ -1404,6 +1450,8 @@ function setScreenEnabled(enabled) {
     ? "Grant macOS Screen Recording permission to NodeHQ on this Mac, then press Refresh."
     : "Set NODEHQ_ENABLE_SCREEN_CONTROL=1 on the host and restart NodeHQ to enable snapshots and pointer input.";
   if (!enabled) {
+    clearTimeout(captureTimer);
+    captureQueued = false;
     const img = qs("screen-snapshot-img");
     if (img.dataset.blobUrl) URL.revokeObjectURL(img.dataset.blobUrl);
     delete img.dataset.blobUrl;
@@ -1420,13 +1468,32 @@ function setScreenEnabled(enabled) {
   }
 }
 
-async function refreshScreenFrame() {
-  if (!state.screenEnabled || state.fetchingScreen) return;
+function refreshScreenFrame() {
+  if (!state.screenEnabled || state.activeTab !== "screen") return;
+  captureQueued = true;
+  if (state.fetchingScreen) return;
+  clearTimeout(captureTimer);
+  captureTimer = setTimeout(captureFrame, Math.max(0, nextCapture - performance.now()));
+}
+
+async function captureFrame() {
+  captureQueued = false;
+  if (!state.screenEnabled || state.activeTab !== "screen") return;
   state.fetchingScreen = true;
   const img = qs("screen-snapshot-img");
   const card = qs("screen-unavailable");
   try {
     const res = await apiFetch("/api/screen/snapshot?demo=" + (state.demo ? "1" : "0") + "&t=" + Date.now());
+    if (!state.demo) nextCapture = performance.now() + 1000;
+    if (res.status === 429) {
+      // Another client can occupy the capture slot. Keep the last good frame.
+      if (!img.dataset.blobUrl) {
+        card.querySelector("strong").textContent = "Screen capture busy";
+        card.querySelector("span").textContent = "Try Refresh again in a moment.";
+        card.classList.remove("hidden");
+      }
+      return;
+    }
     const type = res.headers.get("content-type") || "";
     if (!res.ok || !type.startsWith("image/")) {
       img.removeAttribute("src");
@@ -1445,7 +1512,10 @@ async function refreshScreenFrame() {
   } catch (e) {
     img.classList.add("hidden");
     if (card) card.classList.remove("hidden");
-  } finally { state.fetchingScreen = false; }
+  } finally {
+    state.fetchingScreen = false;
+    if (captureQueued) refreshScreenFrame();
+  }
 }
 
 async function fetchScreen() {
@@ -1500,7 +1570,7 @@ async function sendTrackpadEvent(payload) {
 }
 
 /* ---------- ⌘K COMMAND PALETTE & MOBILE BOTTOM ACTION SHEET ---------- */
-const cmdState = { open: false, selectedIdx: 0, filtered: [], deviceId: null };
+const cmdState = { selectedIdx: 0, filtered: [], deviceId: null };
 
 function fleetDevices() {
   return (lastFleet && lastFleet.devices) || [];
@@ -1669,7 +1739,7 @@ function setDeviceMenuHeader(d) {
     head.classList.add("hidden");
     qs("cmd-sheet").classList.remove("device-scoped");
     if (title) title.textContent = "NodeHQ Quick Actions";
-    qs("cmd-filter-input").placeholder = "Search devices, views, or actions...";
+    qs("cmd-filter-input").placeholder = "Search quick actions";
     return;
   }
   const status = d.status_label || d.status || "";
@@ -1682,26 +1752,29 @@ function setDeviceMenuHeader(d) {
   head.classList.remove("hidden");
   qs("cmd-sheet").classList.add("device-scoped");
   if (title) title.textContent = d.name + " options";
-  qs("cmd-filter-input").placeholder = "Search " + d.name + " actions...";
+  qs("cmd-filter-input").placeholder = "Search device actions";
 }
 
 function openDeviceMenu(deviceId) {
   const d = findFleetDevice(deviceId);
   if (!d) { openCmdPalette(); return; }
   cmdState.deviceId = d.id;
-  cmdState.open = true;
-  cmdState.selectedIdx = 0;
-  qs("cmd-filter-input").value = "";
-  setDeviceMenuHeader(d);
-  renderCmdList();
-  qs("cmd-modal").classList.remove("hidden");
-  focusCmdInput();
+  showCmdPalette(d);
 }
 
-function focusCmdInput() {
-  // On touch screens, focusing pops the keyboard and can zoom/shift the sheet.
-  if (window.matchMedia && window.matchMedia("(pointer: coarse)").matches) return;
-  qs("cmd-filter-input").focus();
+function showCmdPalette(device) {
+  qs("deck-toast").classList.add("hidden");
+  setDeviceMenuHeader(device);
+  cmdState.selectedIdx = 0;
+  const input = qs("cmd-filter-input");
+  input.value = "";
+  renderCmdList();
+  // Avoid opening the software keyboard when a touch user opens a sheet.
+  const touch = matchMedia("(pointer: coarse)").matches;
+  input.autofocus = !touch;
+  qs("cmd-close-btn").autofocus = touch;
+  qs("cmd-modal").showModal();
+  qs("cmd-list").scrollTop = 0;
 }
 
 function getQuickActions() {
@@ -1733,6 +1806,8 @@ function renderCmdList() {
   const all = scoped ? getDeviceActions(scoped) : getQuickActions();
   cmdState.filtered = q ? all.filter((a) => (a.title + " " + a.sub + " " + a.category).toLowerCase().includes(q)) : all;
   if (cmdState.selectedIdx >= cmdState.filtered.length) cmdState.selectedIdx = Math.max(0, cmdState.filtered.length - 1);
+  qs("cmd-selection").textContent = "";
+  qs("cmd-list").scrollTop = 0;
   qs("cmd-list").innerHTML = cmdState.filtered
     .map((a, idx) => '<button type="button" class="cmd-item ' + (idx === cmdState.selectedIdx ? "selected" : "") + '" data-cmd-idx="' + idx + '"><div class="cmd-item-main"><span class="cmd-item-title">' + escapeHtml(a.title) + '</span><span class="cmd-item-sub">' + escapeHtml(a.sub) + '</span></div><span class="cmd-item-cat mono">' + escapeHtml(a.category) + "</span></button>")
     .join("") || '<p class="cmd-empty" role="status">No matching actions</p>';
@@ -1741,18 +1816,40 @@ function renderCmdList() {
 
 function openCmdPalette() {
   cmdState.deviceId = null;
-  setDeviceMenuHeader(null);
-  cmdState.open = true;
-  cmdState.selectedIdx = 0;
-  qs("cmd-filter-input").value = "";
-  renderCmdList();
-  qs("cmd-modal").classList.remove("hidden");
-  focusCmdInput();
+  showCmdPalette(null);
 }
 
 function closeCmdPalette() {
-  cmdState.open = false;
-  qs("cmd-modal").classList.add("hidden");
+  qs("cmd-modal").close();
+}
+
+function handleCmdKey(e) {
+  if (e.isComposing) return;
+  const input = qs("cmd-filter-input");
+  const buttons = qs("cmd-list").querySelectorAll(".cmd-item");
+  if (e.key === "Tab") {
+    // Wrap at both edges, including when filtering leaves no actions.
+    const last = buttons[buttons.length - 1] || qs("cmd-close-btn");
+    if ((e.shiftKey && e.target === input) || (!e.shiftKey && e.target === last)) {
+      e.preventDefault();
+      (e.shiftKey ? last : input).focus();
+    }
+  } else if (e.key === "Enter" && e.target === input) {
+    e.preventDefault();
+    executeCmd(cmdState.selectedIdx);
+  } else if (buttons.length && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+    e.preventDefault();
+    const current = Number(e.target.dataset.cmdIdx ?? cmdState.selectedIdx);
+    const delta = e.key === "ArrowDown" ? 1 : -1;
+    cmdState.selectedIdx = (current + delta + buttons.length) % buttons.length;
+    const selected = buttons[cmdState.selectedIdx];
+    buttons.forEach(b => b.classList.toggle("selected", b === selected));
+    if (e.target === input) {
+      qs("cmd-selection").textContent = cmdState.filtered[cmdState.selectedIdx].title +
+        ", " + (cmdState.selectedIdx + 1) + " of " + buttons.length;
+    } else selected.focus({ preventScroll: true });
+    selected.scrollIntoView({ block: "nearest" });
+  }
 }
 
 function executeCmd(idx) {
@@ -1862,8 +1959,7 @@ async function init() {
   if (mobScreenRefresh) mobScreenRefresh.addEventListener("click", refreshScreenFrame);
   const mobScreenKeys = qs("mob-screen-keyboard-btn");
   if (mobScreenKeys) mobScreenKeys.addEventListener("click", () => { switchTab("terminal"); const t = qs("term-input"); if (t) t.focus(); });
-  closeCmdPalette();
-  window.addEventListener("pageshow", () => { if (!cmdState.open) closeCmdPalette(); });
+  qs("cmd-modal").addEventListener("keydown", handleCmdKey);
   let constResizeTimer = null;
   window.addEventListener("resize", () => {
     clearTimeout(constResizeTimer);
@@ -1879,14 +1975,9 @@ async function init() {
     if (document.querySelector(".qr-sheet[open]")) return;
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
-      cmdState.open && !cmdState.deviceId ? closeCmdPalette() : openCmdPalette();
+      qs("cmd-modal").open && !cmdState.deviceId ? closeCmdPalette() : openCmdPalette();
       return;
     }
-    if (!cmdState.open) return;
-    if (e.key === "Escape") { e.preventDefault(); closeCmdPalette(); }
-    else if (e.key === "ArrowDown" && cmdState.filtered.length) { e.preventDefault(); cmdState.selectedIdx = (cmdState.selectedIdx + 1) % cmdState.filtered.length; renderCmdList(); }
-    else if (e.key === "ArrowUp" && cmdState.filtered.length) { e.preventDefault(); cmdState.selectedIdx = (cmdState.selectedIdx - 1 + cmdState.filtered.length) % cmdState.filtered.length; renderCmdList(); }
-    else if (e.key === "Enter") { e.preventDefault(); executeCmd(cmdState.selectedIdx); }
   });
 
   // Terminal & Modifier Bar
@@ -1996,6 +2087,20 @@ async function init() {
   setInterval(() => {
     if (state.screenEnabled && state.screenAuto && state.activeTab === "screen") refreshScreenFrame();
   }, 3000);
+  const deck = document.querySelector(".deck-body");
+  const regions = [deck, qs("term-cwd"), qs("term-output")];
+  const updateTabStops = () => {
+    for (const region of regions) {
+      if (getComputedStyle(region).overflowY === "auto" && region.scrollHeight > region.clientHeight) {
+        region.tabIndex = 0;
+      } else region.removeAttribute("tabindex");
+    }
+  };
+  const sizes = new ResizeObserver(updateTabStops);
+  sizes.observe(deck.querySelector("main"));
+  regions.forEach(region => sizes.observe(region));
+  // Appending a line can create overflow without resizing the transcript.
+  new MutationObserver(updateTabStops).observe(qs("term-output"), { childList: true });
   document.body.classList.add("dashboard-ready");
   switchTab("connections");
   if (history.state?.tab && qs("panel-" + history.state.tab)) switchTab(history.state.tab);

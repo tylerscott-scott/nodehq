@@ -1,50 +1,15 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createServer } from "node:net";
 import { once } from "node:events";
 import path from "node:path";
+import { chromium, launchOptions } from "./browser.mjs";
 import { verifyLive, verifyReadOnly, verifyFeedback, verifyIdle } from "./regressions.mjs";
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const PROOF_DIR = path.resolve(process.env.NODEHQ_PROOF_DIR || path.join(ROOT, "proof"));
-
-function findChrome() {
-  const names = ["chromium", "google-chrome", "chromium-browser"];
-  const dirs = (process.env.PATH || "").split(path.delimiter);
-  const candidates = process.env.CHROME_PATH ? [process.env.CHROME_PATH] : [
-    ...dirs.flatMap(dir => names.map(name => path.join(dir, name))),
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-  ];
-  return candidates.find(candidate => {
-    try { accessSync(candidate, constants.X_OK); return true; }
-    catch { return false; }
-  });
-}
-
-const executablePath = findChrome();
-const { chromium } = await import("playwright-core").catch(() => ({}));
-if (!chromium || !executablePath) {
-  console.error(!chromium ? "playwright-core is unavailable." : "Chrome/Chromium is unavailable. Check CHROME_PATH.");
-  process.exit(process.argv.includes("--check") ? 77 : 1);
-}
-const launchOptions = {
-  executablePath,
-  headless: true,
-  args: ["--no-sandbox", "--disable-dev-shm-usage"],
-};
-if (process.argv.includes("--check")) {
-  try {
-    const probe = await chromium.launch(launchOptions);
-    await probe.close();
-  } catch (error) {
-    console.error("Chrome/Chromium could not start: " + error.message.split("\n")[0]);
-    process.exit(77);
-  }
-  process.exit(0);
-}
 
 mkdirSync(PROOF_DIR, { recursive: true });
 
