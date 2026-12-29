@@ -23,7 +23,7 @@ from nodehq.config import Settings, llm_endpoint as _llama_host_port
 from nodehq.security import PathTraversalError
 from nodehq.services.clipboard import Clipboard, Kind, MAX_CLIPBOARD_BYTES as MAX_CLIPBOARD_BYTES
 from nodehq.services.demo_models import DEMO_MODELS
-from nodehq.services.local_ai import friendly_model_name
+from nodehq.services.local_ai import ModelId, SpeedtestResult, friendly_model_name, measurement_order
 from nodehq.services.v2_services import (
     STAGING_DIR_NAME,
     TRASH_DIR_NAME,
@@ -606,19 +606,21 @@ class NodeHQV2Manager:
             models = [m for m in (probe.json().get("models") or []) if isinstance(m, dict)]
         except ValueError:
             models = []
-        model = str(models[0].get("name") or "") if models else ""
+        selected = models[0] if models else {}
         try:
             ps = httpx.get(base + "/api/ps", timeout=3.0)
             running = [m for m in (ps.json().get("models") or []) if isinstance(m, dict)] if ps.status_code == 200 else []
-            if running:
-                model = str(running[0].get("name") or model)
+            if running and (running[0].get("name") or running[0].get("model")):
+                selected = running[0]
         except Exception:
             pass
+        model = str(selected.get("name") or selected.get("model") or "")
         if not model:
             raise SpeedtestUnavailableError("Ollama has no installed models; no speed test recorded")
 
         started = time.perf_counter()
         final: dict[str, Any] = {}
+        stamp: tuple[int, float] | None = None
         try:
             with httpx.Client(timeout=httpx.Timeout(120.0, connect=3.0)) as client:
                 with client.stream(
@@ -647,6 +649,7 @@ class NodeHQV2Manager:
                             continue
                         if obj.get("done"):
                             final = obj
+                            stamp = measurement_order(), time.time()
         except SpeedtestUnavailableError:
             raise
         except (httpx.HTTPError, OSError) as exc:
@@ -654,6 +657,7 @@ class NodeHQV2Manager:
                 f"Ollama at {_llama_host_port(base)} is unreachable ({exc.__class__.__name__}); no speed test recorded"
             ) from exc
 
+        order, completed_at = stamp or (measurement_order(), time.time())
         finished = time.perf_counter()
         eval_count = int(final.get("eval_count") or 0)
         eval_ns = int(final.get("eval_duration") or 0)
@@ -666,7 +670,7 @@ class NodeHQV2Manager:
         prompt_ns = int(final.get("prompt_eval_duration") or 0)
         prompt_tps = prompt_n / (prompt_ns / 1e9) if prompt_ns > 0 and prompt_n > 0 else None
 
-        return {
+        return SpeedtestResult({
             "ok": True,
             "mode": "live",
             "telemetry_label": "Live",
@@ -682,8 +686,8 @@ class NodeHQV2Manager:
             "draft_accept_pct": None,
             "tokens_generated": eval_count,
             "samples": [],
-            "completed_at": round(time.time(), 2),
-        }
+            "completed_at": round(completed_at, 2),
+        }, ModelId("ollama", model, str(selected.get("digest") or "")), order)
 
     def _live_speedtest_llamacpp(self) -> dict[str, Any]:
         """Run a real completion against the configured llama-server and measure it.
@@ -701,6 +705,7 @@ class NodeHQV2Manager:
         started = time.perf_counter()
         chunk_events: list[tuple[float, int]] = []
         final: dict[str, Any] = {}
+        stamp: tuple[int, float] | None = None
         try:
             with httpx.Client(timeout=timeout) as client:
                 with client.stream(
@@ -737,6 +742,7 @@ class NodeHQV2Manager:
                             chunk_events.append((now, obj["tokens_predicted"]))
                         if obj.get("stop"):
                             final = obj
+                            stamp = measurement_order(), time.time()
         except SpeedtestUnavailableError:
             raise
         except (httpx.HTTPError, OSError) as exc:
@@ -744,6 +750,8 @@ class NodeHQV2Manager:
                 f"llama-server at {_llama_host_port(base)} is unreachable ({exc.__class__.__name__}); no speed test recorded"
             ) from exc
 
+        # Use the stop event before stream cleanup or the optional metadata lookup.
+        order, completed_at = stamp or (measurement_order(), time.time())
         finished = time.perf_counter()
         timings = final.get("timings") if isinstance(final.get("timings"), dict) else {}
         predicted_n = int(timings.get("predicted_n") or final.get("tokens_predicted") or (chunk_events[-1][1] if chunk_events else 0))
@@ -773,19 +781,22 @@ class NodeHQV2Manager:
         draft_n = int(timings.get("draft_n") or 0)
         draft_acc = int(timings.get("draft_n_accepted") or 0)
         draft_pct = round(draft_acc / draft_n * 100.0, 1) if draft_n > 0 else None
-        model_name = str(final.get("model") or "")
+        model_path = str(final.get("model_path") or final.get("model") or "")
         props: dict[str, Any] = {}
-        if not model_name:
+        if not model_path:
             try:
-                fetched = httpx.get(base + "/props", timeout=3.0).json()
+                response = httpx.get(base + "/props", timeout=3.0)
+                fetched = response.json() if response.status_code == 200 else None
                 props = fetched if isinstance(fetched, dict) else {}
-                model_name = str(props.get("model_path") or props.get("model_alias") or "")
+                model_path = str(props.get("model_path") or props.get("model_alias") or "")
             except Exception:
-                model_name = ""
+                # Missing metadata must not turn a completed test into a failure.
+                pass
         # Ollama-backed GGUF files are named sha256-<digest>; show the friendly name.
-        model_name = friendly_model_name(model_name, props) if model_name else ""
+        model_path = model_path.replace("\\", "/")
+        model_name = friendly_model_name(model_path, props) if model_path else ""
         tps_vals = [x["tps"] for x in samples]
-        return {
+        return SpeedtestResult({
             "ok": True,
             "mode": "live",
             "telemetry_label": "Live",
@@ -801,8 +812,8 @@ class NodeHQV2Manager:
             "draft_accept_pct": draft_pct,
             "tokens_generated": predicted_n,
             "samples": samples,
-            "completed_at": round(time.time(), 2),
-        }
+            "completed_at": round(completed_at, 2),
+        }, ModelId("llama.cpp", model_path), order)
 
     # --- Allowlisted Services & Blender Render Monitor ---
     def get_blender_status(self, demo: bool = False) -> dict[str, Any]:

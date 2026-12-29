@@ -630,8 +630,10 @@ function renderLocalAI(data) {
     }
     const filled = new Set(perf.metrics_filled || []);
     const measurementTitle = key => {
-      if (!Number.isFinite(perf[key]) || (!filled.has(key) && key !== "peak_tps")) return "";
+      if (!Number.isFinite(perf[key])) return "";
       const source = perf.metrics_sources ? perf.metrics_sources[key] : perf.metrics_source;
+      if (source === "aggregate") return "From server totals";
+      if (!filled.has(key) && key !== "peak_tps") return "";
       if (source === "speedtest") return "From the latest throughput test";
       return source === "last_run" ? "From the last generation" : "From an earlier reading";
     };
@@ -644,6 +646,10 @@ function renderLocalAI(data) {
       ["prompt-tps", prefill ? "prompt_tps" : "peak_tps", prefill ? "Prefill" : "Peak"],
     ]) {
       const title = measurementTitle(key);
+      // The full view also needs the source when the sidebar is hidden.
+      const detail = qs("kpi-" + id + "-source");
+      detail.textContent = key === "peak_tps" ? "" : title;
+      detail.hidden = !detail.textContent;
       qs("side-" + id).title = title;
       qs("side-" + id + "-source").textContent = title ? label + " " + title.toLowerCase() : "";
       if (title) hasSources = true;

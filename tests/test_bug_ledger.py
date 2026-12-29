@@ -463,7 +463,10 @@ def test_prefill_requires_the_same_model_path(measured: LocalAITelemetryService,
     assert other["performance"]["prompt_tps"] is None
     assert other["performance"].get("metrics_sources") is None
 
+    # A basename alone cannot confirm the path, even after an identified poll.
     measured.record_speedtest({"model": "model.gguf", "avg_tps": 6})
+    assert idle("second/model.gguf")["performance"]["gen_tps"] is None
+    measured.record_speedtest({"model": "second/model.gguf", "avg_tps": 6})
     assert idle("second/model.gguf")["performance"]["gen_tps"] == 6
     assert idle("first/model.gguf")["performance"]["gen_tps"] is None
 

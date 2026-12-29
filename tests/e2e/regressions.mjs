@@ -17,6 +17,12 @@ export async function verifyFeedback(page) {
   assert.equal(await model.inputValue(), active);
   assert.equal(await page.inputValue("#side-model-select"), active);
 
+  await page.route(switchUrl, route => route.fulfill({status: 409, body: "Busy"}), {times: 1});
+  await model.selectOption(other);
+  await toast(page, "Model switch failed: HTTP 409");
+  assert.equal(await model.inputValue(), active);
+  assert.equal(await page.inputValue("#side-model-select"), active);
+
   await page.route(switchUrl, route => route.abort(), {times: 1});
   await model.selectOption(other);
   await toast(page, /Model switch failed.*connection.*try again/);
@@ -27,6 +33,28 @@ export async function verifyFeedback(page) {
     assert.ok(response.ok());
     assert.equal((await response.json()).active_model.id, id);
     await page.waitForFunction(value => document.querySelector("#side-model-select").value === value, id);
+  }
+
+  // Switch for real, but lose the response body. Leave the polling tabs
+  // before releasing it so a periodic refresh cannot mask a broken handler.
+  for (const [id, body] of [[other, "OK"], [active, "{}"]]) {
+    let intercept;
+    const heldSwitch = new Promise(resolve => { intercept = resolve; });
+    await page.route(switchUrl, intercept, {times: 1});
+    await Promise.all([page.waitForRequest(switchUrl), model.selectOption(id)]);
+    const route = await heldSwitch;
+    await page.click("#tab-btn-services");
+    const response = await route.fetch();
+    assert.ok(response.ok());
+    assert.equal((await response.json()).active_model.id, id);
+    const [refresh] = await Promise.all([
+      page.waitForResponse("**/api/local-ai?*"),
+      route.fulfill({status: 200, body}),
+    ]);
+    assert.equal((await refresh.json()).models.active_model_id, id);
+    await page.waitForFunction(value => document.querySelector("#side-model-select").value === value, id);
+    assert.equal(await model.inputValue(), id);
+    await Promise.all([page.waitForResponse("**/api/local-ai?*"), page.click("#tab-btn-local-ai")]);
   }
 
   // Disconnect after a successful run, then retry before checking HTTP errors.
@@ -89,18 +117,45 @@ export async function verifyFeedback(page) {
   await page.locator("#deck-toast").waitFor({state: "hidden", timeout: 5000});
   await page.waitForSelector("#connection-error", {state: "hidden"});
   await page.route("**/api/fleet/wol?*", route =>
+    route.fulfill({status: 409, body: "Unavailable"}), {times: 1});
+  await page.click("#wol-device-btn");
+  await visibleText(page, "#wol-toast", "WoL failed");
+  await page.route("**/api/fleet/wol?*", route =>
     route.fulfill({status: 200, contentType: "text/plain", body: "OK"}), {times: 1});
   await page.click("#wol-device-btn");
   await visibleText(page, "#wol-toast", "Wake packet sent");
 
-  await page.click("#tab-btn-services");
+  const services = "**/api/services?*";
+  await Promise.all([page.waitForResponse(services), page.click("#tab-btn-services")]);
   await page.route("**/api/services/*/action?*", route =>
     route.fulfill({status: 409, json: {detail: "Service busy"}}), {times: 1});
-  await page.locator("#services-grid [data-act=health]").first().click();
+  const health = page.locator("#services-grid [data-act=health]").first();
+  const previous = await health.elementHandle();
+  await health.click();
   await toast(page, "Service busy");
   await visibleText(page, "#service-toast", "Service busy");
-  const health = page.locator("#services-grid [data-act=health]").first();
+  // The error handler refreshes the grid. Exercise the replacement button.
+  await page.waitForFunction(button => !button.isConnected, previous);
   const action = "**/api/services/*/action?*";
+  let resume;
+  const held = new Promise(resolve => { resume = resolve; });
+  let requests = 0;
+  const holdAction = async route => {
+    requests++;
+    await held;
+    await route.fulfill({status: 200, body: "OK"});
+  };
+  await page.route(action, holdAction);
+  try {
+    await Promise.all([page.waitForRequest(action), health.click()]);
+    assert.ok(await health.isDisabled());
+    await health.dispatchEvent("click");
+  } finally { resume(); }
+  await visibleText(page, "#service-toast", "Action complete");
+  await page.unroute(action, holdAction);
+  assert.equal(requests, 1);
+  assert.ok(await health.isEnabled());
+
   await page.route(action, route => route.abort(), {times: 1});
   await health.click();
   await toast(page, /Service action failed.*connection.*try again/);
@@ -118,7 +173,11 @@ export async function verifyFeedback(page) {
   await visibleText(page, "#service-toast", "Action failed (HTTP 502)");
   assert.ok(await health.isEnabled());
   console.log("Model rollback, throughput running/failure, wake and service feedback passed.");
+  await page.route("**/api/files/list?*", route =>
+    route.fulfill({status: 400, body: "Unavailable"}), {times: 1});
   await page.click("#tab-btn-files");
+  await visibleText(page, "#files-list", "Could not list this folder (HTTP 400)");
+  assert.equal(await page.locator("#files-list .file-row").count(), 0);
   await verifyUploadErrors(page);
 }
 
@@ -205,6 +264,26 @@ export async function verifyIdle(page) {
   await checkReading({prompt_tps: null, metrics_filled: ["gen_tps", "draft_accept_pct"]},
     "Peak 12.0 tok/s", [], ["gen-tps"], ["prompt-tps", "draft-pct"]);
 
+  // A live counter ratio and its idle fallback are never a single run.
+  const counters = {gen_tps: 40, prompt_tps: 200, draft_accept_pct: 13, peak_tps: null};
+  const fields = ["gen-tps", "prompt-tps", "draft-pct"];
+  await checkReading({...counters, metrics_source: "cached",
+    metrics_sources: {gen_tps: "cached", prompt_tps: "cached", draft_accept_pct: "cached"},
+    metrics_filled: ["gen_tps", "prompt_tps", "draft_accept_pct"]},
+    "200 t/s prefill", [], [], fields);
+  for (const field of fields) await visibleText(page, "#kpi-" + field + "-source", "From an earlier reading");
+  Object.assign(performance, {metrics_filled: [], metrics_source: null,
+    metrics_sources: {gen_tps: "aggregate", prompt_tps: "aggregate", draft_accept_pct: "aggregate"}});
+  await page.click("#tab-btn-local-ai");
+  for (const field of fields) {
+    await visibleText(page, "#kpi-" + field + "-source", "From server totals");
+    assert.equal(await page.getAttribute("#side-" + field, "title"), "From server totals");
+  }
+  await page.click("#tab-btn-connections");
+  await summary.click();
+  for (const field of fields) await visibleText(page, "#side-" + field + "-source", "from server totals");
+  await summary.click();
+
   // A reachable server can lose model metadata after a valid selection.
   await page.route("**/api/local-ai?*", route => route.fulfill({json: {
     mode: "live", configured: true, reachable: true, model: {name: "llama-server model"},
@@ -212,6 +291,7 @@ export async function verifyIdle(page) {
   }}));
   await page.click("#tab-btn-local-ai");
   await visibleText(page, "#kpi-gen-tps", "—");
+  for (const field of fields) assert.ok(await page.isHidden("#kpi-" + field + "-source"));
   for (const id of ["#side-model-select", "#local-ai-model-select"]) {
     assert.equal(await page.locator(id + " option").count(), 0);
     assert.equal(await page.inputValue(id), "");
@@ -248,11 +328,24 @@ async function verifyClipboard(page) {
   await visibleText(page, "#clipboard-history [role=status]", "Clipboard unavailable");
   assert.equal(await page.inputValue(input), "unsent draft");
   await page.unroute(api);
+  await page.route(api, route => route.fulfill({status: 400, body: "Unavailable"}));
+  await page.click("#clipboard-push-btn");
+  await toast(page, /update the clipboard/);
+  assert.equal(await page.inputValue(input), "unsent draft");
+  await page.unroute(api);
   await page.route(api, route => route.request().method() === "POST" ? route.abort() : route.continue());
   await page.click("#clipboard-push-btn");
   await toast(page, /send.*connection/i);
   assert.equal(await page.inputValue(input), "unsent draft");
   assert.ok(await page.isEnabled("#clipboard-push-btn"));
+  await page.unroute(api);
+
+  // The preceding Send toast is distinct, so stale Pull feedback cannot pass.
+  await page.route(api, route => route.abort());
+  await page.click("#clipboard-pull-btn");
+  await toast(page, /load the clipboard/);
+  await visibleText(page, "#clipboard-history [role=status]", "Clipboard unavailable");
+  assert.equal(await page.inputValue(input), "unsent draft");
   await page.unroute(api);
 
   const body = "sample ".repeat(20) + "end of clip";
@@ -325,14 +418,18 @@ async function verifyTransfers(page) {
 
 async function verifyPreview(page) {
   const row = page.locator(".file-row").getByText("sample.txt");
-  for (const failure of ["http", "network"]) {
+  for (const failure of ["http", "unreadable", "network"]) {
     await row.click();
     await page.waitForSelector("#preview-download:visible");
-    await page.route("**/api/files/preview?*", route => failure === "http"
-      ? route.fulfill({status: 404, json: {detail: "File gone"}}) : route.abort(), {times: 1});
+    await page.route("**/api/files/preview?*", route => {
+      if (failure === "network") return route.abort();
+      if (failure === "unreadable") return route.fulfill({status: 404, body: "Unavailable"});
+      return route.fulfill({status: 404, json: {detail: "File gone"}});
+    }, {times: 1});
     await row.click();
     await visibleText(page, "#preview-title", "Preview unavailable");
-    assert.match(await page.textContent("#preview-meta"), failure === "http" ? /File gone/ : /connection/);
+    const messages = {http: /File gone/, unreadable: /HTTP 404/, network: /connection/};
+    assert.match(await page.textContent("#preview-meta"), messages[failure]);
     assert.match(await page.textContent("#preview-content"), /could not be previewed/);
     assert.ok(await page.isHidden("#preview-download"));
     assert.equal(await page.getAttribute("#preview-download", "href"), null);
