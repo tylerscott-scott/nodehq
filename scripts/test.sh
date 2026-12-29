@@ -24,6 +24,7 @@ node --check nodehq/static/qr.js
 node --test tests/helper-stats.test.mjs
 node --test tests/screen-refresh.test.mjs
 node --test tests/constellation-layout.test.mjs
+node --test tests/demo-terminal.test.mjs
 
 if node tests/e2e/verify.mjs --check; then
   exec node tests/e2e/verify.mjs
