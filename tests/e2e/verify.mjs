@@ -198,7 +198,7 @@ async function verifyDemo(BASE_URL) {
   assert.ok(await page.locator("#mode-dot.dot-amber").count());
   assert.ok(await page.locator("#tailnet-dot.dot-amber").count());
   assert.ok(title.includes("NodeHQ"), `Expected NodeHQ title, got ${title}`);
-  assert.ok((await page.textContent("#fleet-grid")).includes("Alienware R7"));
+  assert.ok((await page.textContent("#fleet-grid")).includes("Alienware PC"));
   assert.ok((await page.textContent("#fleet-grid")).includes("Mac Studio"));
   assert.ok((await page.textContent("#fleet-grid")).includes("Workstation PC"));
   assert.ok((await page.textContent("#fleet-grid")).includes("iPhone 17 Pro"));

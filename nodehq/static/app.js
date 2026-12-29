@@ -1639,13 +1639,62 @@ function setScreenEnabled(enabled) {
   }
 }
 
+// The live server allows one capture per second. Coalesce rapid refreshes
+// and keep the last frame while waiting for the next permitted capture.
+const SCREEN_CAPTURE_INTERVAL_MS = 1200;
+let lastScreenRequest = -Infinity;
+let screenRefreshTimer = null;
+
+let screenRefreshPending = false;
+let screenRateRetries = 0;
+
+function deferScreenRefresh() {
+  if (!state.screenEnabled) return;
+  screenRefreshPending = true;
+  if (screenRefreshTimer !== null) return;
+  const remaining = SCREEN_CAPTURE_INTERVAL_MS - (performance.now() - lastScreenRequest);
+  screenRefreshTimer = setTimeout(() => {
+    screenRefreshTimer = null;
+    // An in-flight request schedules the pending refresh again when it finishes.
+    if (state.fetchingScreen) return;
+    screenRefreshPending = false;
+    if (state.screenEnabled && state.activeTab === "screen") refreshScreenFrame();
+  }, Math.max(0, remaining));
+}
+
 async function refreshScreenFrame() {
-  if (!state.screenEnabled || state.fetchingScreen) return;
+  if (!state.screenEnabled) return;
+  if (state.fetchingScreen || performance.now() - lastScreenRequest < SCREEN_CAPTURE_INTERVAL_MS) {
+    deferScreenRefresh();
+    return;
+  }
+  if (screenRefreshTimer !== null) {
+    clearTimeout(screenRefreshTimer);
+    screenRefreshTimer = null;
+  }
+  screenRefreshPending = false;
   state.fetchingScreen = true;
+  lastScreenRequest = performance.now();
   const img = qs("screen-snapshot-img");
   const card = qs("screen-unavailable");
   try {
     const res = await apiFetch("/api/screen/snapshot?demo=" + (state.demo ? "1" : "0") + "&t=" + Date.now());
+    if (res.status === 429) {
+      // Another viewer captured a frame. Keep this one and retry once.
+      lastScreenRequest = performance.now();
+      if (screenRateRetries < 1) {
+        screenRateRetries += 1;
+        screenRefreshPending = true;
+      } else {
+        screenRefreshPending = false;
+      }
+      if (screenRefreshTimer !== null) {
+        clearTimeout(screenRefreshTimer);
+        screenRefreshTimer = null;
+      }
+      return;
+    }
+    screenRateRetries = 0;
     const type = res.headers.get("content-type") || "";
     if (!res.ok || !type.startsWith("image/")) {
       img.removeAttribute("src");
@@ -1664,7 +1713,10 @@ async function refreshScreenFrame() {
   } catch (e) {
     img.classList.add("hidden");
     if (card) card.classList.remove("hidden");
-  } finally { state.fetchingScreen = false; }
+  } finally {
+    state.fetchingScreen = false;
+    if (screenRefreshPending) deferScreenRefresh();
+  }
 }
 
 async function fetchScreen() {
