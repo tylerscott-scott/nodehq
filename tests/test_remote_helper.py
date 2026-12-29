@@ -1638,3 +1638,46 @@ async def test_repeated_config_stalls_do_not_block_other_dashboard_work(monkeypa
     finally:
         release.set()
         await stats.close()
+
+
+@pytest.mark.anyio
+async def test_cancelled_config_calls_keep_slots_until_threads_finish() -> None:
+    import asyncio
+    from threading import Event
+
+    stats = remote.HelperStats()
+    release = Event()
+    entered = [Event() for _ in range(remote.CONFIG_WORKERS)]
+
+    def stalled(index: int) -> int:
+        entered[index].set()
+        release.wait(5)
+        return index
+
+    try:
+        for index in range(remote.CONFIG_WORKERS):
+            task = asyncio.create_task(stats.config_call(stalled, index))
+            for _ in range(100):
+                if entered[index].is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert entered[index].is_set()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        for _ in range(4):
+            with pytest.raises(TimeoutError, match="configuration reader busy"):
+                await asyncio.wait_for(stats.config_call(lambda: 99), 0.5)
+        assert stats._config_pool._work_queue.empty()
+        release.set()
+        result = None
+        for _ in range(100):
+            try:
+                result = await stats.config_call(lambda: 7)
+                break
+            except TimeoutError:
+                await asyncio.sleep(0.01)
+        assert result == 7
+    finally:
+        release.set()
+        await stats.close()

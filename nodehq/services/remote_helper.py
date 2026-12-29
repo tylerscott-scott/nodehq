@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 import json
 import socket
 import time
@@ -200,6 +200,7 @@ class HelperStats:
         # occupy the default executor that uploads and the terminal use.
         self._config_pool = ThreadPoolExecutor(max_workers=CONFIG_WORKERS, thread_name_prefix="nodehq-config")
         self._config_jobs: set[asyncio.Future[Any]] = set()
+        self._config_threads: set[Future[Any]] = set()
         self._reading: asyncio.Task[tuple[dict[str, Pair | None], Generation | None]] | None = None
         self._validation: asyncio.Task[Generation] | None = None
         self._batch: asyncio.Task[None] | None = None
@@ -209,12 +210,17 @@ class HelperStats:
     async def config_call(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         """Run a blocking configuration read on the bounded config pool."""
         self._config_jobs = {job for job in self._config_jobs if not job.done()}
-        if len(self._config_jobs) >= CONFIG_WORKERS:
+        self._config_threads = {job for job in self._config_threads if not job.done()}
+        if len(self._config_threads) >= CONFIG_WORKERS:
             raise TimeoutError("configuration reader busy")
-        job = asyncio.get_running_loop().run_in_executor(
-            self._config_pool, functools.partial(fn, *args, **kwargs))
-        self._config_jobs.add(job)
-        return await job
+        # Cancelling the asyncio waiter does not stop a running thread.
+        # Track the executor's future until the underlying work actually ends.
+        loop = asyncio.get_running_loop()
+        job = self._config_pool.submit(functools.partial(fn, *args, **kwargs))
+        self._config_threads.add(job)
+        waiter = asyncio.wrap_future(job, loop=loop)
+        self._config_jobs.add(waiter)
+        return await waiter
 
     def begin_discovery(self) -> object:
         """Reserve the inventory update before starting the blocking status lookup."""

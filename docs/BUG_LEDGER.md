@@ -1,5 +1,13 @@
 # Bug ledger
 
+## 2026-12-29 · CC-382 · Live stats configuration worker tracking
+
+Fixes for draft PR #30 on `cc7-nodehq-live-stats-helper`.
+
+| Symptom | Cause and fix | Regression |
+| --- | --- | --- |
+| After repeated configuration timeouts, new reads still queued behind stalled workers | Cancelling a timed-out caller marked its asyncio future done while the thread kept running. Track the executor's own future so new reads are rejected immediately until a worker is actually free. | `tests/test_remote_helper.py::test_cancelled_config_calls_keep_slots_until_threads_finish` |
+
 ## 2026-12-29 · CC-382 · Live stats CI on Python 3.11 and 3.12
 
 Fixes for draft PR #30 on `cc7-nodehq-live-stats-helper`.
