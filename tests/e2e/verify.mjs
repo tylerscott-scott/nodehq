@@ -6,6 +6,7 @@ import { createServer } from "node:net";
 import { once } from "node:events";
 import path from "node:path";
 import { verifyHelperCards, verifyLive, verifyReadOnly, verifyFeedback, verifyIdle } from "./regressions.mjs";
+import { verifyHistory, verifyHistoryRefresh } from "./history.mjs";
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const PROOF_DIR = path.resolve(process.env.NODEHQ_PROOF_DIR || path.join(ROOT, "proof"));
@@ -174,6 +175,7 @@ try {
   await withServer("live", async url => {
     await verifyLive(browser, url, screenshot, assertNoHorizontalOverflow);
     await verifyHelperCards(browser, url, screenshot, assertNoHorizontalOverflow);
+    await verifyHistoryRefresh(browser, url);
   });
   await withServer("hosted", url => verifyReadOnly(browser, url));
   await withServer("demo", verifyDemo);
@@ -224,6 +226,7 @@ async function verifyDemo(BASE_URL) {
   assert.ok(await page.locator('[data-device-id="workstation"] [data-jump="terminal"]').isVisible());
   await assertNoHorizontalOverflow(page, "live-1440x900");
   await screenshot(page, "v21-live-1440x900.png");
+  await verifyHistory(page, screenshot);
   for (const theme of ["glacier", "slate", "dusk"]) {
     await page.waitForSelector("body.theme-" + theme);
     if (theme !== "glacier") await verifyQR(page, theme);
@@ -535,6 +538,7 @@ async function verifyDemo(BASE_URL) {
   await mPage.waitForSelector(".hw-live");
   await assertNoHorizontalOverflow(mPage, "live-390x844");
   await screenshot(mPage, "v21-live-390x844.png");
+  await verifyHistory(mPage, screenshot);
   await mPage.click('.view-switch-btn[data-view="compact"]');
   await mPage.waitForSelector(".hw-row");
   await assertNoHorizontalOverflow(mPage, "compact-390x844");

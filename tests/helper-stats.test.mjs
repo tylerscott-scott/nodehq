@@ -27,7 +27,7 @@ function fixture(t, {legacy = false} = {}) {
   });
   const cards = [];
   const grid = {
-    dataset: {},
+    dataset: {view: "live"},
     querySelector: () => cards[0],
     querySelectorAll(selector) {
       if (legacy && selector.includes(":has(")) throw new SyntaxError("Unsupported selector");

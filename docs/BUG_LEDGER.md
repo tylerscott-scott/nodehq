@@ -1,5 +1,15 @@
 # Bug ledger
 
+## 2026-12-28 · CC-390 · History chart review
+
+Local fixes on `cc390-stats-history-charts`. No pull request opened.
+
+| Symptom | Cause and fix | Regression |
+| --- | --- | --- |
+| Removing a helper paired to the host could leave old samples visible | Store readings under the fleet ID once known so pairing changes clear the correct ring. | `tests/test_stats_history.py::test_self_pairing_removal_and_host_identity_changes` |
+| Charts could stop updating after a mouse click | Release pointer focus on exit and pause redraw only for a visible selection. | `tests/e2e/history.mjs::verifyHistoryRefresh` |
+| History changed the set of actions measured in mixed Live rows | Give History its own control and exclude helper-only controls from the original row measurement. | `tests/e2e/regressions.mjs::verifyHelperCards` |
+
 ## 2026-12-28 · CC-382 · Live stats review round 6
 
 Local fixes on `cc7-nodehq-live-stats-helper`. No pull request opened.

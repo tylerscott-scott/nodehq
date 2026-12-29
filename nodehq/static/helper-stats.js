@@ -1,3 +1,5 @@
+import { showHistory } from "./history-charts.js";
+
 // Live cards update in place so a poll never replaces focused actions or open menus.
 const notes = {pending: "Checking helper…", stale: "Stale", offline: "Helper offline", simulated: "Simulated"};
 
@@ -35,6 +37,43 @@ export function helperStats(sample) {
 async function fetchSamples(signal) {
   const response = await fetch("/api/fleet/helpers", {signal});
   if (response.ok) return response.json();
+}
+
+// Host counters don't depend on a paired peer or a configured Local AI service.
+function watchHost(card, signal) {
+  let timer;
+  signal.addEventListener("abort", () => clearTimeout(timer), {once: true});
+  async function poll() {
+    if (!document.hidden && card.getClientRects().length) {
+      let point;
+      try {
+        const response = await fetch("/api/telemetry/host", {
+          signal: AbortSignal.any([signal, AbortSignal.timeout(9000)]),
+        });
+        if (response.ok) point = await response.json();
+      } catch { /* Clear unavailable readings below. */ }
+      if (signal.aborted) return;
+      for (const row of card.querySelectorAll("[data-counter]")) {
+        const key = row.dataset.counter;
+        const value = point?.[key + "_percent"];
+        const text = key === "disk" ? Math.round(100 - value) + "% free" : Math.round(value) + "%";
+        row.querySelector("strong").textContent = Number.isFinite(value) ? text : "—";
+        const bar = row.querySelector("i");
+        if (bar) bar.style.width = (value ?? 0) + "%";
+      }
+    }
+    if (!signal.aborted) timer = setTimeout(poll, 10000);
+  }
+  poll();
+}
+
+function bindHistory(grid, devices, mode, signal) {
+  for (const button of grid.querySelectorAll("[data-history]")) {
+    const card = button.closest("[data-device-id]");
+    const device = devices.get(card.dataset.deviceId);
+    button.addEventListener("click", () => showHistory(device, mode === "demo", signal), {signal});
+    if (mode === "live" && device.is_self && !device.helper) watchHost(card, signal);
+  }
 }
 
 // Grid stretch normally equalizes cards within each row. Measure those rows
@@ -103,9 +142,11 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
     remember(device, started);
     if (device.helper !== incoming) restored.add(device.id);
   }
-  if (!grid.querySelector(".helper-stats")) return;
+  if (grid.dataset.view !== "live") return;
   activePoll = new AbortController();
   const {signal} = activePoll;
+  bindHistory(grid, devices, fleet.mode, signal);
+  if (!grid.querySelector(".helper-stats")) return;
   preserveLiveRows(grid, signal);
   if (fleet.mode !== "live") return;
 

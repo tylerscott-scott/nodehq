@@ -270,10 +270,13 @@ function starButton(d, starred) {
   return '<button type="button" class="hw-star' + (starred ? " on" : "") + '" data-star="' + escapeHtml(d.id) + '" aria-pressed="' + (starred ? "true" : "false") + '" aria-label="' + (starred ? "Unstar " : "Star ") + escapeHtml(d.name) + '">' + (starred ? "★" : "☆") + "</button>";
 }
 
-function actionButtons(d) {
+function actionButtons(d, live = false) {
   const id = escapeHtml(d.id);
   const tabs = deviceTabs(d);
   let html = '<div class="hw-acts">';
+  if (live && (d.is_self || d.helper)) {
+    html += '<button type="button" data-history aria-haspopup="dialog" aria-label="History for ' + escapeHtml(d.name) + '">History</button>';
+  }
   if (tabs.includes("terminal")) html += '<button type="button" class="hw-act" data-jump="terminal">Host Terminal</button>';
   else if (canCopySSH(d)) html += '<button type="button" class="hw-act" data-copy-ssh="' + id + '">Copy SSH</button>';
   if (tabs.includes("files")) html += '<button type="button" class="hw-act" data-jump="files">Host Files</button>';
@@ -315,9 +318,9 @@ function liveCard(d, starred) {
     (d.net_rx_mbps != null || d.net_tx_mbps != null
       ? '<div><span>Network (Mb/s)</span><strong>↓ ' + escapeHtml(String(m.down)) + " / ↑ " + escapeHtml(String(m.up)) + "</strong></div>" : "");
   const baseline =
-    '<div><span>CPU</span><strong>' + escapeHtml(m.cpu) + '</strong><i style="width:' + Math.min(100, m.cpuN) + '%"></i></div>' +
-    '<div><span>RAM</span><strong>' + escapeHtml(m.ram) + '</strong><i style="width:' + Math.min(100, m.ramN) + '%"></i></div>' +
-    '<div><span>Storage</span><strong>' + escapeHtml(m.disk) + "</strong></div>" + network + ping;
+    '<div data-counter="cpu"><span>CPU</span><strong>' + escapeHtml(m.cpu) + '</strong><i style="width:' + Math.min(100, m.cpuN) + '%"></i></div>' +
+    '<div data-counter="memory"><span>RAM</span><strong>' + escapeHtml(m.ram) + '</strong><i style="width:' + Math.min(100, m.ramN) + '%"></i></div>' +
+    '<div data-counter="disk"><span>Storage</span><strong>' + escapeHtml(m.disk) + "</strong></div>" + network + ping;
   return (
     '<article class="glass-card hw-card hw-live" data-device-id="' + escapeHtml(d.id) + '">' +
     '<div class="hw-card-top">' +
@@ -333,7 +336,7 @@ function liveCard(d, starred) {
       ? '<div class="hw-metrics helper-baseline" aria-hidden="true">' + baseline + '</div>' +
         '<div class="hw-metrics helper-panel">' + helperStats(d.helper) + network + (d.latency_ms == null ? "" : ping) + '</div>'
       : '<div class="hw-metrics">' + baseline + '</div>') +
-    actionButtons(d) +
+    actionButtons(d, true) +
     "</article>"
   );
 }
@@ -1918,6 +1921,7 @@ async function init() {
   qs("cmd-modal").addEventListener("click", (e) => { if (e.target === qs("cmd-modal")) closeCmdPalette(); });
   qs("cmd-filter-input").addEventListener("input", () => { cmdState.selectedIdx = 0; renderCmdList(); });
   document.addEventListener("keydown", (e) => {
+    if (qs("history-sheet").open) return;
     if (qs("clipboard-editor")?.open) return;
     if (document.querySelector(".qr-sheet[open]")) return;
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {

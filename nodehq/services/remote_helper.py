@@ -21,6 +21,7 @@ from nodehq.devices import devices_path, read_devices
 from nodehq.helper import address, allowed, current_id, listed_ips, valid_token
 from nodehq.helper.metrics import valid_value
 from nodehq.services import tailscale
+from nodehq.services.metrics_history import MetricsHistory, counter_point
 
 MAX_BYTES = 4096
 MAX_AGE = 30
@@ -191,7 +192,9 @@ async def read_snapshot(reader: asyncio.StreamReader, protocol: h11.Connection) 
 class HelperStats:
     """One cache per app. Fleet requests only look up state, never wait for I/O to a peer."""
 
-    def __init__(self, shared_root: Path | None = None, static_root: Path | None = None) -> None:
+    def __init__(self, shared_root: Path | None = None, static_root: Path | None = None,
+                 *, history: MetricsHistory | None = None) -> None:
+        self.history = history
         self.public_roots = [root for root in (shared_root, static_root) if root is not None]
         self.names: dict[str, tuple[str, ...]] = {}
         self.targets: dict[str, Pair | None] = {}
@@ -346,6 +349,10 @@ class HelperStats:
                     targets[device_id] = pair
                     break
         if targets != self.targets:
+            if self.history is not None:
+                for key, pair in self.targets.items():
+                    if targets.get(key) != pair:
+                        self.history.forget(key)
             # The public ID spans pending, offline and live samples. Never
             # derive it from the pairing token or address.
             self.samples = {
@@ -451,6 +458,9 @@ class HelperStats:
                 # A replacement pairing or discovery loss invalidates in-flight results.
                 if self.samples.get(key) is previous:
                     self.samples[key] = sample
+                    if (self.history is not None and sample["state"] == "live"
+                            and sample["timestamp"] != previous.get("timestamp")):
+                        self.history.record(key, counter_point(sample))
 
         initial = self.targets
         async with asyncio.TaskGroup() as group:

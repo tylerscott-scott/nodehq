@@ -198,6 +198,16 @@ NodeHQ accepts loopback or a numeric address currently listed for the paired dev
 
 Refresh Connections, select **Live** and expand **Other Tailnet Nodes** if needed. The visible view polls again five seconds after each attempt. After 2.5 seconds the dashboard returns available readings while slower helpers finish in the background. A dash marks an unavailable counter, including a provider that takes longer than 650 ms or whole-system CPU on Windows machines with multiple processor groups. **Stale** means the sample time differs from the dashboard server clock by at least 30 seconds. The browser counts request time and time asleep and keeps the earliest expiry when the same reading arrives again. **Helper offline** covers verification failures, failed authentication and timeouts. Both keep the last good readings. Check the device clocks, Tailscale status, bind address and token. To unpair, remove the entry, refresh Connections and stop the helper.
 
+### Live Stats history
+
+In **Connections → Live**, choose **History** on this host or a paired device. Select **15m**, **1h** (default) or **6h**. Hover or tap a chart to see a reading and its local time. With a keyboard, focus the chart and use the arrow keys, Home or End. Press Escape or choose **Done** to close. Demo shows simulated history for Mac Studio and Workstation PC immediately.
+
+The visible Live view requests host counters about every ten seconds, even without Local AI. Host telemetry from Local AI and the Windows endpoint also contributes readings. Each fresh helper poll adds a point. Unavailable counters are excluded from the minimum, average and maximum. GPU appears only when measured. Gaps longer than 30 seconds break the live chart line.
+
+Each dashboard process keeps up to 4,320 readings per device in memory for up to 128 devices. That's about six hours at five-second intervals. More frequent requests can shorten the available history. The oldest samples roll off first, and a full fleet buffer evicts the least recently sampled device. Restarting clears history. Removing or changing a pairing clears that device's history when NodeHQ reloads the pairing.
+
+The dashboard's access rules apply to `GET /api/fleet/{device_id}/history?window=1h`. Use the `id` from `GET /api/fleet`. The response includes `device_id`, `window`, `points` and a per-metric `summary`. Each point contains `ts` (Unix seconds) and `cpu_percent`, `memory_percent`, `disk_percent` and `gpu_percent` (0–100 or null). The current host sample is available at `GET /api/telemetry/host`. Reading history alone never polls a device. Unknown IDs return an empty series.
+
 ### Host and model telemetry
 
 Live host telemetry, including the Windows telemetry endpoint, samples the machine running NodeHQ. Install the optional `psutil` extra with `.venv/bin/python -m pip install '.[telemetry]'` for host metrics such as CPU, memory, and disk usage. A peer card shows a dash when a measurement is unavailable.
