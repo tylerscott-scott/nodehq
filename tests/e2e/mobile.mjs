@@ -624,6 +624,30 @@ async function verifyRecovery(page, sockets, tab) {
   await checkPrompt(page, "TMUX");
 }
 
+async function checkChartBaseline(page, theme) {
+  await page.waitForSelector("#local-ai-chart:has(*)");
+  // Polls replace all SVG children. Resolve and measure the same line in one browser task.
+  const baseline = await page.evaluate(() => {
+    const lines = document.querySelectorAll("#local-ai-chart line[stroke-dasharray]");
+    if (lines.length !== 1) throw new Error("Expected one chart baseline, found " + lines.length);
+    const line = lines[0];
+    // A horizontal SVG line has zero height in Chromium.
+    const rendered = line.isConnected && line.getClientRects().length > 0 &&
+      line.getBoundingClientRect().width > 0 &&
+      line.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+    const style = getComputedStyle(line);
+    return {
+      rendered, length: rendered ? line.getTotalLength() : 0,
+      stroke: line.getAttribute("stroke"), color: style.stroke,
+      strokeWidth: parseFloat(style.strokeWidth), strokeOpacity: Number(style.strokeOpacity),
+    };
+  });
+  assert.ok(baseline.rendered && baseline.length > 0, theme + " baseline hidden or empty");
+  assert.ok(baseline.strokeWidth > 0 && baseline.strokeOpacity > 0, theme + " baseline stroke invisible");
+  assert.equal(baseline.stroke, theme === "glacier" ? "#0369A1" : "#8bd1ff");
+  assert.equal(baseline.color, theme === "glacier" ? "rgb(3, 105, 161)" : "rgb(139, 209, 255)");
+}
+
 async function verifyDesktop(page) {
   page.setDefaultTimeout(8000);
   await page.goto(origin);
@@ -644,12 +668,7 @@ async function verifyDesktop(page) {
     await page.click("#tab-btn-files");
     await checkContrast(page, ["#clipboard-input", "#clipboard-ttl", "#clipboard-pull-btn"]);
     await page.click("#tab-btn-local-ai");
-    const baseline = page.locator("#local-ai-chart line[stroke-dasharray]");
-    await page.waitForSelector("#local-ai-chart");
-    // A horizontal SVG line has a zero-height bounding box in Chromium.
-    await baseline.waitFor({ state: "attached" });
-    assert.ok(await baseline.evaluate(el => el.getTotalLength() > 0 && getComputedStyle(el).stroke !== "none"));
-    assert.equal(await baseline.getAttribute("stroke"), theme === "glacier" ? "#0369A1" : "#8bd1ff");
+    await checkChartBaseline(page, theme);
     await page.click("#tab-btn-connections");
   }
 }
