@@ -16,6 +16,7 @@ See [Contributing](../CONTRIBUTING.md#pull-requests) for the entry format.
 - **Browser behavior.** Finish a pending poll after a successful action and check which response renders. Test focus after refresh, restricted browser APIs and screen-reader announcements. A happy-path response alone misses these failures.
 
 - **README media.** README media must be captured at 2x from the current release. Refresh every tour and still image when visible labels change, and check the rendered README on GitHub.
+- **SVG label placement.** Center connection pills on each link's clear span outside node circles and device labels, combine live `getBBox()` with analytical fallback bounds for hidden renders, and test both desktop and mobile across varying fleet sizes.
 
 ### Live stats and shared configuration
 
@@ -254,6 +255,7 @@ Reviewers must check whether the cited assertions would catch the reported failu
 | BUG-204 | 2026-12-29 | The live stats rollout still displayed v1.1.0 on the live dashboard. | The first v1.2 feature merged without a release version bump in the package or Compose image. | #31 | `tests/test_hosted_demo.py::test_release_version_is_consistent` |
 | BUG-205 | 2026-12-29 | Repeated live Screen and trackpad actions produced HTTP 429 console errors and hid the host display. | Each trackpad action requested a screen capture 150 ms later, faster than the server's one-capture-per-second limit, and the browser treated a rate limit like an unavailable screen. | #31 | `tests/screen-refresh.test.mjs::screenRapidRefreshKeepsFrame`, `tests/screen-refresh.test.mjs::screenRateLimitRetainsFrameAndStopsWhenLeaving` |
 | BUG-206 | 2026-12-29 | The README walkthrough looked blurry, and the README animation and hero image still labeled a device "Alienware R7". | The walkthrough was an 800 × 450 GIF with palette dithering, enlarged to fit the README. The hero and tour were not recaptured after the device was renamed. | #32 | `tests/test_readme_media.py::test_readme_uses_current_high_resolution_media` |
+| BUG-207 | 2026-12-29 | In the Constellation view, the connection label "Direct · 25ms" crowded or overlapped the "Mac Studio" device label, and dense mobile fleets or hidden theme renders caused pill and label collisions. | Pill placement started at the raw center-to-center midpoint (`t = 0.5`) with tight padding instead of each link's clear span past node circles and labels, relied solely on `getBBox()` (which returns zero when hidden), and used a fixed small canvas for large fleets. Now `layoutConstellation` adapts cleanly to any device count and `renderTopology` offsets pills along each link's clear span with analytical+measured obstacle bounds and a collision nudge. | #33 | `tests/constellation-layout.test.mjs::constellationDemoDirectLabelClearsMacStudio`, `tests/constellation-layout.test.mjs::constellationAnyDeviceCountNoOverlap`, `tests/e2e/regressions.mjs::verifyConstellationLayout` |
 
 ## Open bugs
 

@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { createServer } from "node:net";
 import { once } from "node:events";
 import path from "node:path";
-import { verifyHelperCards, verifyLive, verifyReadOnly, verifyFeedback, verifyIdle } from "./regressions.mjs";
+import { verifyConstellationLayout, verifyHelperCards, verifyLive, verifyReadOnly, verifyFeedback, verifyIdle } from "./regressions.mjs";
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const PROOF_DIR = path.resolve(process.env.NODEHQ_PROOF_DIR || path.join(ROOT, "proof"));
@@ -264,6 +264,7 @@ async function verifyDemo(BASE_URL) {
   // Constellation Map + WoL
   await page.click("#tab-btn-constellation");
   await page.waitForSelector("#constellation-svg .const-node");
+  await verifyConstellationLayout(page, "demo-1440x900");
   await page.click('.const-node[data-node-id="gaming-pc"]');
   assert.match(await page.textContent("#focus-node-sub"), /Status: Not on Tailscale$/);
   await page.click("#wol-device-btn");
@@ -546,6 +547,7 @@ async function verifyDemo(BASE_URL) {
   // Mobile Constellation
   await mPage.click('.mobile-bottom-nav [data-tab="constellation"]');
   await mPage.waitForSelector("#constellation-svg .const-node");
+  await verifyConstellationLayout(mPage, "demo-390x844");
   await assertNoHorizontalOverflow(mPage, "constellation-390x844");
   await screenshot(mPage, "v2-fleet-constellation-390x844.png");
 
