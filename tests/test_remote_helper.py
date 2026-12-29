@@ -472,15 +472,18 @@ async def test_pair_change_prevents_dispatch(monkeypatch, rotate, when):
         config["first"]["url"] = "http://127.0.0.1:8841"
     monkeypatch.setattr(remote, "CONCURRENCY", 1)
     sent = []
+    changed = False
 
     def change():
+        nonlocal changed
+        changed = True
         if rotate:
             config["peer"]["token"] = secrets.token_urlsafe(32)
         else:
             del config["peer"]
 
     def lookup():
-        if when == "lookup":
+        if when == "lookup" and not changed:
             change()
         return network_status()
 
@@ -713,15 +716,18 @@ async def test_tunnel_change_during_final_config_read(monkeypatch, change):
 
     monkeypatch.setattr(stats, "_config", revalidate)
     monkeypatch.setattr(remote.tailscale, "read_status", lookup)
-    writes = network(monkeypatch)
+    connect = AsyncMock()
+    writes = network(monkeypatch, connected=connect)
     result = await stats.poll()
     assert changed and result["peer"]["state"] == "offline"
+    connect.assert_not_called()
     assert not writes
 
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("change", ["rotation", "timeout"])
-async def test_final_status_is_bounded_and_checks_config_generation(monkeypatch, tmp_path, change):
+@pytest.mark.parametrize("check", [2, 3], ids=["before-connect", "after-connect"])
+async def test_final_status_is_bounded_and_checks_config_generation(monkeypatch, tmp_path, change, check):
     path = tmp_path / "devices.local.json"
     monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(path))
     path.write_text(json.dumps({"helpers": {"peer": {
@@ -731,7 +737,7 @@ async def test_final_status_is_bounded_and_checks_config_generation(monkeypatch,
     def lookup():
         nonlocal calls
         calls += 1
-        if calls == 2:
+        if calls == check:
             if change == "rotation":
                 path.write_text("{}")
             else:
@@ -740,12 +746,14 @@ async def test_final_status_is_bounded_and_checks_config_generation(monkeypatch,
 
     monkeypatch.setattr(remote, "AUTH_TIMEOUT", 0.08, raising=False)
     monkeypatch.setattr(remote.tailscale, "read_status", lookup)
-    writes = network(monkeypatch)
+    connect = AsyncMock()
+    writes = network(monkeypatch, connected=connect)
     stats = remote.HelperStats()
     await stats.attach([{"id": "peer", "hostname": "box"}])
     async with asyncio.timeout(0.3):
         result = await stats.poll()
-    assert calls == 2 and result.get("peer", {}).get("state") != "live"
+    assert calls == check and result.get("peer", {}).get("state") != "live"
+    assert connect.call_count == (0 if check == 2 else 1)
     assert not writes
 
 
@@ -815,6 +823,83 @@ async def test_stalled_attachment_returns_plain_fleet(monkeypatch):
     assert "helper" not in devices[0]
 
 
+@pytest.mark.anyio
+async def test_observation_order_resets_on_repair(monkeypatch):
+    config = _config(monkeypatch, ["peer"])
+    stats = remote.HelperStats()
+    await stats.attach([{"id": "peer", "hostname": "box"}])
+    now = time.time()
+
+    async def poll(cpu, age):
+        async def send(host, request):
+            return reply(json.dumps({**sample(), "cpu_pct": cpu, "timestamp": now - age}).encode())
+
+        network(monkeypatch, send)
+        stats.next_poll = 0
+        return (await stats.poll())["peer"]
+
+    original = await poll(12, 8)
+    current = await poll(65, 1)
+    delayed = await poll(12, 8)
+    assert delayed["cpu_pct"] == current["cpu_pct"] == 65
+    assert original["series"] == current["series"] == delayed["series"]
+    config["peer"]["token"] = secrets.token_urlsafe(32)
+    replacement = await poll(9, 10)
+    assert replacement["cpu_pct"] == 9 and replacement["series"] != current["series"]
+
+
+@pytest.mark.anyio
+async def test_config_read_timeout_neither_unpairs_nor_authorizes(monkeypatch, paired):
+    paired()
+    stats = remote.HelperStats()
+    devices = [{"id": "peer", "hostname": "linux-box"}]
+    network(monkeypatch)
+    await stats.attach(devices)
+    previous = (await stats.poll())["peer"]
+    assert previous["state"] == "live"
+    connect = AsyncMock(side_effect=ConnectionError)
+    monkeypatch.setattr(asyncio, "open_connection", connect)
+    with monkeypatch.context() as stalled:
+        stalled.setattr("nodehq.devices.json.load", Mock(side_effect=TimeoutError))
+        await stats.attach(devices)
+        assert "helper" not in devices[0]
+        stats.next_poll = 0
+        await stats.poll()
+        connect.assert_not_called()
+    await stats.attach(devices)
+    assert devices[0]["helper"]["timestamp"] == previous["timestamp"]
+
+
+@pytest.mark.anyio
+async def test_attachment_timeout_preserves_paired_readings(monkeypatch):
+    config = _config(monkeypatch, ["peer", "other"])
+    stats = remote.HelperStats()
+    devices = [{"id": key, "hostname": key} for key in config]
+    network(monkeypatch)
+    await stats.attach(devices)
+    previous = await stats.poll()
+    assert all(sample["state"] == "live" for sample in previous.values())
+    with monkeypatch.context() as stalled:
+        stalled.setattr(stats, "_read", AsyncMock(side_effect=TimeoutError))
+        await stats.attach(devices)
+    assert all("helper" not in device for device in devices)
+    assert set(stats.targets) == set(previous)
+
+    await stats.attach(devices)
+    monkeypatch.setattr(asyncio, "open_connection", AsyncMock(side_effect=ConnectionError))
+    stats.next_poll = 0
+    failed = await stats.poll()
+    for key, sample in previous.items():
+        sample.pop("fresh_ms")
+        assert failed[key] == {**sample, "state": "offline"}
+
+    del config["other"]
+    config["peer"]["token"] = secrets.token_urlsafe(32)
+    await stats.attach(devices)
+    assert devices[0]["helper"] == {"state": "pending"}
+    assert "helper" not in devices[1] and not stats.samples
+
+
 def test_server_freshness_counts_down_without_mutating_cache(monkeypatch):
     stats = remote.HelperStats()
     stats.samples["peer"] = {"timestamp": 100, "state": "live"}
@@ -827,7 +912,8 @@ def test_server_freshness_counts_down_without_mutating_cache(monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_slow_final_metadata_check_discards_ownership(monkeypatch):
+@pytest.mark.parametrize("check", [2, 3], ids=["before-connect", "after-connect"])
+async def test_slow_final_metadata_check_discards_ownership(monkeypatch, check):
     from types import SimpleNamespace
 
     _config(monkeypatch, ["peer"], "100.64.10.12")
@@ -842,18 +928,20 @@ async def test_slow_final_metadata_check_discards_ownership(monkeypatch):
     generation = remote._generation
 
     def metadata():
-        if calls == 2:
+        if calls == check:
             clock.monotonic = lambda: 11.0
         return generation()
 
     monkeypatch.setattr(remote, "time", clock)
     monkeypatch.setattr(remote, "_generation", metadata)
     monkeypatch.setattr(remote.tailscale, "read_status", lookup)
-    writes = network(monkeypatch)
+    connect = AsyncMock()
+    writes = network(monkeypatch, connected=connect)
     stats = remote.HelperStats()
     await stats.attach([{"id": "peer", "hostname": "box"}])
     assert (await stats.poll())["peer"]["state"] == "offline"
-    assert calls == 2
+    assert calls == check
+    assert connect.call_count == (0 if check == 2 else 1)
     assert not writes
 
 

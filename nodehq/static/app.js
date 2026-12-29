@@ -2,7 +2,7 @@ import { initClipboard } from "./clipboard.js";
 import { liveDeviceSlug, showDeviceQR } from "./qr.js";
 import { initTransfers } from "./transfers.js";
 import { Sha256 } from "./sha256.js";
-import { helperStats, watchHelpers } from "./helper-stats.js";
+import { helperStats, startStatsRequest, watchHelpers } from "./helper-stats.js";
 
 const state = {
   activeTab: "connections",
@@ -387,7 +387,7 @@ function focusDeviceFromHash() {
   lastFocusedDeviceHash = location.hash;
 }
 
-function renderFleet(data, started = performance.now()) {
+function renderFleet(data, started) {
   lastFleet = data;
   syncDemoUI();
   const grid = qs("fleet-grid");
@@ -483,14 +483,22 @@ function renderFleet(data, started = performance.now()) {
   }
 }
 
+let latestFleetRequest;
 async function fetchFleet() {
-  const started = performance.now();
+  const started = startStatsRequest();
+  latestFleetRequest = started;
   try {
     const res = await apiFetch(apiUrl("/api/fleet"));
-    if (res.ok) { renderFleet(await res.json(), started); return; }
+    if (res.ok) {
+      const fleet = await res.json();
+      if (started === latestFleetRequest) renderFleet(fleet, started);
+      return;
+    }
   } catch {
+    if (started !== latestFleetRequest) return;
     if (!requestErrors.has("/api/fleet")) setRequestError("/api/fleet", "Invalid fleet response. Reload to reconnect.");
   }
+  if (started !== latestFleetRequest) return;
   renderFleet({devices: [], notice: "Fleet data unavailable."});
   qs("side-tailnet-meta").textContent = "Disconnected";
 }

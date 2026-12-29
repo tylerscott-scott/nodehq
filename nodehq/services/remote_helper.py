@@ -13,6 +13,7 @@ from ipaddress import IPv4Address, IPv6Address
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import h11
 
@@ -86,6 +87,11 @@ class Ownership:
         return (current_id(self.local) is not None
                 and current_id(self.owners.get(pair.ip, {})) == pair.stable_id)
 
+    def still_permits(self, pair: Pair, earlier: Ownership) -> bool:
+        return (earlier.permits(pair) and self.permits(pair)
+                and current_id(earlier.local) == current_id(self.local)
+                and listed_ips(earlier.local) == listed_ips(self.local))
+
 
 def _current_addresses() -> Ownership | None:
     """Match the same stable IDs as fleet parsing, never LAN placeholder IPs."""
@@ -135,14 +141,13 @@ def _generation() -> Generation:
     return path, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-Verification = tuple[Generation | None, Ownership | None]
+Verification = tuple[Generation | None, Ownership | None, Ownership | None]
 
 
 def _check_route(writer: asyncio.StreamWriter, pair: Pair, port: int,
                  before: Ownership, after: Ownership) -> None:
     local = listed_ips(after.local)
-    if (not after.permits(pair) or current_id(before.local) != current_id(after.local)
-            or listed_ips(before.local) != local):
+    if not after.still_permits(pair, before):
         raise ValueError
     # Inspect the established connection, not the configured destination or
     # a bound source that could mask the OS choosing a conflicting route.
@@ -199,11 +204,16 @@ class HelperStats:
     async def attach(self, devices: list[dict[str, Any]]) -> None:
         try:
             async with asyncio.timeout(ATTACH_TIMEOUT), self._config_lock:
-                entries, _ = await self._read()
-                self._attach(devices, entries)
+                entries, generation = await self._read()
+                if generation is not None:
+                    self._attach(devices, entries)
+                    return
         except TimeoutError:
-            # The fleet is useful even if a configured share is unavailable.
-            self._attach(devices, {})
+            pass
+        # An inconclusive read affects this response only. It cannot unpair
+        # devices or authorize a poll, which always reads the config again.
+        for device in devices:
+            device.pop("helper", None)
 
     async def _read(self) -> tuple[dict[str, Pair | None], Generation | None]:
         # Cancellation cannot stop filesystem calls. Keep at most one in flight,
@@ -219,7 +229,7 @@ class HelperStats:
             entries = self._config()
             if generation == _generation():
                 return entries, generation
-        except (OSError, RuntimeError):
+        except (OSError, RuntimeError, ValueError):
             pass
         return {}, None
 
@@ -257,17 +267,14 @@ class HelperStats:
 
     def _config(self) -> dict[str, Pair | None]:
         path = devices_path()
-        try:
-            if self.public_roots and not path.is_file():
-                return {}
-            config = read_devices(path).get("helpers")
-            if not isinstance(config, dict) or not config:
-                return {}
-            roots = [root.resolve() for root in self.public_roots]
-            resolved = path.resolve()
-            if any(resolved.is_relative_to(root) for root in roots):
-                return {}
-        except (OSError, RuntimeError):
+        if self.public_roots and not path.is_file():
+            return {}
+        config = read_devices(path).get("helpers")
+        if not isinstance(config, dict) or not config:
+            return {}
+        roots = [root.resolve() for root in self.public_roots]
+        resolved = path.resolve()
+        if any(resolved.is_relative_to(root) for root in roots):
             return {}
         # A slow root check may have outlived the preliminary pairing.
         if roots:
@@ -285,22 +292,28 @@ class HelperStats:
     async def _refresh(self) -> Generation | None:
         async with self._config_lock:
             entries, generation = await self._read()
-            self._apply(entries)
+            if generation is not None:
+                self._apply(entries)
             return generation
 
     async def _verify(self, remote: bool, connected: bool) -> Verification:
-        # Bracket the connect and config reads with independent daemon snapshots.
         if not remote:
-            return await self._refresh(), None
-        generation = await self._refresh() if connected else None
+            return await self._refresh(), None, None
+        # Bracket a potentially slow config read, then take a fresh snapshot
+        # and check the file generation at both connection boundaries.
+        initial = None
         try:
+            if not connected:
+                async with asyncio.timeout(AUTH_TIMEOUT):
+                    initial = await asyncio.to_thread(_current_addresses)
+            generation = await self._refresh()
             async with asyncio.timeout(AUTH_TIMEOUT):
                 ownership = await asyncio.to_thread(_current_addresses)
-                if connected and generation != await asyncio.to_thread(_generation):
-                    return None, None
+                if generation != await asyncio.to_thread(_generation):
+                    return None, None, None
         except (TimeoutError, OSError, RuntimeError):
-            return None, None
-        return (generation if connected else await self._refresh()), ownership
+            return None, None, None
+        return generation, initial, ownership
 
     def _apply(self, entries: dict[str, Pair | None]) -> None:
         targets = {}
@@ -332,11 +345,6 @@ class HelperStats:
     async def _request(self, key: str, pair: Pair,
                        verify: Callable[[bool, bool], Awaitable[Verification]]) -> dict[str, Any]:
         remote = not pair.ip.is_loopback
-        generation, before = await verify(remote, False)
-        if (generation is None or self.targets.get(key) != pair
-                or (remote and (before is None or not before.permits(pair)))):
-            raise ValueError
-
         # One numeric connection per request. No redirects, proxies, connection
         # reuse or trace logging of potentially reflected response headers.
         url = urlsplit(pair.url)
@@ -347,13 +355,19 @@ class HelperStats:
             ("Authorization", f"Bearer {pair.token}"),
         ]))
         protocol.send(h11.EndOfMessage())
+        generation, initial, before = await verify(remote, False)
+        if generation is None or self.targets.get(key) != pair:
+            raise ValueError
         async with asyncio.timeout(TIMEOUT):
+            if remote and (initial is None or before is None or not before.still_permits(pair, initial)
+                           or time.monotonic() - before.checked_at > MAX_DISPATCH_DELAY):
+                raise ValueError
             reader, writer = await asyncio.open_connection(
                 str(pair.ip), port, family=socket.AF_INET6 if pair.ip.version == 6 else socket.AF_INET,
                 flags=socket.AI_NUMERICHOST,
             )
             try:
-                current, after = await verify(remote, True)
+                current, _, after = await verify(remote, True)
                 if current != generation or self.targets.get(key) != pair:
                     raise ValueError
                 if remote:
@@ -396,8 +410,13 @@ class HelperStats:
                     sample = await self._request(key, pair, verify)
                     if abs(time.time() - sample["timestamp"]) >= MAX_AGE:
                         sample = {**previous, "state": "stale"}
+                    elif sample["timestamp"] < previous.get("timestamp", 0):
+                        return
                     else:
                         sample["state"] = "live"
+                        # Public, ephemeral series ID. Never derive it from the
+                        # token or address. _apply drops it on a pairing change.
+                        sample["series"] = previous.get("series") or uuid4().hex
                 except (h11.ProtocolError, OSError, TimeoutError, ValueError, RecursionError):
                     sample = {**previous, "state": "offline"}
                 if key in self.targets and self.targets[key] == pair:

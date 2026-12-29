@@ -27,7 +27,8 @@ function rows(sample) {
 export function helperStats(sample) {
   return `<div class="helper-stats" role="group" aria-label="Device stats">
     <div class="helper-values">${rows(sample)}</div>
-    <div class="helper-note" role="status">${notes[sample.state] || ""}</div>
+    <div class="helper-note" aria-hidden="true">${notes[sample.state] || ""}</div>
+    <span class="sr-only" role="status" aria-atomic="true">${notes[sample.state] || ""}</span>
   </div>`;
 }
 
@@ -39,7 +40,7 @@ async function fetchSamples(signal) {
 // Grid stretch normally equalizes cards within each row. Measure those rows
 // with their original metrics so only paired cards grow to fit the new panel.
 function preserveLiveRows(grid, signal) {
-  const plain = [...grid.querySelectorAll(".hw-live:not(:has(.helper-stats))")];
+  const plain = [...grid.querySelectorAll(".hw-live")].filter(card => !card.querySelector(".helper-stats"));
   if (!plain.length) return;
   function measure() {
     grid.classList.add("measure-live");
@@ -58,50 +59,81 @@ function preserveLiveRows(grid, signal) {
   measure();
 }
 
-// Count time in flight, including body parsing. A cached sample can arrive
-// as a new object on either endpoint, but it cannot gain more time.
-const expires = new Map();
-function rememberExpiry({id, helper}, started) {
-  if (helper?.state !== "live") return;
-  const previous = expires.get(id);
-  const {timestamp, fresh_ms = 0} = helper;
-  let until = started + fresh_ms;
-  if (previous && previous.timestamp === timestamp) until = Math.min(until, previous.until);
-  expires.set(id, {timestamp, until});
+let sequence = 0;
+export function startStatsRequest() {
+  return {order: ++sequence, mono: performance.now(), wall: Date.now()};
+}
+
+// Both endpoints carry the same cached observations. Compare timestamps only
+// within one pairing, and count time in transit against both local clocks.
+const observations = new Map();
+function remember(device, started) {
+  const {id, helper} = device;
+  const previous = observations.get(id);
+  if (!helper || helper.state === "simulated") {
+    observations.delete(id);
+    return;
+  }
+  if (previous?.helper === helper) return; // Local redraw.
+  const sameSeries = previous && previous.helper.series === helper.series;
+  const repeat = sameSeries && previous.helper.timestamp === helper.timestamp;
+  const newer = sameSeries && helper.timestamp > previous.helper.timestamp;
+  if ((!newer && previous?.order > started.order) || (sameSeries && helper.timestamp < previous.helper.timestamp)) {
+    device.helper = previous.helper;
+    if (!repeat) return;
+  }
+  const ms = helper.state === "live" ? helper.fresh_ms ?? 0 : Infinity;
+  observations.set(id, {
+    helper: device.helper, order: Math.max(started.order, previous?.order ?? 0),
+    mono: Math.min(started.mono + ms, repeat ? previous.mono : Infinity),
+    wall: Math.min(started.wall + ms, repeat ? previous.wall : Infinity),
+  });
 }
 
 let activePoll;
-export function watchHelpers(grid, fleet, reloadFleet, started = performance.now()) {
+export function watchHelpers(grid, fleet, reloadFleet, started = startStatsRequest()) {
   activePoll?.abort();
   const devices = new Map((fleet.devices || []).map(d => [d.id, d]));
-  for (const id of expires.keys()) if (!devices.has(id)) expires.delete(id);
-  for (const device of devices.values()) rememberExpiry(device, started);
+  for (const id of observations.keys()) if (!devices.has(id)) observations.delete(id);
+  const restored = new Set();
+  for (const device of devices.values()) {
+    const incoming = device.helper;
+    remember(device, started);
+    if (device.helper !== incoming) restored.add(device.id);
+  }
   if (!grid.querySelector(".helper-stats")) return;
   activePoll = new AbortController();
   const {signal} = activePoll;
   preserveLiveRows(grid, signal);
   if (fleet.mode !== "live") return;
 
-  const cards = [...grid.querySelectorAll(".helper-stats")].map(block => ({
-    block, device: devices.get(block.closest("[data-device-id]").dataset.deviceId),
-  }));
+  const cards = [...grid.querySelectorAll(".helper-stats")].map(block => {
+    const device = devices.get(block.closest("[data-device-id]").dataset.deviceId);
+    if (restored.has(device.id)) block.querySelector(".helper-values").innerHTML = rows(device.helper);
+    return {block, device};
+  });
 
   // Expire the label independently of network activity, including a hidden tab.
   function showStatus(card) {
     clearTimeout(card.expiry);
-    const note = card.block.querySelector(".helper-note");
-    const {state} = card.device.helper;
-    const text = notes[state] || "";
-    if (note.textContent !== text) note.textContent = text;
-    if (state === "live") {
-      const ms = expires.get(card.device.id).until - performance.now();
+    const {block, device} = card;
+    if (device.helper.state === "live") {
+      const deadline = observations.get(device.id);
+      const ms = Math.min(deadline.mono - performance.now(), deadline.wall - Date.now());
       if (ms > 0) {
         card.expiry = setTimeout(() => showStatus(card), Math.ceil(ms));
       } else {
-        card.device.helper.state = "stale";
-        note.textContent = notes.stale;
+        deadline.mono = 0; // A clock correction cannot revive this sample.
+        device.helper.state = "stale";
       }
     }
+    const {state} = device.helper;
+    if (state === card.state) return;
+    block.querySelector(".helper-note").textContent = notes[state] || "";
+    const message = state === "live" ? "Helper live" : notes[state];
+    const status = block.querySelector('[role="status"]');
+    status.textContent = `${device.name || device.hostname || device.id}. ${message}`;
+    card.state = state;
   }
 
   let timer;
@@ -116,7 +148,7 @@ export function watchHelpers(grid, fleet, reloadFleet, started = performance.now
     try {
       if (document.hidden || !grid.getClientRects().length) return;
       request = new AbortController();
-      const started = performance.now();
+      const started = startStatsRequest();
       const deadline = setTimeout(() => request.abort(), 9000);
       let samples;
       try {
@@ -134,7 +166,7 @@ export function watchHelpers(grid, fleet, reloadFleet, started = performance.now
         const {block, device} = card;
         if (samples && !Object.hasOwn(samples, device.id)) return reloadFleet();
         device.helper = samples?.[device.id] ?? {...device.helper, state: "offline"};
-        rememberExpiry(device, started);
+        remember(device, started);
         block.querySelector(".helper-values").innerHTML = rows(device.helper);
         showStatus(card);
       }
@@ -142,6 +174,9 @@ export function watchHelpers(grid, fleet, reloadFleet, started = performance.now
       if (!signal.aborted) timer = setTimeout(update, 5000);
     }
   }
-  cards.forEach(showStatus);
+  const refreshStatus = () => cards.forEach(showStatus);
+  document.addEventListener("visibilitychange", refreshStatus, {signal});
+  window.addEventListener("pageshow", refreshStatus, {signal});
+  refreshStatus();
   update();
 }

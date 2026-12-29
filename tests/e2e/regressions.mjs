@@ -355,10 +355,12 @@ export async function verifyHelperCards(browser, url, screenshot, checkWidth) {
     assert.equal(await page.textContent(".helper-note"), "", "Clock ahead expired a live reading");
     await page.clock.fastForward(9000);
     assert.equal(await page.textContent(".helper-note"), "Helper offline");
+    assert.equal(await page.textContent('.helper-stats [role="status"]'), "Peer. Helper offline");
     assert.equal(await cpu.getAttribute("value"), "23");
     await page.clock.fastForward(5100);
     await page.waitForSelector('meter[aria-label="CPU usage"][value="41"]', {timeout: 2000});
     assert.equal(await page.textContent(".helper-note"), "");
+    assert.equal(await page.textContent('.helper-stats [role="status"]'), "Peer. Helper live");
     assert.deepEqual((await measure(false))[0], before[0]);
     await page.locator("#fleet-grid").evaluate(grid => { grid.hidden = true; });
     await page.clock.fastForward(18500);
@@ -381,7 +383,8 @@ export async function verifyHelperCards(browser, url, screenshot, checkWidth) {
         const response = await fetch(path, options);
         if (!String(path).startsWith("/api/fleet?")) return response;
         const fleet = await response.json();
-        Object.assign(fleet.devices[1].helper, {fresh_ms: 500, cpu_pct: 43});
+        // Continue the newer clock used by the helper polls above.
+        Object.assign(fleet.devices[1].helper, {timestamp: Date.now() / 1000 + 37, fresh_ms: 500, cpu_pct: 43});
         await new Promise(resolve => { window.releaseFleet = resolve; });
         return Response.json(fleet);
       };

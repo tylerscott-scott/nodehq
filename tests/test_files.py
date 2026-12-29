@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from fastapi.testclient import TestClient
+import pytest
 
 
 def test_file_list_preview_download_and_dotfile_secret_denylist(client: TestClient) -> None:
@@ -229,7 +230,6 @@ def test_hardlinked_package_keeps_dashboard_and_protects_config(settings, tmp_pa
 
 
 def test_windows_component_syntax_denied_before_join(client, tmp_root, monkeypatch):
-    import pytest
     from nodehq import winfiles
     from nodehq.security import PathTraversalError, resolve_safe_path
 
@@ -308,6 +308,70 @@ def test_public_multipart_ranges_and_head(client):
     assert client.get(url, headers={"Range": "bytes=0-2,1-4"}).content == whole.content[:5]
 
 
+@pytest.mark.parametrize("ranges", [None, "bytes=3-180000", "bytes=3-180000,190000-"])
+def test_public_asset_streams_bounded_reads(client, tmp_path, monkeypatch, ranges):
+    from nodehq import main
+
+    data = bytes(range(256)) * 1200
+    path = tmp_path / "large.png"
+    path.write_bytes(data)
+    monkeypatch.setattr(main, "STATIC_DIR", tmp_path)
+    opened = []
+    reads = []
+    original = main.open_asset
+
+    def track(root, name):
+        handle = original(root, name)
+        opened.append(handle)
+        read = handle.read
+
+        def recorded(count=-1):
+            reads.append(count)
+            return read(count)
+
+        handle.read = recorded
+        return handle
+
+    monkeypatch.setattr(main, "open_asset", track)
+    headers = {"Range": ranges} if ranges else {}
+    head = client.head("/static/large.png", headers=headers)
+    assert opened[-1].closed and not reads
+    response = client.get("/static/large.png", headers=headers)
+    assert response.status_code == (206 if ranges else 200)
+    assert int(head.headers["content-length"]) == len(response.content)
+    assert len(opened) == 2 and opened[-1].closed
+    assert reads and all(0 < count <= 65536 for count in reads)
+    if not ranges:
+        assert response.content == data
+    elif "," in ranges:
+        assert data[3:180001] in response.content and data[190000:] in response.content
+    else:
+        assert response.content == data[3:180001]
+
+
+@pytest.mark.anyio
+async def test_cancelled_asset_closes_verified_descriptor(client, monkeypatch):
+    import asyncio
+    from fastapi import Request
+    from nodehq import main
+
+    handle = main.open_asset(main.STATIC_DIR, "og.jpg")
+    monkeypatch.setattr(main, "open_asset", lambda root, name: handle)
+    scope = {"type": "http", "method": "GET", "headers": [], "asgi": {"spec_version": "2.4"}}
+    asset = next(route.endpoint for route in client.app.routes if route.name == "static")
+    response = asset(Request(scope), "og.jpg")
+    assert not handle.closed and handle.tell() == 0
+
+    async def cancel(message):
+        if message["type"] == "http.response.body":
+            assert 0 < len(message["body"]) <= 65536
+            raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await response(scope, None, cancel)
+    assert handle.closed
+
+
 def test_oversized_range_fields_rejected_for_assets_and_downloads(client):
     long = "9" * 5000
     for field in (long + "-", "0-" + long, "-" + long, "bad"):
@@ -368,7 +432,6 @@ def test_upload_publication_stays_inside_share(client, tmp_path, monkeypatch):
 
 def test_posix_upload_names_round_trip(client):
     import hashlib
-    import pytest
 
     if os.name != "posix":
         pytest.skip("POSIX filenames")

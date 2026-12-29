@@ -1,5 +1,19 @@
 # Bug ledger
 
+## 2026-12-28 · CC-382 · Live stats review round 5
+
+Local fixes on `cc7-nodehq-live-stats-helper`. No pull request opened.
+
+| Symptom | Cause and fix | Regression |
+| --- | --- | --- |
+| NodeHQ could start a connection after the tunnel or address owner changed | A slow config read separated lookup from connect. Check both identities, the tunnel, file generation and freshness just before connecting. Repeat the checks on the connected socket before writing. | `tests/test_remote_helper.py::test_tunnel_change_during_final_config_read`, `tests/test_remote_helper.py::test_final_status_is_bounded_and_checks_config_generation`, `tests/test_remote_helper.py::test_slow_final_metadata_check_discards_ownership` |
+| One slow fleet request erased every last good reading | A timeout looked like an empty pairing list. Omit helper data from that response, preserve the cache and require an independent config check before polling. | `tests/test_remote_helper.py::test_attachment_timeout_preserves_paired_readings`, `tests/test_remote_helper.py::test_config_read_timeout_neither_unpairs_nor_authorizes` |
+| Late responses replaced newer readings | Arrival order determined which values survived. Sequence fleet requests and compare sample times within one pairing, resetting the series on replacement. | `tests/helper-stats.test.mjs::newestObservation`, `tests/test_remote_helper.py::test_observation_order_resets_on_repair` |
+| A sleeping device showed expired readings as live | The monotonic clock could pause. Count elapsed wall time too, keep the earlier deadline and check again on visibility changes and page restoration. | `tests/helper-stats.test.mjs::sleepExpiry`, `tests/helper-stats.test.mjs::monotonicExpiry`, `tests/helper-stats.test.mjs::overlappingExpiry` |
+| Live cards failed to initialize on older browsers | A JavaScript selector required `:has()`. Find Live cards first and check each for helper content. | `tests/helper-stats.test.mjs::legacySelector` |
+| Large public assets and multipart ranges consumed memory proportional to the response | The handler buffered file bytes and joined the parts. Stream at most 64 KiB per read from the verified descriptor and close it even on cancellation. | `tests/test_files.py::test_public_asset_streams_bounded_reads`, `tests/test_files.py::test_cancelled_asset_closes_verified_descriptor` |
+| Screen readers lost device context and missed recovery | The status region repeated a generic warning and cleared on recovery. Announce the device and state together, keeping metric updates outside that region. | `tests/helper-stats.test.mjs::statusTransitions`, `tests/e2e/regressions.mjs::verifyHelperCards` |
+
 ## 2026-12-28 · CC-382 · Live stats review round 4
 
 Local fixes on `cc7-nodehq-live-stats-helper`. No pull request opened.
@@ -54,6 +68,8 @@ Local fixes on `cc7-nodehq-live-stats-helper`. No pull request opened.
 
 ## Lessons learned
 
+- Count connection attempts separately from credential writes in authorization tests.
+- Treat a failed config read as inconclusive. Only a confirmed pairing change invalidates its readings.
 - Recheck authorization after connection setup, on the socket that will carry the credentials.
 - Apply one filename policy when accepting, publishing and reading files on each platform.
 - Test every route to a private file, including aliases and collision names.

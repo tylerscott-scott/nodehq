@@ -10,7 +10,8 @@ import socket
 import threading
 import time
 from collections import deque
-from contextlib import asynccontextmanager, contextmanager, suppress
+from collections.abc import Iterator
+from contextlib import ExitStack, asynccontextmanager, contextmanager, suppress
 from urllib.parse import quote
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -23,6 +24,7 @@ from pydantic import BaseModel, Field, StrictBool, StrictInt, StrictStr
 from starlette.background import BackgroundTask
 from starlette.requests import HTTPConnection
 from starlette.staticfiles import NotModifiedResponse, StaticFiles
+from starlette.types import Receive, Scope, Send
 
 from nodehq import __version__
 from nodehq.audit import configure_audit, record
@@ -129,23 +131,48 @@ def _asset_ranges(header: str, size: int) -> list[tuple[int, int]]:
     return merged
 
 
-def _multipart_asset(handle: BinaryIO, spans: list[tuple[int, int]], size: int,
-                     headers: dict[str, str], head: bool) -> Response:
-    boundary = secrets.token_hex(16)
-    parts = []
-    length = 0
-    for start, end in spans:
-        prefix = (f"--{boundary}\r\nContent-Type: {headers['content-type']}\r\n"
-                  f"Content-Range: bytes {start}-{end}/{size}\r\n\r\n").encode("ascii")
-        count = end - start + 1
-        length += len(prefix) + count + 2
-        if not head:
-            handle.seek(start)
-            parts.extend((prefix, handle.read(count), b"\r\n"))
-    closing = f"--{boundary}--\r\n".encode("ascii")
-    headers["content-length"] = str(length + len(closing))
-    headers["content-type"] = f"multipart/byteranges; boundary={boundary}"
-    return Response(b"" if head else b"".join(parts) + closing, status_code=206, headers=headers)
+class _AssetStream(StreamingResponse):
+    """Own the verified descriptor throughout ASGI delivery, including cancellation."""
+
+    def __init__(self, handle: BinaryIO, spans: list[tuple[int, int]], size: int,
+                 headers: dict[str, str], status: int) -> None:
+        self.handle = handle
+        prefixes: list[bytes] = []
+        closing = b""
+        if len(spans) > 1:
+            boundary = secrets.token_hex(16)
+            closing = f"--{boundary}--\r\n".encode("ascii")
+            length = len(closing)
+            for start, end in spans:
+                prefix = (f"--{boundary}\r\nContent-Type: {headers['content-type']}\r\n"
+                          f"Content-Range: bytes {start}-{end}/{size}\r\n\r\n").encode("ascii")
+                prefixes.append(prefix)
+                length += len(prefix) + (end - start + 1) + 2
+            headers["content-length"] = str(length)
+            headers["content-type"] = f"multipart/byteranges; boundary={boundary}"
+
+        def chunks() -> Iterator[bytes]:
+            for index, (start, end) in enumerate(spans):
+                if prefixes:
+                    yield prefixes[index]
+                handle.seek(start)
+                remaining = end - start + 1
+                while remaining:
+                    data = handle.read(min(remaining, 65536))
+                    if not data:
+                        return
+                    remaining -= len(data)
+                    yield data
+                if prefixes:
+                    yield b"\r\n"
+            if prefixes:
+                yield closing
+
+        super().__init__(chunks(), status_code=status, headers=headers)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        with self.handle:
+            await super().__call__(scope, receive, send)
 
 
 SECURITY_HEADERS = {
@@ -928,27 +955,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             handle = open_asset(STATIC_DIR, path)
         except (OSError, ValueError):
             raise HTTPException(404, "Asset unavailable") from None
-        with handle:
+        with ExitStack() as stack:
+            stack.callback(handle.close)
             info = os.fstat(handle.fileno())
             headers = FileResponse(path, stat_result=info).headers
             if static.is_not_modified(headers, request.headers):
                 return NotModifiedResponse(headers)
-            start, end, status = 0, info.st_size - 1, 200
+            spans, status = [(0, info.st_size - 1)], 200
             requested = request.headers.get("range")
             validator = request.headers.get("if-range")
             if requested and validator in (None, headers["etag"], headers["last-modified"]):
                 spans = _asset_ranges(requested, info.st_size)
                 if not spans:
                     return Response(status_code=416, headers={"Content-Range": f"bytes */{info.st_size}"})
-                if len(spans) > 1:
-                    return _multipart_asset(handle, spans, info.st_size, dict(headers), request.method == "HEAD")
-                start, end = spans[0]
                 status = 206
-                headers["Content-Range"] = f"bytes {start}-{end}/{info.st_size}"
-                headers["Content-Length"] = str(end - start + 1)
-            handle.seek(start)
-            data = b"" if request.method == "HEAD" else handle.read(end - start + 1)
-            return Response(data, status_code=status, headers=headers)
+                if len(spans) == 1:
+                    start, end = spans[0]
+                    headers["Content-Range"] = f"bytes {start}-{end}/{info.st_size}"
+                    headers["Content-Length"] = str(end - start + 1)
+            stream = _AssetStream(handle, spans, info.st_size, dict(headers), status)
+            if request.method == "HEAD":
+                return Response(status_code=status, headers=stream.headers)
+            stack.pop_all()  # The stream now owns the handle.
+            return stream
 
     @app.get("/og.jpg", include_in_schema=False)
     def open_graph_image(request: Request) -> Response:

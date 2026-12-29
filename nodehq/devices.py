@@ -15,11 +15,15 @@ logger = logging.getLogger(__name__)
 
 @lru_cache(maxsize=1)
 def _read_devices(path: Path, identity: tuple[int, int, int]) -> dict[str, Any]:
-    return read_devices(path)
+    try:
+        return read_devices(path)
+    except (OSError, ValueError, RecursionError):
+        logger.warning("Invalid devices.local.json configuration; expected a JSON object")
+        return {}
 
 
 def read_devices(path: Path) -> dict[str, Any]:
-    """Uncached read for authorization decisions, including same-size rotations."""
+    """Uncached read. Authorization must distinguish an unreadable file from a missing one."""
     def nonblocking(name: str, flags: int) -> int:
         return os.open(name, flags | getattr(os, "O_NONBLOCK", 0))
 
@@ -32,9 +36,6 @@ def read_devices(path: Path) -> dict[str, Any]:
             raise ValueError
         return data
     except (FileNotFoundError, NotADirectoryError):
-        return {}
-    except (OSError, ValueError, RecursionError):
-        logger.warning("Invalid devices.local.json configuration; expected a JSON object")
         return {}
 
 
