@@ -60,6 +60,7 @@ export async function verifyFeedback(page) {
   assert.ok(wake.ok());
   assert.equal((await wake.json()).ok, true);
   await visibleText(page, "#wol-toast", "Magic packet dispatched to windows-pc (Demo dry-run)");
+  assert.ok(await page.isHidden("#deck-toast"), "Wake retry retained the failure toast");
   await page.locator("#deck-toast").waitFor({state: "hidden", timeout: 5000});
   await page.waitForSelector("#connection-error", {state: "hidden"});
 
@@ -110,9 +111,10 @@ async function verifyClipboard(page) {
   await page.click("#clipboard-pull-btn");
   await toast(page, "No clipboard items yet");
   const api = "**/api/clipboard?*";
-  await page.route(api, route => route.fulfill({status: 400, json: {detail: "Clipboard full"}}));
+  await page.route(api, fixtureFailure(400, "Clipboard full"));
   await page.click("#clipboard-push-btn");
   await toast(page, "Clipboard full");
+  assert.equal(await page.inputValue(input), "unsent draft");
   assert.ok(await page.isEnabled("#clipboard-push-btn"));
   await page.click("#clipboard-pull-btn");
   await toast(page, /load the clipboard/);
@@ -151,14 +153,17 @@ async function verifyTransfers(page) {
   await page.evaluate(() => delete crypto.subtle);
   await page.locator(".file-row").getByText("sample.txt").click();
   await visibleText(page, "#preview-content", "sample text");
+  assert.equal(await page.textContent("#preview-content"), "sample text");
+  const href = await page.getAttribute("#preview-download", "href");
+  const download = await page.request.get(new URL(href, page.url()).href);
+  assert.ok(download.ok());
+  assert.equal(await download.text(), "sample text");
 
   // Failed cancellation must preserve the row and transfer ID for retry.
-  await page.route("**/api/transfers/*/chunks/*", route =>
-    route.fulfill({status: 400, json: {detail: "Chunk rejected"}}), {times: 1});
+  await page.route("**/api/transfers/*/chunks/*", fixtureFailure(400, "Chunk rejected"), {times: 1});
   await page.setInputFiles("#transfer-file-input", file("retry.txt"));
   await visibleText(page, "#transfer-list", "Chunk rejected");
-  await page.route("**/api/transfers/*", route =>
-    route.fulfill({status: 503, json: {detail: "Unavailable"}}), {times: 1});
+  await page.route("**/api/transfers/*", fixtureFailure(503, "Unavailable"), {times: 1});
   const retry = page.locator(".tx-row").filter({hasText: "retry.txt"});
   async function cancel() {
     const [response] = await Promise.all([
@@ -186,7 +191,7 @@ async function verifyPreview(page) {
     await row.click();
     await page.waitForSelector("#preview-download:visible");
     await page.route("**/api/files/preview?*", route => failure === "http"
-      ? route.fulfill({status: 404, json: {detail: "File gone"}}) : route.abort(), {times: 1});
+      ? fixtureFailure(404, "File gone")(route) : route.abort(), {times: 1});
     await row.click();
     await visibleText(page, "#preview-title", "Preview unavailable");
     assert.match(await page.textContent("#preview-meta"), failure === "http" ? /File gone/ : /connection/);
@@ -196,6 +201,19 @@ async function verifyPreview(page) {
   }
   await row.click();
   await visibleText(page, "#preview-content", "sample text");
+  assert.ok(await page.isVisible("#preview-download"));
+  assert.match(await page.getAttribute("#preview-download", "href"), /path=sample\.txt/);
+}
+
+export const fixtureFailure = (status, detail) => route => route.fulfill({
+  status, json: {detail}, headers: {"X-Fixture-Failure": "expected"},
+});
+
+// Each caller starts with an isolated live share and empty clipboard.
+export async function verifyLiveFiles(page) {
+  await verifyClipboard(page);
+  await verifyTransfers(page);
+  await verifyPreview(page);
 }
 
 export async function verifyLive(browser, url, screenshot, checkWidth) {
@@ -249,9 +267,7 @@ export async function verifyLive(browser, url, screenshot, checkWidth) {
     assert.ok(await page.locator("#refresh-btn:focus").count(), "Refresh stole focus back to the linked device");
     await tab("files");
     if (!mobile) {
-      await verifyClipboard(page);
-      await verifyTransfers(page);
-      await verifyPreview(page);
+      await verifyLiveFiles(page);
     } else {
       await page.click("#clipboard-pull-btn");
       await page.waitForFunction(() => document.querySelector("#clipboard-input").value.endsWith("end of clip"));

@@ -1,10 +1,9 @@
 // Run via pytest so all live API and WebSocket traffic stays on the fixture server.
 import assert from "node:assert/strict";
+import { createInterface } from "node:readline";
 import { chromium, launchOptions } from "./browser.mjs";
+import { fixtureFailure as mockFailure, verifyLiveFiles } from "./regressions.mjs";
 
-const port = Number(process.argv[2]);
-assert.ok(Number.isInteger(port) && port > 0 && port < 65536, "Expected the fixture port");
-const origin = "http://localhost:" + port;
 const insets = { top: 24, bottom: 20 };
 const screenControls = ["#screen-refresh-btn", "#screen-auto-btn", "#trackpad-surface",
   "#tp-left-btn", "#tp-right-btn", "#tp-scroll-up", "#tp-scroll-down",
@@ -15,6 +14,8 @@ async function requireControls(page, ...selectors) {
     const control = page.locator(selector);
     assert.equal(await control.count(), 1, selector);
     assert.ok(await control.isVisible(), selector + " is hidden");
+    assert.ok(await control.evaluate(el => el.checkVisibility({ opacityProperty: true, visibilityProperty: true })),
+      selector + " is transparent");
     const box = await control.boundingBox();
     assert.ok(box.width >= 44 && box.height >= 44, selector + " below 44px");
   }));
@@ -29,6 +30,7 @@ function reachability({ selector, scroll }) {
   for (const el of controls) {
     if (!el.getClientRects().length || getComputedStyle(el).visibility === "hidden") continue;
     const name = el.id || el.getAttribute("class") || el.tagName;
+    if (!el.checkVisibility({ opacityProperty: true, visibilityProperty: true })) issues.push(name + " invisible");
     const ancestors = [];
     for (let parent = el.parentElement; parent; parent = parent.parentElement) {
       const style = getComputedStyle(parent);
@@ -68,22 +70,79 @@ async function checkPrompt(page, mode) {
   await page.waitForSelector('#term-mode-badge:text-is("' + mode + '")');
   await requireControls(page, "#term-input", "#term-input-form button");
   assert.equal(await page.textContent("#term-cwd"), "/example".repeat(24));
-  assert.ok(await page.locator("#term-output").evaluate(el => el.clientHeight >= parseFloat(getComputedStyle(el).lineHeight)));
+  assert.ok(await page.locator("#term-output").evaluate(el => {
+    const s = getComputedStyle(el);
+    const usable = el.clientHeight - parseFloat(s.paddingTop) - parseFloat(s.paddingBottom);
+    return el.checkVisibility({ opacityProperty: true, visibilityProperty: true }) &&
+      usable >= parseFloat(s.lineHeight) && el.textContent.trim().length > 0;
+  }), mode + " needs one visible transcript line excluding padding");
+  if (mode === "TMUX") {
+    await page.waitForFunction(() => {
+      const output = document.querySelector("#term-output");
+      const range = new Range();
+      range.selectNodeContents(output);
+      const last = [...range.getClientRects()].at(-1);
+      const box = output.getBoundingClientRect();
+      return last && last.top >= box.top && last.bottom <= box.bottom;
+    });
+  }
   assert.deepEqual(await page.evaluate(reachability, {
-    selector: "#term-input, #term-input-form button", scroll: false,
+    selector: "#term-output, #term-input, #term-input-form button", scroll: false,
   }), [], mode + " prompt must be visible on entry");
 }
 
-async function checkMap(page) {
-  const problems = await page.locator("#constellation-svg").evaluate(svg => {
+const captions = {
+  studio: ["Mac Studio", "Local Tailscale Host"], pc: ["Alienware PC", "Online"],
+  tablet: ["iPad", "Online"], build: ["Shared build workstation", "Offline"],
+};
+
+async function checkMap(page, expected = captions, links = null) {
+  const problems = await page.locator("#constellation-svg").evaluate((svg, { expected, links }) => {
+    const visible = el => el?.checkVisibility({ opacityProperty: true, visibilityProperty: true });
     const bounds = svg.getBoundingClientRect();
     const issues = [];
     const labels = [...svg.querySelectorAll("text")];
-    const nodes = svg.querySelectorAll(".const-node");
-    if (!nodes.length || labels.length < nodes.length * 2) issues.push("missing captions");
+    const nodes = [...svg.querySelectorAll(".const-node")];
+    const ids = nodes.map(n => n.dataset.nodeId);
+    if (JSON.stringify(ids.sort()) !== JSON.stringify(Object.keys(expected).sort())) issues.push("wrong nodes " + ids);
     for (const node of nodes) {
+      const id = node.dataset.nodeId;
+      const [title, sub] = expected[id] || [];
+      if (!visible(node) || node.getAttribute("role") !== "button" || node.tabIndex !== 0 ||
+          node.getAttribute("aria-label") !== title + " " + sub) issues.push(id + " inaccessible");
+      for (const [selector, value] of [[".const-node-title", title], [".const-node-sub", sub]]) {
+        const texts = node.querySelectorAll(selector);
+        if (texts.length !== 1 || !value?.trim() || texts[0].textContent !== value || !visible(texts[0]))
+          issues.push(id + " missing or incorrect " + selector);
+      }
       const hit = node.querySelector(".const-hit").getBoundingClientRect();
       if (hit.width < 44 || hit.height < 44) issues.push("small map target");
+    }
+    const pills = [...svg.querySelectorAll(".const-pill")];
+    const rows = [...document.querySelectorAll("#constellation-links-list .list-row")];
+    const peers = Object.keys(expected).filter(id => id !== "studio");
+    if (rows.length !== peers.length) issues.push("missing link details");
+    for (const id of peers) {
+      const row = rows.find(r => r.querySelector("strong").textContent === expected[id][0]);
+      const value = links ? links[id].latency_ms + " ms" : "No ping yet";
+      if (!visible(row) || row.querySelector(".mono").textContent !== value) issues.push(id + " link");
+    }
+    if (!links && pills.length !== peers.length) issues.push("missing latency pills");
+    for (const pill of pills) {
+      const id = pill.dataset.linkTo;
+      const text = pill.querySelector(".const-pill-text");
+      const link = links?.[id];
+      const value = link ? (link.transport === "DIRECT" ? "Direct" : "Relay") + " · " + link.latency_ms + "ms" : "Idle";
+      if (!peers.includes(id) || !visible(text) || text.textContent !== value) issues.push(id + " latency");
+    }
+    const obstacles = [...svg.querySelectorAll(".const-pill-bg, .const-node-title, .const-node-sub")];
+    for (const [i, el] of obstacles.entries()) {
+      const a = el.getBoundingClientRect();
+      for (const other of obstacles.slice(0, i)) {
+        const b = other.getBoundingClientRect();
+        if (a.left < b.right && b.left < a.right && a.top < b.bottom - 1 && b.top < a.bottom - 1)
+          issues.push("overlapping backgrounds or captions");
+      }
     }
     labels.forEach((el, i) => {
       const r = el.getBoundingClientRect();
@@ -96,7 +155,7 @@ async function checkMap(page) {
       }
     });
     return issues;
-  });
+  }, { expected, links });
   assert.deepEqual(problems, []);
 }
 
@@ -118,17 +177,36 @@ async function checkSheet(page) {
 
 async function checkKeyboard(page, trigger) {
   const input = page.locator("#cmd-filter-input");
+  const device = trigger === '[data-menu-device="pc"]';
+  const assertSelection = async expected => {
+    const selected = page.locator(".cmd-item.selected");
+    assert.equal(await selected.count(), 1);
+    assert.equal(await selected.getAttribute("data-cmd-idx"), await expected.getAttribute("data-cmd-idx"));
+    const title = await selected.locator(".cmd-item-title").innerText();
+    const index = Number(await selected.getAttribute("data-cmd-idx"));
+    assert.equal(await page.textContent("#cmd-selection"), title + ", " + (index + 1) + " of " + await page.locator(".cmd-item").count());
+    assert.deepEqual(await page.evaluate(reachability, { selector: ".cmd-item.selected", scroll: false }), []);
+  };
   await page.focus(trigger);
   await page.keyboard.press("Enter");
   await checkSheet(page);
-  if (trigger === '[data-menu-device="pc"]') {
+  if (!device && page.viewportSize().width === 1440) {
+    assert.deepEqual(await page.evaluate(reachability, { selector: ".cmd-item:last-child", scroll: false }), []);
+    assert.ok(await page.locator(".cmd-item").evaluateAll(rows => rows.every(r => r.offsetHeight >= 48)));
+  }
+  if (device) {
     assert.equal(await page.textContent(".cmd-item.selected .cmd-item-title"), "Wake Alienware PC (Wake-on-LAN)");
   }
   await input.focus();
   await page.keyboard.press("Shift+Tab");
   assert.ok(await page.locator(".cmd-item:last-child:focus").count());
+  await assertSelection(page.locator(".cmd-item:focus"));
   await page.keyboard.press("Tab");
   assert.ok(await input.evaluate(el => el === document.activeElement));
+  await assertSelection(page.locator(".cmd-item:last-child"));
+  // Start a new search at the first row and retain the original arrow-wrap checks.
+  await input.fill("test");
+  await input.fill("");
   for (const key of ["ArrowUp", "ArrowDown"]) {
     await page.keyboard.press(key);
     const selected = page.locator(".cmd-item.selected");
@@ -137,12 +215,82 @@ async function checkKeyboard(page, trigger) {
     assert.ok((await page.textContent("#cmd-selection")).includes(await selected.locator(".cmd-item-title").innerText()));
     assert.deepEqual(await page.evaluate(reachability, { selector: ".cmd-item.selected", scroll: false }), []);
   }
+  if (device) {
+    await page.keyboard.press("ArrowDown");
+    await assertSelection(page.locator(".cmd-item").nth(1));
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("Tab");
+    await assertSelection(page.locator(".cmd-item:first-child:focus"));
+    await input.focus();
+    await page.keyboard.press("Enter");
+    await assertSelection(page.locator(".cmd-item:first-child:focus")); // No implicit Wake.
+    await input.focus();
+  }
+  if (await page.locator("#cmd-list").evaluate(el => el.scrollHeight > el.clientHeight + 60)) {
+    await page.locator("#cmd-list").evaluate(el => { el.scrollTop = el.scrollHeight; });
+    await page.keyboard.press("Enter");
+    assert.ok(await page.isVisible("#cmd-modal"));
+    await assertSelection(page.locator(".cmd-item:first-child"));
+  }
   await page.keyboard.press("Tab");
   assert.ok(await page.locator("#cmd-close-btn:focus").count());
   await page.keyboard.press("Enter");
   assert.ok(await page.locator("#cmd-modal").isHidden());
   assert.ok(await page.locator("#panel-connections.active").isVisible(), "Close ran a command");
   assert.ok(await page.locator(trigger).evaluate(el => el === document.activeElement), "focus not restored");
+  if (device) {
+    for (const shortcut of ["Control+k", "Meta+k"]) {
+      await page.keyboard.press("Enter");
+      await page.focus(".cmd-item");
+      await page.keyboard.press(shortcut);
+      const touch = await page.evaluate(() => matchMedia("(pointer: coarse)").matches);
+      assert.ok(await page.locator((touch ? "#cmd-close-btn" : "#cmd-filter-input") + ":focus").count());
+      assert.ok(await page.isHidden("#cmd-device-head"));
+      if (touch) await page.keyboard.press("Shift+Tab");
+      await page.keyboard.type("terminal");
+      assert.deepEqual(await page.locator(".cmd-item-title").allTextContents(), ["Jump to Terminal & tmux"]);
+      await page.keyboard.press("Tab");
+      assert.ok(await page.locator("#cmd-close-btn:focus").count());
+      await page.keyboard.press(shortcut);
+      assert.ok(await page.isHidden("#cmd-modal"));
+      assert.ok(await page.locator(trigger + ":focus").count());
+    }
+  }
+}
+
+async function checkTerminalContrast(page) {
+  await page.emulateMedia({ contrast: "more" });
+  await page.waitForFunction(() => matchMedia("(prefers-contrast: more)").matches);
+  const results = await page.evaluate(() => {
+    const rgb = value => value.match(/[\d.]+/g).map(Number);
+    function luminance(channels) {
+      return channels.reduce((sum, c, i) => {
+        const v = c / 255;
+        return sum + [0.2126, 0.7152, 0.0722][i] * (v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4);
+      }, 0);
+    }
+    return ["term-input", "new-session-name"].map(id => {
+      const el = document.getElementById(id);
+      const placeholder = getComputedStyle(el, "::placeholder");
+      const foreground = rgb(placeholder.color);
+      const background = [0, 0, 0];
+      let remaining = 1;
+      for (let parent = el; parent && remaining; parent = parent.parentElement) {
+        const style = getComputedStyle(parent);
+        if (style.backgroundImage !== "none") throw Error("Expected an opaque contrast surface");
+        const color = rgb(style.backgroundColor);
+        const alpha = color[3] ?? 1;
+        for (let i = 0; i < 3; i++) background[i] += remaining * alpha * color[i];
+        remaining *= 1 - alpha;
+      }
+      const alpha = (foreground[3] ?? 1) * Number(placeholder.opacity);
+      const fg = luminance(background.map((c, i) => c * (1 - alpha) + foreground[i] * alpha));
+      const bg = luminance(background);
+      return (Math.max(fg, bg) + .05) / (Math.min(fg, bg) + .05);
+    });
+  });
+  assert.ok(results.every(value => value >= 4.5), "terminal placeholder contrast " + results);
+  await page.emulateMedia({ contrast: "no-preference" });
 }
 
 async function checkContrast(page, selectors) {
@@ -167,7 +315,7 @@ async function checkContrast(page, selectors) {
   assert.deepEqual(problems, []);
 }
 
-async function checkLayout(page, state) {
+async function checkLayout(page, state, localAI = true) {
   const failures = await page.evaluate(insets => {
     const issues = [];
     const nav = document.querySelector(".mobile-bottom-nav");
@@ -187,7 +335,14 @@ async function checkLayout(page, state) {
       issues.push("page scroll moves navigation");
     if (rect.height < 44 || rect.top < 0 || rect.bottom > innerHeight ||
         deck.getBoundingClientRect().bottom > rect.top + 1) issues.push("navigation obscures content");
-    for (const button of nav.querySelectorAll("button:not([hidden])")) {
+    const tabs = ["connections", "local-ai", "constellation", "screen", "files", "terminal", "services", "search"];
+    const expected = insets.localAI ? tabs : tabs.filter(tab => tab !== "local-ai");
+    const buttons = [...nav.querySelectorAll("button:not([hidden])")];
+    const actual = buttons.map(b => b.id === "mob-bottom-search-btn" ? "search" : b.dataset.tab);
+    if (JSON.stringify(actual) !== JSON.stringify(expected)) issues.push("navigation inventory " + actual);
+    for (const button of buttons) {
+      if (!button.checkVisibility({ opacityProperty: true, visibilityProperty: true }))
+        issues.push(button.id + " invisible");
       const b = button.getBoundingClientRect();
       if (b.top < rect.top || b.bottom > rect.bottom || b.left < 0 || b.right > innerWidth)
         issues.push("navigation item out of bounds");
@@ -223,7 +378,7 @@ async function checkLayout(page, state) {
         issues.push(name + " clipped vertically");
     }
     return [...new Set(issues)];
-  }, insets);
+  }, { ...insets, localAI });
   const root = await page.locator("dialog[open]").count() ? "dialog[open]" : ".tab-panel.active";
   failures.push(...await page.evaluate(reachability, {
     selector: root + " :is(button, a[href], select, textarea, input:not([type=checkbox], .tx-file-input), " +
@@ -232,12 +387,9 @@ async function checkLayout(page, state) {
   assert.deepEqual(failures, [], page.viewportSize().width + "px " + state + ": " + failures.join(", "));
 }
 
-const mockFailure = (status, detail) => route => route.fulfill({
-  status, json: { detail }, headers: { "X-Fixture-Failure": "expected" },
-});
 const responseFor = (page, path) => page.waitForResponse(res => new URL(res.url()).pathname === path);
 
-async function verify(page, width) {
+async function verify(page, width, origin) {
   page.setDefaultTimeout(8000);
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
@@ -247,15 +399,15 @@ async function verify(page, width) {
   await page.addInitScript(() => {
     let value = "";
     Object.defineProperty(navigator, "clipboard", {
-      value: { writeText: async text => { value = text; }, readText: async () => value },
+      configurable: true, value: { writeText: async text => { value = text; }, readText: async () => value },
     });
   });
   const tap = selector => page.locator(selector).tap();
-  const tab = async (name, ready) => {
+  const tab = async (name, ready, localAI = true) => {
     await tap('.mob-nav-btn[data-tab="' + name + '"]');
     await page.waitForSelector('#panel-' + name + '.active ' + ready);
     assert.equal(await page.locator(".mob-nav-btn.active").getAttribute("data-tab"), name);
-    await checkLayout(page, name);
+    await checkLayout(page, name, localAI);
   };
   const sockets = [];
   const wakes = [];
@@ -296,6 +448,7 @@ async function verify(page, width) {
     await checkMap(page);
     await tab("terminal", '#term-ws-badge:text-is("Connected")');
     await checkPrompt(page, "SANDBOX");
+    if (theme !== "glacier") await checkTerminalContrast(page);
     await tab("files", '[data-path="notes.txt"]');
     await page.emulateMedia({ contrast: "more" });
     await checkContrast(page, ["#clipboard-input", "#clipboard-ttl", "#clipboard-pull-btn"]);
@@ -312,9 +465,29 @@ async function verify(page, width) {
     await page.waitForSelector('#fleet-grid[data-view="' + view + '"] ' + card);
     await tap("#other-nodes-toggle[aria-expanded=false]");
     await page.waitForSelector(".other-grid " + card);
-    for (const device of fleetData.devices) {
-      const selector = '[data-device-id="' + device.id + '"] ';
-      await requireControls(page, selector + ".hw-star", selector + ".hw-qr", selector + "[data-menu-device]");
+    assert.deepEqual(fleetData.devices.map(d => d.id).sort(), Object.keys(captions).sort());
+    assert.deepEqual((await page.locator("[data-device-id]").evaluateAll(cards => cards.map(c => c.dataset.deviceId))).sort(),
+      Object.keys(captions).sort());
+    for (const {id, name} of fleetData.devices) {
+      const selector = '[data-device-id="' + id + '"] ';
+      const actions = [".hw-star[data-star=" + id + "]", ".hw-qr", "[data-menu-device=" + id + "]"];
+      if (view !== "library") actions.push(id === "studio" ? '[data-jump="terminal"]' : '[data-jump="files"]');
+      if (id === "pc" && (view !== "library" || width > 640)) actions.push('[data-wol="pc"]');
+      await requireControls(page, ...actions.map(action => selector + action));
+      assert.equal(await page.locator(selector + "button:visible").count(), actions.length);
+      if (view === "library") {
+        await tap(selector + "[data-menu-device]");
+        await checkSheet(page);
+        const expected = [
+          ...(id === "pc" ? ["Wake Alienware PC (Wake-on-LAN)"] : []), "View on Tailnet Constellation",
+          ...(id === "studio" ? ["Live Local AI", "Host Terminal", "Screen & Trackpad", "Services"] : ["Host Files & Clipboard"]),
+          "Copy Address", "Star " + name,
+        ];
+        assert.deepEqual(await page.locator(".cmd-item-title").allTextContents(), expected);
+        await requireControls(page, ...expected.map((_, i) => '[data-cmd-idx="' + i + '"]'));
+        await checkLayout(page, id + " menu");
+        await tap("#cmd-close-btn");
+      }
     }
     if (view === "library") {
       const columns = await page.locator("#fleet-grid").evaluate(el => getComputedStyle(el).gridTemplateColumns.split(" ").length);
@@ -348,8 +521,14 @@ async function verify(page, width) {
   await checkLayout(page, "QR");
   await tap(".qr-copy");
   await page.waitForSelector('.qr-copy:text-is("Copied")');
-  assert.ok((await page.evaluate(() => navigator.clipboard.readText())).startsWith(origin + "/#device="));
+  const copied = await page.evaluate(() => navigator.clipboard.readText());
+  assert.equal(copied, origin + "/#device=mac-studio");
+  assert.equal(await page.textContent(".qr-url"), copied);
   await tap(".qr-sheet button[type=submit]");
+  await page.goto(copied);
+  await page.waitForSelector('[data-device-id="studio"].device-deeplink:focus');
+  await page.goBack();
+  assert.equal(page.url(), origin + "/");
   await tap(host + ".hw-dots-btn");
   await page.waitForSelector("#cmd-device-head");
   await checkSheet(page);
@@ -384,14 +563,38 @@ async function verify(page, width) {
   await tap("#run-speedtest-btn");
   await page.waitForSelector('#speedtest-badge:text-is("Complete")');
   await checkLayout(page, "benchmark");
+  await tab("connections", ".hw-card");
+  await checkNodeSelection(page);
   await tab("constellation", ".const-node");
   await checkMap(page);
   await tap('[data-node-id="studio"]');
   await page.waitForSelector('#focus-node-title:text-is("Mac Studio")');
+  await requireControls(page, "#wol-device-btn");
+  assert.equal(await page.getAttribute("#wol-device-btn", "data-wol-id"), "pc");
+  assert.deepEqual(await page.evaluate(reachability, {selector: "#wol-device-btn", scroll: true}), []);
+  const failWake = async () => {
+    await page.route("**/api/fleet/wol?*", route => route.abort(), {times: 1});
+    await tap("#wol-device-btn");
+    await page.waitForSelector('#deck-toast:has-text("Wake-on-LAN failed")');
+    assert.ok(await page.isHidden("#wol-toast"));
+  };
+  await failWake();
+  const dispatch = responseFor(page, "/api/fleet/wol");
+  await tap("#wol-device-btn");
+  const response = await dispatch;
+  assert.ok(response.ok());
+  assert.deepEqual(response.request().postDataJSON(), { device_id: "pc" });
+  assert.equal((await response.json()).device_id, "pc");
+  await page.waitForSelector('#wol-toast:text-is("Magic packet dispatched to pc")');
+  assert.ok(await page.isHidden("#deck-toast"));
+  await failWake();
   await tab("terminal", '#term-ws-badge:text-is("Connected")');
+  assert.ok(await page.isHidden("#deck-toast"));
+  assert.ok(await page.isHidden("#wol-toast"));
   const input = await page.locator("#term-input").boundingBox();
   const nav = await page.locator(".mobile-bottom-nav").boundingBox();
-  assert.ok(input.y >= 0 && input.y + input.height <= nav.y, "Terminal prompt hidden on entry");
+  assert.ok(input.y >= 0 && input.y + input.height <= nav.y, "Terminal prompt hidden on entry " +
+    JSON.stringify({input, nav, deck: await page.locator(".deck-body").evaluate(el => el.scrollTop)}));
   await checkPrompt(page, "SANDBOX");
   await tap('[data-mod="Ctrl"]');
   assert.equal(await page.getAttribute('[data-mod="Ctrl"]', "aria-pressed"), "true");
@@ -463,10 +666,17 @@ async function verify(page, width) {
   await checkLayout(page, "pinned clips");
   await tap(".clip-latest .clip-delete");
   await page.waitForSelector(".clip-empty");
+  await verifyLiveFiles(page);
 
   await tab("services", "[data-svc=nodehq]");
-  await tap("[data-svc=nodehq]");
-  await page.waitForSelector("#service-toast");
+  const health = responseFor(page, "/api/services/nodehq/action");
+  await tap("[data-svc=nodehq][data-act=health]");
+  const service = await health;
+  assert.equal(service.status(), 200);
+  assert.deepEqual(service.request().postDataJSON(), {action: "health"});
+  assert.deepEqual(await service.json(), {ok: true, service_id: "nodehq", action: "health",
+    status: "running", message: "running", mode: "live"});
+  await page.waitForSelector('#service-toast:text-is("running")');
   const snapshot = "/api/screen/snapshot";
   const img = page.locator("#screen-snapshot-img");
   const waitForFrame = async previous => {
@@ -483,8 +693,16 @@ async function verify(page, width) {
   assert.equal((await initialFrame).status(), 200);
   const initial = await waitForFrame(oldFrame);
   await requireControls(page, ...screenControls);
+  const pointer = async (selector, type) => {
+    const applied = responseFor(page, "/api/screen/input");
+    await tap(selector);
+    const reply = await applied;
+    assert.deepEqual(reply.request().postDataJSON(), {type});
+    assert.equal(reply.status(), 200);
+    assert.equal((await reply.json()).applied, true);
+  };
   const frame = responseFor(page, snapshot);
-  await tap("#tp-left-btn");
+  await pointer("#tp-left-btn", "click");
   assert.equal((await frame).status(), 200);
   await page.waitForSelector('#trackpad-feedback:has-text("click")');
   const last = await waitForFrame(initial);
@@ -500,20 +718,102 @@ async function verify(page, width) {
   assert.equal(await img.getAttribute("src"), last);
   assert.ok(await img.isVisible() && await page.isHidden("#screen-unavailable"));
   const recovered = responseFor(page, snapshot);
-  await tap("#tp-right-btn");
+  await pointer("#tp-right-btn", "right_click");
   assert.equal((await recovered).status(), 200);
-  await waitForFrame(last);
+  const restored = await waitForFrame(last);
   assert.equal(requests, 2);
+  await checkCaptureRecovery(page, img, waitForFrame, restored);
   await tap("#mob-screen-keyboard-btn");
   await page.waitForSelector("#panel-terminal.active");
   await tab("connections", ".hw-card");
-  await verifyRecovery(page, sockets, tab);
-  assert.deepEqual(wakes, [{ device_id: "pc" }]);
+  await verifyRecovery(page, sockets, tab, origin);
+  assert.deepEqual(wakes, Array.from({length: 4}, () => ({ device_id: "pc" })));
   assert.deepEqual(errors, []);
-  console.log(width + "px live navigation, touch controls and layout passed");
 }
 
-async function verifyRecovery(page, sockets, tab) {
+async function checkCaptureRecovery(page, img, waitForFrame, restored) {
+  const path = "/api/screen/snapshot";
+  const pattern = "**" + path + "?*";
+  const refresh = () => page.tap("#mob-screen-refresh-btn");
+  const sequence = [];
+  page.on("request", request => {
+    if (new URL(request.url()).pathname === path) sequence.push(request.url());
+  });
+  // Hold the actual first capture open. Independent touch events must produce
+  // exactly one subsequent request, even across multiple event-loop turns.
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  await page.route(pattern, async route => { await held; await route.continue(); }, {times: 1});
+  const started = page.waitForRequest(pattern);
+  const first = responseFor(page, path);
+  await refresh();
+  await started;
+  try {
+    for (let i = 0; i < 4; i++) await refresh();
+    assert.equal(sequence.length, 1);
+    assert.equal(await img.getAttribute("src"), restored);
+  } finally { release(); }
+  const one = await first;
+  assert.equal(one.status(), 200);
+  const followup = responseFor(page, path);
+  const interim = await waitForFrame(restored);
+  const two = await followup;
+  assert.equal(two.status(), 200);
+  const current = await waitForFrame(interim);
+  assert.deepEqual(sequence, [one.url(), two.url()]);
+
+  const unavailable = route => route.fulfill({json: {available: false, message: "Live Screen Sharing not connected yet"}});
+  const status = async (handler, expected, title) => {
+    await page.route(pattern, handler, {times: 1});
+    const pending = responseFor(page, path);
+    await refresh();
+    assert.equal((await pending).status(), expected);
+    await page.waitForSelector('#screen-unavailable strong:text-is("' + title + '")');
+    assert.ok(await img.isHidden());
+    for (const attr of ["src", "data-blob-url"]) assert.equal(await img.getAttribute(attr), null);
+  };
+  await status(unavailable, 200, "Live Screen Sharing not connected yet");
+  assert.ok(await page.evaluate(async url => {
+    try { await fetch(url); return false; } catch { return true; }
+  }, current), "discarded frame URL still works");
+  await status(mockFailure(429, "Capture busy"), 429, "Screen capture busy");
+  await status(unavailable, 200, "Live Screen Sharing not connected yet");
+  assert.doesNotMatch(await page.textContent("#screen-unavailable"), /busy|in a moment/i);
+  await status(route => route.fulfill({contentType: "image/png", body: "invalid"}), 200, "Screen capture failed");
+  const final = responseFor(page, path);
+  await refresh();
+  assert.equal((await final).status(), 200);
+  const decoded = await waitForFrame(current);
+  assert.equal(await img.getAttribute("data-blob-url"), decoded);
+  assert.ok(await img.isVisible() && await page.isHidden("#screen-unavailable"));
+}
+
+async function checkNodeSelection(page) {
+  await page.click('[data-menu-device="pc"]');
+  await page.click('.cmd-item:has-text("View on Tailnet Constellation")');
+  await page.waitForSelector('#focus-node-title:text-is("Alienware PC")');
+  const tablet = page.getByRole("button", { name: "iPad Online", exact: true });
+  await tablet.click();
+  await page.waitForSelector('#focus-node-title:text-is("iPad")');
+  await tablet.focus();
+  // Wait through both former deferred selections and the next server redraw.
+  await page.waitForFunction(start => performance.now() >= start + 1250, await page.evaluate(() => performance.now()));
+  const previous = await tablet.elementHandle();
+  await page.waitForFunction(node => !node.isConnected, previous);
+  assert.equal(await page.textContent("#focus-node-title"), "iPad");
+  assert.equal(await tablet.getAttribute("aria-pressed"), "true");
+  assert.ok(await tablet.evaluate(el => el === document.activeElement));
+  await page.keyboard.press("Shift+Tab");
+  const focused = page.getByRole("button", {name: "Alienware PC Online", exact: true});
+  assert.ok(await focused.evaluate(el => el.matches(":focus-visible") && getComputedStyle(el).outlineStyle !== "none"));
+  await page.keyboard.press("Enter");
+  assert.equal(await page.textContent("#focus-node-title"), "Alienware PC");
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Space");
+  assert.equal(await page.textContent("#focus-node-title"), "iPad");
+}
+
+async function verifyRecovery(page, sockets, tab, origin) {
   await tab("terminal", '#term-ws-badge:text-is("Connected")');
   const live = sockets.at(-1);
   assert.equal(new URL(live.url()).searchParams.get("demo"), "0");
@@ -559,12 +859,14 @@ async function verifyRecovery(page, sockets, tab) {
     await topology;
     await page.waitForFunction(() => document.querySelectorAll(".const-node").length === 3);
     assert.equal(await page.locator(".const-node").count(), 3);
-    await checkMap(page);
+    await checkMap(page, { studio: captions.studio, pc: captions.pc, build: [label, "Offline"] });
     await page.tap('[data-node-id="build"] .const-hit');
     await page.waitForSelector('#focus-node-title:text-is("' + label + '")');
     await tab("connections", ".hw-card");
     await page.unroute("**/api/fleet/topology?*");
   }
+
+  await checkDenseMaps(page, tab);
 
   // Stop polling in the configured document before counting requests from
   // the unconfigured one, including requests made during its initial load.
@@ -578,10 +880,16 @@ async function verifyRecovery(page, sockets, tab) {
     const path = new URL(request.url()).pathname;
     if (["/api/local-ai", "/api/screen/snapshot", "/api/screen/input"].includes(path)) forbidden.push(path);
   });
+  const session = "project-integration-development";
+  const host = "studio-sample-workstation-02.office.example.invalid";
+  let attach;
   await page.routeWebSocket("**/ws/terminal?*", ws => {
-    ws.send(JSON.stringify({ type: "attached", session: "example", mode: "tmux", host: "sample",
-      cwd: "/example".repeat(24), lines: ["Attached"] }));
-    ws.send(JSON.stringify({ type: "snapshot", session: "example", lines: ["Attached", "New output"] }));
+    attach = (host, session) => {
+      ws.send(JSON.stringify({ type: "attached", session, mode: "tmux", host,
+        cwd: "/example".repeat(24), lines: ["Attached"] }));
+      ws.send(JSON.stringify({ type: "snapshot", session, lines: ["Attached", "New output"] }));
+    };
+    attach("sample", "example");
   });
   const keys = [];
   await page.route("**/api/terminal/key?*", route => {
@@ -598,7 +906,7 @@ async function verifyRecovery(page, sockets, tab) {
   await page.tap("#mob-bottom-search-btn");
   assert.equal(await page.locator('.cmd-item:has-text("Local AI")').count(), 0);
   await page.tap("#cmd-close-btn");
-  await tab("screen", "#screen-unavailable");
+  await tab("screen", "#screen-unavailable", false);
   await page.clock.runFor(3100);
   assert.match(await page.textContent("#screen-unavailable"), /disabled/);
   assert.equal(await page.getAttribute("#trackpad-surface", "aria-disabled"), "true");
@@ -606,8 +914,20 @@ async function verifyRecovery(page, sockets, tab) {
     assert.ok(await page.isDisabled(id), id);
   }
   assert.deepEqual(forbidden, []);
-  await tab("terminal", '#term-output:has-text("New output")');
+  await tab("terminal", '#term-output:has-text("New output")', false);
+  assert.equal(await page.textContent("#term-active-label"), "sample · example");
   await checkPrompt(page, "TMUX");
+  attach(host, session);
+  await page.waitForSelector('#term-active-label:text-is("' + host + ' · ' + session + '")');
+  await page.waitForSelector('#term-output:has-text("New output")');
+  assert.equal(await page.textContent("#term-active-label"), host + " · " + session);
+  await checkPrompt(page, "TMUX");
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 59, bottom: 34 } });
+  assert.ok(await page.locator(".brand-logo").evaluate(el => el.getBoundingClientRect().top >= 59));
+  assert.ok(await page.locator(".mobile-bottom-nav").evaluate(el => el.getBoundingClientRect().bottom <= innerHeight - 42));
+  await checkPrompt(page, "TMUX");
+  await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets });
   const expected = ["C-c", "C-l", "Escape", "Tab", "Up", "Down"];
   assert.equal(await page.locator(".mod-btn:visible").count(), 6);
   await page.fill("#term-input", "draft");
@@ -619,9 +939,35 @@ async function verifyRecovery(page, sockets, tab) {
     assert.equal((await reply).status(), 200);
     await page.waitForSelector('#term-output:has-text("Sent ' + key + '")');
   }
-  assert.deepEqual(keys, expected.map(key => ({ session: "example", key })));
+  assert.deepEqual(keys, expected.map(key => ({ session, key })));
   assert.equal(await page.inputValue("#term-input"), "draft");
   await checkPrompt(page, "TMUX");
+}
+
+async function checkDenseMaps(page, tab) {
+  const names = ["Office machine", "Guest workstation", "Kitchen computer", "Shared development workstation",
+    "Design laptop", "Work tablet", "Study computer", "Living room desktop", "Media server", "Guest phone"];
+  for (const count of [8, 10]) {
+    const expected = {studio: captions.studio};
+    const nodes = [{id: "studio", label: "Mac Studio", sub: captions.studio[1], is_hub: true, status: "online"}];
+    const links = {};
+    for (const [i, label] of names.slice(0, count).entries()) {
+      const id = "peer" + i;
+      expected[id] = [label, "Online"];
+      nodes.push({id, label, sub: "Online", status: "online"});
+      links[id] = {from: "studio", to: id, transport: i % 2 ? "DIRECT" : "DERP", latency_ms: 12 + i};
+    }
+    const pattern = "**/api/fleet/topology?*";
+    await page.route(pattern, route => route.fulfill({ json: {nodes, links: Object.values(links)} }));
+    await tab("constellation", '[data-node-id="peer' + (count - 1) + '"]');
+    for (const theme of ["slate", "dusk", "glacier"]) {
+      await page.tap("#mob-theme-btn");
+      await page.waitForSelector("body.theme-" + theme);
+      await checkMap(page, expected, links);
+    }
+    await tab("connections", ".hw-card");
+    await page.unroute(pattern);
+  }
 }
 
 async function checkChartBaseline(page, theme) {
@@ -648,7 +994,7 @@ async function checkChartBaseline(page, theme) {
   assert.equal(baseline.color, theme === "glacier" ? "rgb(3, 105, 161)" : "rgb(139, 209, 255)");
 }
 
-async function verifyDesktop(page) {
+async function verifyDesktop(page, origin) {
   page.setDefaultTimeout(8000);
   await page.goto(origin);
   await page.waitForSelector(".hw-card");
@@ -658,6 +1004,14 @@ async function verifyDesktop(page) {
   assert.equal(await page.evaluate(() => scrollY), 0);
   await checkKeyboard(page, "#cmd-open-btn");
   await checkKeyboard(page, '[data-menu-device="pc"]');
+  await checkNodeSelection(page);
+  await page.click("#tab-btn-terminal");
+  await page.waitForSelector('#term-ws-badge:text-is("Connected")');
+  assert.equal(await page.textContent("#term-cwd"), "/example".repeat(24));
+  assert.ok(await page.locator(".term-main").evaluate(card =>
+    card.scrollWidth <= card.clientWidth && card.querySelector(".term-bar").scrollWidth <= card.clientWidth &&
+    card.querySelector("#term-cwd").scrollWidth <= card.querySelector("#term-cwd").clientWidth));
+  await page.click("#tab-btn-connections");
   for (const theme of ["slate", "dusk", "glacier"]) {
     await page.click("#theme-cycle-btn");
     await page.waitForSelector("body.theme-" + theme);
@@ -673,27 +1027,42 @@ async function verifyDesktop(page) {
   }
 }
 
-const width = Number(process.argv[3]);
-const height = Number(process.argv[4]);
-assert.ok(Number.isInteger(width) && Number.isInteger(height), "Expected fixture viewport dimensions");
-const browser = await chromium.launch(launchOptions);
-try {
+async function runViewport(browser, port, width, height) {
+  assert.ok(Number.isInteger(port) && port > 0 && port < 65536, "Expected the fixture port");
+  assert.ok(Number.isInteger(width) && Number.isInteger(height), "Expected fixture viewport dimensions");
+  const origin = "http://localhost:" + port;
   const extraHTTPHeaders = { "Tailscale-User-Login": "tester" };
   // Run the desktop regression checks once alongside the primary phone.
   if (width === 390) {
     const desktop = await browser.newPage({
       viewport: { width: 1440, height: 900 }, contrast: "more", extraHTTPHeaders,
     });
-    await verifyDesktop(desktop);
+    await verifyDesktop(desktop, origin);
     await desktop.close();
   }
   const page = await browser.newPage({
+    permissions: ["clipboard-read", "clipboard-write"],
     viewport: { width, height }, hasTouch: true, isMobile: true, reducedMotion: "reduce", extraHTTPHeaders,
   });
   const cdp = await page.context().newCDPSession(page);
   await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets });
-  await verify(page, width);
+  await verify(page, width, origin);
   await page.close();
+}
+
+const browser = await chromium.launch(launchOptions);
+try {
+  if (process.argv[2] === "--batch") {
+    const commands = createInterface({ input: process.stdin });
+    for await (const line of commands) {
+      const [port, width, height] = line.split(" ").map(Number);
+      await runViewport(browser, port, width, height);
+      console.log("passed " + line);
+    }
+  } else {
+    await runViewport(browser, ...process.argv.slice(2).map(Number));
+    console.log("Live navigation, touch controls and layout passed");
+  }
 } finally {
   await browser.close();
 }

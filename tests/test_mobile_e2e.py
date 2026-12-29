@@ -1,14 +1,15 @@
 """Run the real live routes with disposable storage and no host adapters."""
 
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 import os
 from pathlib import Path
 import shutil
 import socket
-from subprocess import Popen
+from subprocess import PIPE, Popen
 from threading import Thread
 from time import monotonic, sleep
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock, call
 
 import pytest
 import uvicorn
@@ -20,31 +21,75 @@ from nodehq.services.screen import render_demo_snapshot_png
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def run_browser(*args: str) -> int:
+BrowserRun = Callable[[int, int, int], None]
+
+
+@pytest.fixture(scope="module")
+def mobile_browser() -> Iterator[BrowserRun]:
     # Only the browser runner needs process access. Keep conftest's host
     # process guard in effect for the server, including its worker threads.
-    with Popen(["node", *args], cwd=ROOT) as child:
+    command = ["node", "tests/e2e/mobile.mjs"]
+    preflight = 77
+    if shutil.which("node"):
+        with Popen([*command, "--check"], cwd=ROOT) as probe:
+            try:
+                preflight = probe.wait(timeout=180)
+            finally:
+                if probe.poll() is None:
+                    probe.kill()
+    if preflight == 77 and os.getenv("REQUIRE_E2E") != "1":
+        pytest.skip("Optional browser unavailable")
+    assert preflight == 0, "Required mobile browser preflight failed"
+
+    # Share the Chrome process, never its page context or a server. The child
+    # acknowledges each viewport only after all assertions and context close.
+    deadline = monotonic() + 180
+    with Popen([*command, "--batch"], cwd=ROOT, stdin=PIPE, stdout=PIPE, text=True) as child:
+        assert child.stdin and child.stdout
+        commands, replies = child.stdin, child.stdout
+
+        def run(port: int, width: int, height: int) -> None:
+            if monotonic() >= deadline:
+                pytest.fail("Mobile browser budget exhausted")
+            command_line = f"{port} {width} {height}\n"
+            commands.write(command_line)
+            commands.flush()
+            # A pipe read alone could outlive the aggregate budget.
+            result: list[str] = []
+            reader = Thread(target=lambda: result.append(replies.readline()), daemon=True)
+            reader.start()
+            reader.join(timeout=max(0, deadline - monotonic()))
+            if reader.is_alive():
+                child.kill()
+                pytest.fail("Mobile browser budget exhausted")
+            assert result == [f"passed {command_line}"], f"Browser failed at {width}px"
+
         try:
-            return child.wait(timeout=180)
+            yield run
+            commands.close()
+            assert child.wait(timeout=max(0, deadline - monotonic())) == 0
         finally:
             if child.poll() is None:
                 child.kill()
 
 
-@pytest.fixture(scope="module")
-def mobile_browser() -> None:
-    preflight = run_browser("tests/e2e/mobile.mjs", "--check") if shutil.which("node") else 77
-    if preflight == 77 and os.getenv("REQUIRE_E2E") != "1":
-        pytest.skip("Optional browser unavailable")
-    assert preflight == 0, "Required mobile browser preflight failed"
+def stop_server(server: uvicorn.Server, thread: Thread) -> None:
+    server.should_exit = True
+    thread.join(timeout=5)
+    if thread.is_alive():
+        try:
+            pytest.fail("Mobile fixture failed to shut down gracefully within five seconds")
+        finally:
+            server.force_exit = True
+            thread.join(timeout=3)
 
 
 # Separate servers keep each viewport's rate limits, spool, and clipboard
-# independent. Each browser run retains the original process deadline.
+# independent. All four widths share one monotonic deadline.
 @pytest.mark.parametrize("width,height", [(390, 844), (375, 667), (768, 1024), (320, 568)])
 def test_mobile_live(
     settings: Settings, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-    mobile_browser: None, width: int, height: int,
+    mobile_browser: BrowserRun, width: int, height: int,
 ) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("NODEHQ_TRANSFER_DIR", str(tmp_path / "spool"))
@@ -88,7 +133,7 @@ def test_mobile_live(
         snapshot = dict(app.state.local_ai.get_demo_snapshot(), mode="live", label=cfg.local_llm_label)
         app.state.local_ai.get_snapshot = AsyncMock(return_value=snapshot)
         server = uvicorn.Server(uvicorn.Config(
-            app, proxy_headers=False, log_level="warning", timeout_graceful_shutdown=8,
+            app, proxy_headers=False, log_level="warning", timeout_graceful_shutdown=5,
         ))
         thread = Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
         thread.start()
@@ -97,12 +142,49 @@ def test_mobile_live(
             while not server.started and thread.is_alive() and monotonic() < deadline:
                 sleep(0.02)
             assert server.started
-            assert run_browser("tests/e2e/mobile.mjs", str(port), str(width), str(height)) == 0
+            mobile_browser(port, width, height)
         finally:
-            server.should_exit = True
-            thread.join(timeout=12)
-            if thread.is_alive():
-                server.force_exit = True
-                thread.join(timeout=3)
-                pytest.fail("Mobile fixture failed to shut down gracefully")
-        sender.assert_called_once()  # Only the explicit Wake, never Enter on Close.
+            stop_server(server, thread)
+        # The card and the successful Map retry. Failed requests are intercepted.
+        assert sender.call_count == 2
+        assert sender.call_args_list[0] == sender.call_args_list[1]
+
+
+def test_viewports_share_remaining_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = Mock(return_value=10.0)
+    child = MagicMock()
+    child.__enter__.return_value = child
+    child.wait.return_value = 0
+    reader = Mock()
+    reader.is_alive.return_value = False
+
+    def start_reader(*, target, daemon):
+        reader.start.side_effect = target
+        return reader
+
+    monkeypatch.setitem(globals(), "monotonic", clock)
+    monkeypatch.setitem(globals(), "Popen", Mock(return_value=child))
+    monkeypatch.setitem(globals(), "Thread", start_reader)
+    monkeypatch.setattr(shutil, "which", lambda _: "node")
+    fixture = mobile_browser.__wrapped__()
+    run = next(fixture)
+    for now, width in zip((10, 40, 120, 189), (390, 375, 768, 320)):
+        clock.return_value = now
+        child.stdout.readline.return_value = f"passed 1234 {width} 800\n"
+        run(1234, width, 800)
+    assert reader.join.call_args_list == [call(timeout=t) for t in (180, 150, 70, 1)]
+    clock.return_value = 190
+    with pytest.raises(pytest.fail.Exception, match="budget exhausted"):
+        run(1234, 320, 800)
+    with pytest.raises(StopIteration):
+        next(fixture)
+    assert child.wait.call_args_list == [call(timeout=180), call(timeout=0)]
+
+
+def test_slow_shutdown_fails_before_forced_cleanup() -> None:
+    server, thread = Mock(force_exit=False), Mock()
+    thread.is_alive.return_value = True
+    with pytest.raises(pytest.fail.Exception, match="five seconds"):
+        stop_server(server, thread)
+    assert server.should_exit and server.force_exit
+    assert thread.join.call_args_list == [call(timeout=5), call(timeout=3)]

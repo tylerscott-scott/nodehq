@@ -17,6 +17,7 @@ const state = {
   selectedFile: null,
   screenAuto: true,
   lastTopology: null,
+  selectedNodeId: null,
 };
 
 function qs(id) { return document.getElementById(id); }
@@ -80,7 +81,11 @@ async function apiFetch(url, options) {
     }
     return res;
   } catch (error) {
-    setRequestError(path, "Connection failed. Check that NodeHQ is running and your device is connected, then reload.");
+    // A failed Wake is reported by the invoking control. A persistent connection
+    // banner for it would also displace the next tab until another Wake.
+    if (path !== "/api/fleet/wol") {
+      setRequestError(path, "Connection failed. Check that NodeHQ is running and your device is connected, then reload.");
+    }
     throw error;
   }
 }
@@ -195,7 +200,11 @@ let syncTransfersMode;
 
 function switchTab(tabName) {
   if (tabName === "local-ai" && state.localAIHidden) tabName = "connections";
-  if (tabName !== state.activeTab) document.querySelector(".deck-body").scrollTop = 0;
+  if (tabName !== state.activeTab) {
+    document.querySelector(".deck-body").scrollTop = 0;
+    clearDeckToast();
+    clearWolToast();
+  }
   state.activeTab = tabName;
   document.querySelectorAll("[data-tab]").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.tab === tabName);
@@ -852,11 +861,20 @@ function constPillText(link) {
   return ms ? "Link · " + ms : "Idle";
 }
 
-/* Lay the hub in the middle and every other device on a wide ellipse. */
-function layoutConstellation(nodes) {
+/* Use a radial layout until crowded phone maps need a vertical list of pairs. */
+function layoutConstellation(nodes, stacked) {
   const hub = nodes.find((n) => n.is_hub) || nodes[0];
   const others = nodes.filter((n) => n !== hub);
   const cx = CONST_W / 2;
+  if (stacked) {
+    // Two columns beside a shared trunk leave each caption its own row.
+    return [
+      { ...hub, x: cx, y: 40, r: 32, hub: true },
+      ...others.map((node, i) => ({
+        ...node, x: cx + (i % 2 ? 85 : -85), y: 155 + 114 * Math.floor(i / 2), r: 25, hub: false,
+      })),
+    ];
+  }
   const cy = CONST_MOBILE ? 300 : 262;
   const rx = CONST_MOBILE ? 104 : 345;
   const ry = CONST_MOBILE ? 196 : 172;
@@ -908,8 +926,12 @@ function renderTopology(data) {
   CONST_MOBILE = window.innerWidth <= 640;
   CONST_W = CONST_MOBILE ? 340 : 920;
   CONST_H = CONST_MOBILE ? (data.nodes?.length === 3 ? 390 : 600) : 540;
+  const peers = (data.nodes?.length || 0) - 1;
+  const stacked = CONST_MOBILE && peers > 6;
+  if (stacked) CONST_H = 114 + Math.ceil(peers / 2) * 114;
   svg.setAttribute("viewBox", "0 0 " + CONST_W + " " + CONST_H);
-  const placed = layoutConstellation(data.nodes || []);
+  const focusedId = svg.contains(document.activeElement) ? document.activeElement.dataset.nodeId : null;
+  const placed = layoutConstellation(data.nodes || [], stacked);
   const empty = qs("constellation-empty");
   empty.hidden = placed.length > 0;
   empty.textContent = placed.length ? "" : data.notice || "No nodes to map. Check Tailscale on the NodeHQ host.";
@@ -924,6 +946,12 @@ function renderTopology(data) {
     const a = nodeMap.get(link.from), b = nodeMap.get(link.to);
     const isDirect = link.transport === "DIRECT";
     const stroke = isDirect ? pal.direct : pal.relay;
+    if (stacked && a.hub) {
+      linesSvg += '<path d="M' + a.x + ' ' + (a.y + a.r + 40) + ' V' + b.y + ' H' + b.x +
+        '" fill="none" stroke="' + stroke + '" stroke-opacity="0.55" stroke-width="2" ' +
+        (isDirect ? "" : 'stroke-dasharray="6 4"') + "/>";
+      continue;
+    }
     // stop the line at each circle edge
     const dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy) || 1;
     const ux = dx / len, uy = dy / len;
@@ -956,13 +984,14 @@ function renderTopology(data) {
     const titleY = n.labelAbove ? n.y - r - 22 : n.y + r + 17;
     const subY = n.labelAbove ? n.y - r - 8 : n.y + r + 32;
     nodesSvg +=
-      '<g class="const-node" data-node-id="' + escapeHtml(n.id) + '">' +
+      '<g class="const-node" role="button" tabindex="0" aria-label="' + escapeHtml([n.label, n.sub].filter(Boolean).join(" ")) +
+      '" data-node-id="' + escapeHtml(n.id) + '">' +
       '<circle class="const-node-disc" cx="' + n.x + '" cy="' + n.y + '" r="' + r + '" fill="#ffffff" stroke="' + dotColor + '" stroke-width="2.5"/>' +
       '<image class="const-node-img" href="' + escapeHtml(constImageFor(n)) + '" x="' + (n.x - box / 2).toFixed(1) + '" y="' + (n.y - box / 2).toFixed(1) +
       '" width="' + box.toFixed(1) + '" height="' + box.toFixed(1) + '" preserveAspectRatio="' + (wide ? "xMidYMid slice" : "xMidYMid meet") + '" clip-path="url(#' + clipId + ')"/>' +
       '<circle class="const-node-dot" cx="' + (n.x + r * 0.7).toFixed(1) + '" cy="' + (n.y - r * 0.7).toFixed(1) + '" r="5" fill="' + dotColor + '" stroke="#ffffff" stroke-width="1.5"/>' +
       '<circle class="const-hit" cx="' + n.x + '" cy="' + n.y + '" r="' + Math.max(r, tapRadius) + '" fill="transparent"/>' +
-      '<text class="const-node-title" x="' + n.x + '" y="' + titleY + '" text-anchor="middle" fill="' + pal.nodeText + '" font-size="13" font-weight="700">' + escapeHtml(n.label) + "</text>" +
+      '<text class="const-node-title" x="' + n.x + '" y="' + titleY + '" text-anchor="middle" fill="' + pal.nodeText + '" font-size="13" font-weight="700">' + escapeHtml(n.label) + "</text> " +
       '<text class="const-node-sub" x="' + n.x + '" y="' + subY + '" text-anchor="middle" fill="' + pal.nodeSub + '" font-size="10.5">' + escapeHtml(n.sub) + "</text>" +
       "</g>";
   });
@@ -972,14 +1001,15 @@ function renderTopology(data) {
 
   // Measure every circle and label, then place each latency pill where it hits nothing.
   const obstacles = [];
-  placed.forEach((n) => obstacles.push({ kind: "circle", x: n.x, y: n.y, r: n.r + 6 }));
+  placed.forEach((n) => obstacles.push({ kind: "circle", x: n.x, y: n.y, r: Math.max(n.r + 6, tapRadius) }));
   // Move title and subtitle as a pair. Measure in viewBox units before
   // placing link pills so they also avoid the final caption positions.
   svg.querySelectorAll(".const-node").forEach((group, i) => {
     const labels = group.querySelectorAll("text");
+    const maxWidth = stacked && !placed[i].hub ? CONST_W / 2 - 14 : CONST_W - 12;
     for (const text of labels) {
-      if (text.getBBox().width > CONST_W - 12) {
-        text.setAttribute("textLength", CONST_W - 12);
+      if (text.getBBox().width > maxWidth) {
+        text.setAttribute("textLength", maxWidth);
         text.setAttribute("lengthAdjust", "spacingAndGlyphs");
       }
     }
@@ -995,7 +1025,12 @@ function renderTopology(data) {
       rect.y = title.y + offset;
       if (!clear()) rect.y = title.y - offset;
     }
-    if (!clear()) rect.y = Math.max(4, Math.min(title.y, CONST_H - h - 4));
+    if (!clear()) {
+      // Grow the canvas past all occupied rows instead of painting over one.
+      rect.y = CONST_H + 4;
+      CONST_H = Math.ceil(rect.y + h + 4);
+      svg.setAttribute("viewBox", "0 0 " + CONST_W + " " + CONST_H);
+    }
     labels.forEach(t => {
       t.setAttribute("x", x + w / 2);
       t.setAttribute("y", Number(t.getAttribute("y")) + rect.y - title.y);
@@ -1011,7 +1046,8 @@ function renderTopology(data) {
     }
     return placedPills.some((p) => constRectsOverlap(p, rc, 6));
   };
-  for (const link of links) {
+  // The links list always carries full latency details, even on a packed map.
+  for (const link of stacked ? [] : links) {
     const a = nodeMap.get(link.from), b = nodeMap.get(link.to);
     const isDirect = link.transport === "DIRECT";
     const stroke = isDirect ? pal.direct : pal.relay;
@@ -1032,15 +1068,7 @@ function renderTopology(data) {
       }
       if (best && best.t === t && Math.abs(best.off) <= 18) break;
     }
-    if (!best) {
-      // Fallback: push straight up from the midpoint until clear.
-      const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
-      for (let k = 0; k < 30 && !best; k++) {
-        const rc = { x: mx - w / 2, y: my - h / 2 - k * 8, w, h };
-        if (!hits(rc)) best = { rc, cxp: mx, cyp: my - k * 8, t: 0.5, off: 0 };
-      }
-      if (!best) best = { rc: { x: mx - w / 2, y: my - h / 2, w, h }, cxp: mx, cyp: my, t: 0.5, off: 0 };
-    }
+    if (!best) continue;
     placedPills.push(best.rc);
     const anchorX = a.x + dx * best.t, anchorY = a.y + dy * best.t;
     pillsSvg +=
@@ -1055,15 +1083,21 @@ function renderTopology(data) {
   svg.querySelector(".const-node")?.insertAdjacentHTML("beforebegin", pillsSvg);
 
   svg.querySelectorAll(".const-node").forEach((g) => {
-    g.addEventListener("click", () => {
+    const select = () => {
       clearWolToast();
-      const n = nodeMap.get(g.dataset.nodeId);
-      if (n) {
-        qs("focus-node-title").textContent = n.label;
-        qs("focus-node-sub").textContent = n.sub + " · Status: " + statusLabel(n.status);
-      }
+      clearDeckToast();
+      state.selectedNodeId = g.dataset.nodeId;
+      renderNodeSelection();
+    };
+    g.addEventListener("click", select);
+    g.addEventListener("keydown", event => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      select();
     });
+    if (g.dataset.nodeId === focusedId) g.focus({ preventScroll: true });
   });
+  renderNodeSelection();
 
   qs("constellation-links-list").innerHTML = (data.links || [])
     .map((l) => {
@@ -1089,7 +1123,10 @@ async function fetchTopology() {
 }
 
 let wolToastTimer = null;
+let wakeRequest = 0;
 function clearWolToast() {
+  wakeRequest++;
+  clearTimeout(wolToastTimer);
   const toast = qs("wol-toast");
   if (toast) { toast.classList.add("hidden"); toast.textContent = ""; }
 }
@@ -1099,6 +1136,9 @@ async function triggerWoL(deviceId = "windows-pc") {
     showDeckToast("Read-only demo");
     return;
   }
+  clearDeckToast();
+  clearWolToast();
+  const request = wakeRequest;
   try {
     const res = await apiFetch(apiUrl("/api/fleet/wol"), {
       method: "POST",
@@ -1106,6 +1146,7 @@ async function triggerWoL(deviceId = "windows-pc") {
       body: JSON.stringify({ device_id: deviceId }),
     });
     const d = await res.json().catch(() => ({}));
+    if (request !== wakeRequest) return;
     const msg = res.ok ? (d.message || "Wake packet sent") : (d.detail || "WoL failed");
     const toast = qs("wol-toast");
     if (toast) {
@@ -1117,7 +1158,7 @@ async function triggerWoL(deviceId = "windows-pc") {
     if (state.activeTab !== "constellation") showDeckToast(msg);
   } catch (e) {
     console.error(e);
-    showDeckToast("Wake-on-LAN failed. Check the connection and try again.");
+    if (request === wakeRequest) showDeckToast("Wake-on-LAN failed. Check the connection and try again.");
   }
 }
 
@@ -1298,7 +1339,9 @@ function ensureTerminalWS() {
       state.activeSession = msg.session;
       state.liveTmux = !state.demo && msg.mode === "tmux";
       updateTerminalKeys(true);
-      qs("term-active-label").textContent = msg.host + " · " + msg.session;
+      const label = qs("term-active-label");
+      label.textContent = msg.host + " · " + msg.session;
+      label.scrollTop = label.scrollHeight; // Keep the session end in view for long hostnames.
       qs("term-cwd").textContent = msg.cwd || "—";
       qs("term-mode-badge").textContent = (msg.mode || "sandbox").toUpperCase();
       if (state.liveTmux) renderTmuxPane(msg.lines || []);
@@ -1442,22 +1485,36 @@ let captureTimer;
 let nextCapture = 0;
 let captureQueued = false;
 
+function discardScreenFrame() {
+  const img = qs("screen-snapshot-img");
+  if (img.dataset.blobUrl) URL.revokeObjectURL(img.dataset.blobUrl);
+  delete img.dataset.blobUrl;
+  img.removeAttribute("src");
+  img.classList.add("hidden");
+}
+
+function showScreenStatus(title, message) {
+  discardScreenFrame();
+  const card = qs("screen-unavailable");
+  card.querySelector("strong").textContent = title;
+  card.querySelector("span").textContent = message;
+  card.classList.remove("hidden");
+}
+
+function screenUnavailable() {
+  showScreenStatus("Live Screen Sharing not connected yet",
+    "Grant macOS Screen Recording permission to NodeHQ on this Mac, then press Refresh.");
+}
+
 function setScreenEnabled(enabled) {
   state.screenEnabled = enabled;
-  const card = qs("screen-unavailable");
-  card.querySelector("strong").textContent = enabled ? "Live Screen Sharing not connected yet" : "Live screen control is disabled";
-  card.querySelector("span").textContent = enabled
-    ? "Grant macOS Screen Recording permission to NodeHQ on this Mac, then press Refresh."
-    : "Set NODEHQ_ENABLE_SCREEN_CONTROL=1 on the host and restart NodeHQ to enable snapshots and pointer input.";
-  if (!enabled) {
+  if (enabled) {
+    screenUnavailable();
+  } else {
     clearTimeout(captureTimer);
     captureQueued = false;
-    const img = qs("screen-snapshot-img");
-    if (img.dataset.blobUrl) URL.revokeObjectURL(img.dataset.blobUrl);
-    delete img.dataset.blobUrl;
-    img.removeAttribute("src");
-    img.classList.add("hidden");
-    card.classList.remove("hidden");
+    showScreenStatus("Live screen control is disabled",
+      "Set NODEHQ_ENABLE_SCREEN_CONTROL=1 on the host and restart NodeHQ to enable snapshots and pointer input.");
   }
   qs("trackpad-feedback").textContent = enabled ? "Ready" : "Disabled";
   qs("trackpad-surface").setAttribute("aria-disabled", String(!enabled));
@@ -1481,38 +1538,38 @@ async function captureFrame() {
   if (!state.screenEnabled || state.activeTab !== "screen") return;
   state.fetchingScreen = true;
   const img = qs("screen-snapshot-img");
-  const card = qs("screen-unavailable");
+  let pendingUrl;
   try {
     const res = await apiFetch("/api/screen/snapshot?demo=" + (state.demo ? "1" : "0") + "&t=" + Date.now());
     if (!state.demo) nextCapture = performance.now() + 1000;
+    if (!state.screenEnabled) return;
     if (res.status === 429) {
-      // Another client can occupy the capture slot. Keep the last good frame.
-      if (!img.dataset.blobUrl) {
-        card.querySelector("strong").textContent = "Screen capture busy";
-        card.querySelector("span").textContent = "Try Refresh again in a moment.";
-        card.classList.remove("hidden");
+      // Keep only a successfully decoded frame while another client is capturing.
+      if (!img.complete || !img.naturalWidth || img.currentSrc !== img.dataset.blobUrl) {
+        showScreenStatus("Screen capture busy", "Try Refresh again in a moment.");
       }
       return;
     }
-    const type = res.headers.get("content-type") || "";
-    if (!res.ok || !type.startsWith("image/")) {
-      img.removeAttribute("src");
-      img.classList.add("hidden");
-      if (card) card.classList.remove("hidden");
+    if (!res.ok) throw new Error("Capture failed");
+    if (!res.headers.get("content-type")?.startsWith("image/")) {
+      screenUnavailable();
       return;
     }
-    const blob = await res.blob();
+    const frame = new Image();
+    pendingUrl = URL.createObjectURL(await res.blob());
+    frame.src = pendingUrl;
+    await frame.decode();
     if (!state.screenEnabled) return;
-    if (img.dataset.blobUrl) URL.revokeObjectURL(img.dataset.blobUrl);
-    const url = URL.createObjectURL(blob);
-    img.dataset.blobUrl = url;
-    img.src = url;
+    discardScreenFrame();
+    img.dataset.blobUrl = pendingUrl;
+    img.src = pendingUrl;
+    pendingUrl = null;
     img.classList.remove("hidden");
-    if (card) card.classList.add("hidden");
-  } catch (e) {
-    img.classList.add("hidden");
-    if (card) card.classList.remove("hidden");
+    qs("screen-unavailable").classList.add("hidden");
+  } catch {
+    if (state.screenEnabled) showScreenStatus("Screen capture failed", "Check the connection and press Refresh.");
   } finally {
+    if (pendingUrl) URL.revokeObjectURL(pendingUrl);
     state.fetchingScreen = false;
     if (captureQueued) refreshScreenFrame();
   }
@@ -1581,6 +1638,12 @@ function findFleetDevice(id) {
 }
 
 let deckToastTimer = null;
+function clearDeckToast() {
+  clearTimeout(deckToastTimer);
+  qs("deck-toast").classList.add("hidden");
+  qs("deck-toast").textContent = "";
+}
+
 function showDeckToast(msg) {
   const toast = qs("deck-toast");
   if (!toast) return;
@@ -1645,29 +1708,30 @@ function toggleStar(id) {
   return idx < 0;
 }
 
+function renderNodeSelection() {
+  const id = state.selectedNodeId;
+  const device = findFleetDevice(id);
+  const nodes = state.lastTopology?.nodes || [];
+  const node = nodes.find(n => n.id === id) || (device && nodes.find(n => n.label === device.name));
+  const item = node || device;
+  const title = node?.label || device?.name || "Select a node";
+  const description = node?.sub || device?.role || device?.os || "";
+  const status = item?.status === "not_joined" ? statusLabel(item.status) : item?.status_label || statusLabel(item?.status);
+  const detail = item ? description + " · Status: " + status : "Select a node to inspect its route and actions.";
+  // A background poll should not keep announcing the same selection.
+  if (qs("focus-node-title").textContent !== title) qs("focus-node-title").textContent = title;
+  if (qs("focus-node-sub").textContent !== detail) qs("focus-node-sub").textContent = detail;
+  qs("constellation-svg").querySelectorAll(".const-node").forEach(group => {
+    const selected = group.dataset.nodeId === node?.id;
+    group.classList.toggle("const-node-focus", selected);
+    group.setAttribute("aria-pressed", String(selected));
+  });
+}
+
 function focusConstellationNode(deviceId) {
+  state.selectedNodeId = deviceId;
   switchTab("constellation");
-  const apply = () => {
-    const topo = state.lastTopology;
-    const dev = findFleetDevice(deviceId);
-    const n = topo && (topo.nodes || []).find((x) => x.id === deviceId || (dev && x.label === dev.name));
-    const d = findFleetDevice(deviceId);
-    if (n) {
-      qs("focus-node-title").textContent = n.label;
-      qs("focus-node-sub").textContent = n.sub + " · Status: " + statusLabel(n.status);
-    } else if (d) {
-      qs("focus-node-title").textContent = d.name;
-      const label = d.status === "not_joined" ? statusLabel(d.status) : d.status_label || statusLabel(d.status);
-      qs("focus-node-sub").textContent = (d.role || d.os || "") + " · Status: " + label;
-    }
-    document.querySelectorAll("#constellation-svg .const-node").forEach((g) => {
-      g.classList.toggle("const-node-focus", Boolean(n) && g.dataset.nodeId === n.id);
-    });
-    return Boolean(n) || Boolean(qs("focus-node-title"));
-  };
-  apply();
-  setTimeout(apply, 400);
-  setTimeout(apply, 1200);
+  renderNodeSelection();
 }
 
 const DEVICE_TAB_INFO = {
@@ -1763,7 +1827,7 @@ function openDeviceMenu(deviceId) {
 }
 
 function showCmdPalette(device) {
-  qs("deck-toast").classList.add("hidden");
+  clearDeckToast();
   setDeviceMenuHeader(device);
   cmdState.selectedIdx = 0;
   const input = qs("cmd-filter-input");
@@ -1773,7 +1837,10 @@ function showCmdPalette(device) {
   const touch = matchMedia("(pointer: coarse)").matches;
   input.autofocus = !touch;
   qs("cmd-close-btn").autofocus = touch;
-  qs("cmd-modal").showModal();
+  const modal = qs("cmd-modal");
+  if (!modal.open) modal.showModal();
+  // Replacing an open device list can remove the focused button.
+  (touch ? qs("cmd-close-btn") : input).focus();
   qs("cmd-list").scrollTop = 0;
 }
 
@@ -1806,12 +1873,25 @@ function renderCmdList() {
   const all = scoped ? getDeviceActions(scoped) : getQuickActions();
   cmdState.filtered = q ? all.filter((a) => (a.title + " " + a.sub + " " + a.category).toLowerCase().includes(q)) : all;
   if (cmdState.selectedIdx >= cmdState.filtered.length) cmdState.selectedIdx = Math.max(0, cmdState.filtered.length - 1);
-  qs("cmd-selection").textContent = "";
   qs("cmd-list").scrollTop = 0;
   qs("cmd-list").innerHTML = cmdState.filtered
-    .map((a, idx) => '<button type="button" class="cmd-item ' + (idx === cmdState.selectedIdx ? "selected" : "") + '" data-cmd-idx="' + idx + '"><div class="cmd-item-main"><span class="cmd-item-title">' + escapeHtml(a.title) + '</span><span class="cmd-item-sub">' + escapeHtml(a.sub) + '</span></div><span class="cmd-item-cat mono">' + escapeHtml(a.category) + "</span></button>")
+    .map((a, idx) => '<button type="button" class="cmd-item" data-cmd-idx="' + idx + '"><div class="cmd-item-main"><span class="cmd-item-title">' + escapeHtml(a.title) + '</span><span class="cmd-item-sub">' + escapeHtml(a.sub) + '</span></div><span class="cmd-item-cat mono">' + escapeHtml(a.category) + "</span></button>")
     .join("") || '<p class="cmd-empty" role="status">No matching actions</p>';
-  qs("cmd-list").querySelectorAll(".cmd-item").forEach((b) => b.addEventListener("click", () => executeCmd(Number(b.dataset.cmdIdx))));
+  qs("cmd-list").querySelectorAll(".cmd-item").forEach((button, idx) => {
+    button.addEventListener("focus", () => selectCmd(idx));
+    button.addEventListener("click", () => executeCmd(idx));
+  });
+  selectCmd(cmdState.selectedIdx);
+}
+
+function selectCmd(idx) {
+  const buttons = qs("cmd-list").querySelectorAll(".cmd-item");
+  const selected = buttons[idx];
+  cmdState.selectedIdx = idx;
+  buttons.forEach(button => button.classList.toggle("selected", button === selected));
+  qs("cmd-selection").textContent = selected
+    ? cmdState.filtered[idx].title + ", " + (idx + 1) + " of " + buttons.length : "";
+  selected?.scrollIntoView({ block: "nearest" });
 }
 
 function openCmdPalette() {
@@ -1834,21 +1914,30 @@ function handleCmdKey(e) {
       e.preventDefault();
       (e.shiftKey ? last : input).focus();
     }
-  } else if (e.key === "Enter" && e.target === input) {
-    e.preventDefault();
-    executeCmd(cmdState.selectedIdx);
+  } else if (e.key === "Enter" && (e.target === input || e.target.matches(".cmd-item"))) {
+    const idx = cmdState.selectedIdx;
+    const selected = buttons[idx];
+    if (e.repeat || !selected || (e.target !== input && e.target !== selected)) {
+      e.preventDefault();
+      return;
+    }
+    const row = selected.getBoundingClientRect();
+    const list = qs("cmd-list").getBoundingClientRect();
+    if (row.top < list.top - 1 || row.bottom > list.bottom + 1) {
+      e.preventDefault();
+      selectCmd(idx); // Reveal a manually scrolled-away action before accepting it.
+    } else if (e.target === input) {
+      e.preventDefault();
+      // Wake must be deliberately activated on its own button.
+      if (cmdState.filtered[idx].category === "WoL") selected.focus();
+      else executeCmd(idx);
+    }
   } else if (buttons.length && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
     e.preventDefault();
-    const current = Number(e.target.dataset.cmdIdx ?? cmdState.selectedIdx);
     const delta = e.key === "ArrowDown" ? 1 : -1;
-    cmdState.selectedIdx = (current + delta + buttons.length) % buttons.length;
-    const selected = buttons[cmdState.selectedIdx];
-    buttons.forEach(b => b.classList.toggle("selected", b === selected));
-    if (e.target === input) {
-      qs("cmd-selection").textContent = cmdState.filtered[cmdState.selectedIdx].title +
-        ", " + (cmdState.selectedIdx + 1) + " of " + buttons.length;
-    } else selected.focus({ preventScroll: true });
-    selected.scrollIntoView({ block: "nearest" });
+    const idx = (cmdState.selectedIdx + delta + buttons.length) % buttons.length;
+    if (e.target === input) selectCmd(idx);
+    else buttons[idx].focus();
   }
 }
 
@@ -1969,6 +2058,7 @@ async function init() {
   });
   qs("cmd-close-btn").addEventListener("click", closeCmdPalette);
   qs("cmd-modal").addEventListener("click", (e) => { if (e.target === qs("cmd-modal")) closeCmdPalette(); });
+  qs("cmd-filter-input").addEventListener("focus", () => selectCmd(cmdState.selectedIdx));
   qs("cmd-filter-input").addEventListener("input", () => { cmdState.selectedIdx = 0; renderCmdList(); });
   document.addEventListener("keydown", (e) => {
     if (qs("clipboard-editor")?.open) return;
@@ -2088,7 +2178,8 @@ async function init() {
     if (state.screenEnabled && state.screenAuto && state.activeTab === "screen") refreshScreenFrame();
   }, 3000);
   const deck = document.querySelector(".deck-body");
-  const regions = [deck, qs("term-cwd"), qs("term-output")];
+  const output = qs("term-output");
+  const regions = [deck, qs("term-cwd"), output, qs("term-active-label")];
   const updateTabStops = () => {
     for (const region of regions) {
       if (getComputedStyle(region).overflowY === "auto" && region.scrollHeight > region.clientHeight) {
@@ -2096,11 +2187,21 @@ async function init() {
       } else region.removeAttribute("tabindex");
     }
   };
-  const sizes = new ResizeObserver(updateTabStops);
+  let previousHeight = 0;
+  const sizes = new ResizeObserver(() => {
+    // A larger safe area can shrink the log after its last snapshot. Follow
+    // the last line only if the reader had not scrolled back through history.
+    const height = output.clientHeight;
+    if (height && height < previousHeight && output.scrollTop + previousHeight >= output.scrollHeight - 1) {
+      output.scrollTop = output.scrollHeight;
+    }
+    previousHeight = height;
+    updateTabStops();
+  });
   sizes.observe(deck.querySelector("main"));
   regions.forEach(region => sizes.observe(region));
   // Appending a line can create overflow without resizing the transcript.
-  new MutationObserver(updateTabStops).observe(qs("term-output"), { childList: true });
+  new MutationObserver(updateTabStops).observe(output, { childList: true });
   document.body.classList.add("dashboard-ready");
   switchTab("connections");
   if (history.state?.tab && qs("panel-" + history.state.tab)) switchTab(history.state.tab);

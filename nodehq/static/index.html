@@ -339,7 +339,7 @@
 
           <article class="glass-card constellation-card">
             <p id="constellation-empty" class="empty-state" role="status" hidden></p>
-            <svg id="constellation-svg" class="constellation-svg" viewBox="0 0 920 540" role="img" aria-label="Animated Tailnet Constellation Map"></svg>
+            <svg id="constellation-svg" class="constellation-svg" viewBox="0 0 920 540" role="group" aria-label="Tailnet Constellation Map"></svg>
           </article>
 
           <div class="two-col-grid">
@@ -347,7 +347,7 @@
               <h2 class="card-h2">Active Links &amp; Ping Sparklines</h2>
               <div class="stack-list" id="constellation-links-list"></div>
             </article>
-            <article class="glass-card" id="constellation-focus-card">
+            <article class="glass-card" id="constellation-focus-card" aria-live="polite">
               <h2 class="card-h2" id="focus-node-title">Select a node</h2>
               <p class="side-k" id="focus-node-sub">Tap any node in the constellation map to inspect its route and actions.</p>
               <div class="wol-toast mono hidden" id="wol-toast"></div>
