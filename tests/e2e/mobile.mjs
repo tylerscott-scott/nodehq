@@ -25,6 +25,9 @@ async function checkLayout(page, state) {
     const panel = document.querySelector(".tab-panel.active");
     const modal = document.querySelector("dialog[open], #cmd-modal:not(.hidden)");
     const rect = nav.getBoundingClientRect();
+    if (innerWidth === 320 && (rect.bottom > innerHeight - 20 ||
+        document.querySelector(".brand-logo").getBoundingClientRect().top < 24))
+      issues.push("controls inside simulated safe areas");
     if (rect.height < 44 || rect.top < 0 || rect.bottom > innerHeight ||
         deck.getBoundingClientRect().bottom > rect.top + 1) issues.push("navigation obscures content");
     for (const button of nav.querySelectorAll("button:not([hidden])")) {
@@ -201,6 +204,10 @@ try {
       viewport: { width, height }, hasTouch: true, isMobile: true, reducedMotion: "reduce",
       extraHTTPHeaders: { "Tailscale-User-Login": "tester" },
     });
+    if (width === 320) {
+      const cdp = await page.context().newCDPSession(page);
+      await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: { top: 24, bottom: 20 } });
+    }
     await verify(page, width);
     await page.close();
   }

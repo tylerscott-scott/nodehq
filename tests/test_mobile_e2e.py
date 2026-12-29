@@ -45,6 +45,7 @@ def test_mobile_live(settings: Settings, monkeypatch: pytest.MonkeyPatch, tmp_pa
         "Self": {"ID": "studio", "HostName": "Mac Studio", "OS": "macOS"},
         "Peer": {
             "pc": {"ID": "pc", "HostName": "Alienware PC", "Online": True, "OS": "Windows"},
+            "tablet": {"ID": "tablet", "HostName": "iPad", "OS": "iPadOS", "Online": True},
             "build": {"ID": "build", "HostName": "Shared build workstation", "OS": "Linux"},
         },
     }
