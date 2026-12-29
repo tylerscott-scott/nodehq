@@ -282,10 +282,122 @@ async function verifyLiveKeyWindow(browser, url, days, screenshot, checkWidth) {
   await page.close();
 }
 
+async function verifyFleetRefresh(browser, url) {
+  const page = await browser.newPage({
+    viewport: {width: 1440, height: 900},
+    extraHTTPHeaders: {"Tailscale-User-Login": "operator@example.test"},
+  });
+  await page.clock.install();
+  const fleet = "**/api/fleet?demo=0";
+  const device = {id: "lab", name: "Lab", status: "online", ip: "192.0.2.1"};
+  let snapshots = 0;
+  await page.route(fleet, route => route.fulfill({json: {
+    mode: "live", updated_at: 1780315200 + snapshots,
+    devices: [{...device, name: "Lab " + ++snapshots}],
+  }}));
+  let wakes = 0;
+  await page.route("**/api/fleet/wol?*", route => {
+    wakes++;
+    return route.fulfill({json: {ok: true}});
+  });
+  await page.goto(url);
+  await visibleText(page, ".hw-name", "Lab 1");
+  const poll = async () => {
+    const next = snapshots + 1;
+    await page.clock.fastForward(30000);
+    await visibleText(page, ".hw-name", "Lab " + next);
+  };
+
+  // A new wake action takes the old first slot. Keep the map selected.
+  await page.locator('[data-menu-device="lab"]').press("Enter");
+  const selected = page.locator("#cmd-list .selected .cmd-item-title");
+  assert.equal(await selected.textContent(), "View on Tailnet Constellation");
+  device.wol_eligible = true;
+  device.wol_id = "desk";
+  await poll();
+  assert.match(await page.locator("#cmd-list .cmd-item-title").first().textContent(), /^Wake Lab/);
+  assert.equal(await selected.textContent(), "View on Tailnet Constellation");
+  await page.keyboard.press("ArrowDown");
+  assert.equal(await selected.textContent(), "Copy SSH");
+  delete device.ip;
+  await poll();
+  assert.equal(await selected.count(), 0);
+  await page.keyboard.press("Enter");
+  assert.ok(await page.isVisible("#cmd-modal"));
+  await page.keyboard.press("ArrowDown");
+  assert.match(await selected.textContent(), /^Wake Lab/);
+  device.wol_id = "other";
+  await poll();
+  assert.equal(await selected.count(), 0);
+  await page.keyboard.press("Enter");
+  assert.ok(await page.isVisible("#cmd-modal"));
+  assert.equal(wakes, 0);
+  await page.keyboard.press("Escape");
+
+  // Quick Actions must also drop a revoked wake target, even with a filter active.
+  await page.click("#cmd-open-btn");
+  await page.fill("#cmd-filter-input", "wake");
+  assert.match(await selected.textContent(), /^Wake Lab/);
+  device.wol_eligible = false;
+  await poll();
+  assert.equal(await page.locator("#cmd-list .cmd-item").count(), 0);
+  device.wol_eligible = true;
+  await poll();
+  assert.equal(await selected.count(), 0);
+  await page.keyboard.press("Enter");
+  assert.ok(await page.isVisible("#cmd-modal"));
+  assert.equal(wakes, 0);
+  await page.keyboard.press("Escape");
+
+  // Only an abort can settle this request. The next manual refresh and poll must both run.
+  await page.evaluate(() => {
+    const original = window.fetch;
+    window.fetch = (url, options) => {
+      if (!String(url).startsWith("/api/fleet?")) return original(url, options);
+      window.fetch = original;
+      return new Promise((resolve, reject) => {
+        options?.signal?.addEventListener("abort", () => reject(options.signal.reason), {once: true});
+      });
+    };
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await page.clock.fastForward(11000);
+  await visibleText(page, "#connection-error", "Connection failed");
+  const next = snapshots + 1;
+  await page.click("#refresh-btn");
+  await visibleText(page, ".hw-name", "Lab " + next);
+  assert.ok(await page.isHidden("#connection-error"));
+  await poll();
+
+  // Fail an already pending poll while the native dialog owns focus.
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  await page.route(fleet, async route => {
+    await pending;
+    await route.fulfill({status: 503, json: {detail: "Fleet offline"}});
+  }, {times: 1});
+  const started = page.waitForRequest(fleet);
+  await page.clock.fastForward(30000);
+  await started;
+  const trigger = await page.locator(".hw-qr").elementHandle();
+  try {
+    await trigger.press("Enter");
+    await page.waitForSelector(".qr-sheet[open]");
+  } finally { release(); }
+  await visibleText(page, "#connection-error", "Fleet offline");
+  await page.keyboard.press("Escape");
+  await page.waitForSelector(".qr-sheet", {state: "hidden"});
+  assert.ok(await trigger.evaluate(el => el.isConnected && document.activeElement === el));
+  await poll();
+  assert.ok(await page.isHidden("#connection-error"));
+  await page.close();
+}
+
 export async function verifyLive(browser, url, screenshot, checkWidth) {
   const setup = await fetch(url);
   assert.ok(setup.ok && (await setup.text()).includes("serve --bg --https=" + new URL(url).port));
   for (const days of [7, 0]) await verifyLiveKeyWindow(browser, url, days, screenshot, checkWidth);
+  await verifyFleetRefresh(browser, url);
   for (const width of [1440, 390]) {
     const mobile = width === 390;
     const page = await browser.newPage({

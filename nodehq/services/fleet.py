@@ -10,7 +10,7 @@ from typing import Any
 
 from nodehq.devices import load_wol_allowlist, local_devices as _local_config
 from nodehq.services.device_times import device_times, tailscale_time, warning_days
-from nodehq.services.tailscale import read_status
+from nodehq.services.tailscale import read_fleet_status
 from nodehq.services.windows_telemetry import get_windows_telemetry
 
 DEVICE_DIR = "/static/devices/"
@@ -500,9 +500,13 @@ def get_fleet_status(
         assign_tiers(data["devices"], demo=True)
         return data
 
-    status = read_status()
+    status = read_fleet_status()
     if status is not None:
-        return parse_tailscale_status(status, wol_allowlist=wol_allowlist)
+        data = parse_tailscale_status(status, wol_allowlist=wol_allowlist)
+        if status.get("BackendState") == "NeedsLogin":
+            data["tailnet"] = "unavailable"
+            data["notice"] = "This host’s key expired. Sign in to Tailscale on the host to reconnect."
+        return data
 
     # Live mode never falls back to simulated demo devices.
     snapshot = datetime.now(UTC)

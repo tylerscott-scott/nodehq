@@ -147,7 +147,9 @@ Uploads accept up to **256 MiB per file** and up to 4 MiB per chunk. Each share 
 
 Connections shows a warning on the host or a peer when its key has expired or falls within the warning window, including the exact cutoff. Open the device for details. If the key has expired, sign back in to Tailscale on that device. NodeHQ only reads the status and cannot renew keys.
 
-Live Connections refreshes every 30 seconds while visible, including any open device details. Countdown and **Last seen** labels use the server's clock. Open a device to see exact dates and times in your local time zone.
+If Tailscale requires sign-in and confirms the host key expired, Connections shows the host as offline and hides cached peers until the host reconnects.
+
+Live Connections refreshes every 30 seconds while visible, including any open device details. A request times out after 10 seconds so you can refresh again. Countdown and **Last seen** labels use the server's clock. Open a device to see exact dates and times in your local time zone.
 
 Offline cards show **Last seen** even if the device recently exchanged traffic. If Tailscale supplies no usable time, the card shows **Offline**. In Demo, Workstation PC starts with four days left and the iPhone was last seen 14 minutes ago. Live settings do not affect these examples.
 

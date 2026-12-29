@@ -132,7 +132,7 @@
                 <!-- Live Local AI Sparkline Block -->
                 <div class="side-metric-block" id="side-local-ai-block">
                   <div class="side-row-head">
-                    <span class="side-peer"><span class="status-dot dot-green"></span><strong id="side-model-label">Local AI</strong></span>
+                    <span class="side-peer"><span class="status-dot dot-online"></span><strong id="side-model-label">Local AI</strong></span>
                     <span class="side-tag" id="side-local-ai-mode">—</span>
                   </div>
                   <div class="side-two-col">
@@ -154,13 +154,13 @@
                 <!-- 24h Local Economics Block -->
                 <div class="side-metric-block" id="side-local-ai-savings">
                   <div class="side-row-head">
-                    <span class="side-peer"><span class="status-dot dot-green"></span><strong>24h Local Savings</strong></span>
+                    <span class="side-peer"><span class="status-dot dot-online"></span><strong>24h Local Savings</strong></span>
                     <span class="side-tag" id="side-savings-badge">—</span>
                   </div>
                   <div class="side-two-col">
                     <div>
                       <div class="side-k">Cloud $ Saved</div>
-                      <div class="side-v mono accent-mint" id="side-saved-usd">—</div>
+                      <div class="side-v mono accent-text" id="side-saved-usd">—</div>
                     </div>
                     <div>
                       <div class="side-k">Local Tokens</div>
@@ -172,7 +172,7 @@
                 <!-- Compact Model Switcher + Throughput Test -->
                 <div class="side-controls" id="side-local-ai-controls">
                   <select id="side-model-select" disabled class="glass-select" aria-label="Active local model"></select>
-                  <button type="button" class="pill-btn pill-btn-mint" id="side-speedtest-btn">Run Throughput Test</button>
+                  <button type="button" class="pill-btn pill-btn-primary" id="side-speedtest-btn">Run Throughput Test</button>
                 </div>
                 <div class="side-speed-result mono hidden" id="side-speed-result"></div>
               </article>
@@ -190,7 +190,7 @@
 
               <!-- Compact Pill Card 2: Constellation & Quick Actions -->
               <button type="button" class="glass-card side-pill-card" id="side-constellation-card">
-                <span class="pill-icon pill-icon-mint" aria-hidden="true">⌘</span>
+                <span class="pill-icon pill-icon-accent" aria-hidden="true">⌘</span>
                 <div class="pill-card-body">
                   <strong>Tailnet Constellation</strong>
                   <span class="side-k">Live mesh map, WoL &amp; Quick Actions</span>
@@ -221,14 +221,14 @@
             <div>
               <div class="badge-row">
                 <span class="glass-badge" id="local-ai-source-badge">—</span>
-                <span class="glass-badge badge-mint" id="local-ai-status-badge">—</span>
+                <span class="glass-badge badge-active" id="local-ai-status-badge">—</span>
               </div>
               <h1 class="hero-title" id="local-ai-model-name">Local model</h1>
               <p class="hero-sub" id="local-ai-model-sub">—</p>
             </div>
             <div class="hero-actions">
               <select id="local-ai-model-select" disabled class="glass-select" aria-label="Switch local model"></select>
-              <button type="button" class="pill-btn pill-btn-mint" id="run-speedtest-btn">Run Throughput Test</button>
+              <button type="button" class="pill-btn pill-btn-primary" id="run-speedtest-btn">Run Throughput Test</button>
             </div>
           </div>
 
@@ -237,13 +237,13 @@
               <strong>Local AI server unavailable</strong>
               <p class="side-k" id="local-ai-offline-msg">Check the server at LOCAL_LLM_URL, or switch to Demo mode.</p>
             </div>
-            <button type="button" class="pill-btn pill-btn-mint" id="switch-to-demo-btn">Switch to Demo Mode</button>
+            <button type="button" class="pill-btn pill-btn-primary" id="switch-to-demo-btn">Switch to Demo Mode</button>
           </div>
 
           <div class="kpi-grid">
             <article class="glass-card kpi-card">
               <span class="side-k">Generation Speed</span>
-              <div class="kpi-num-row"><span class="kpi-num mono accent-mint" id="kpi-gen-tps">--</span><span class="side-k">tok/s</span></div>
+              <div class="kpi-num-row"><span class="kpi-num mono accent-text" id="kpi-gen-tps">--</span><span class="side-k">tok/s</span></div>
               <span class="side-k mono" id="kpi-speedup"></span>
             </article>
             <article class="glass-card kpi-card">
@@ -270,7 +270,7 @@
               <div class="card-head-row">
                 <div>
                   <span class="side-k">24H LOCAL ECONOMICS · SQLITE</span>
-                  <div class="kpi-num-row"><span class="kpi-num mono accent-mint" id="savings-usd">—</span><span class="side-k">Cloud API $ Saved</span></div>
+                  <div class="kpi-num-row"><span class="kpi-num mono accent-text" id="savings-usd">—</span><span class="side-k">Cloud API $ Saved</span></div>
                 </div>
                 <span class="glass-badge" id="savings-mode-badge">—</span>
               </div>
@@ -288,7 +288,7 @@
                   <span class="side-k">GENERATION THROUGHPUT</span>
                   <h2 class="card-h2" id="speedtest-headline">Ready to benchmark</h2>
                 </div>
-                <span class="glass-badge badge-mint" id="speedtest-badge">Idle</span>
+                <span class="glass-badge badge-active" id="speedtest-badge">Idle</span>
               </div>
               <p class="side-k mono" id="speedtest-meta">Click "Run Throughput Test" to measure peak, average, prefill &amp; speculative draft acceptance.</p>
               <div class="speed-bars" id="speedtest-bars"></div>
@@ -334,7 +334,7 @@
               <p class="hero-sub">Live peer topology, Direct vs DERP relay paths &amp; rolling ping sparklines</p>
             </div>
             <div class="hero-actions">
-              <button type="button" class="pill-btn pill-btn-mint hidden" id="wol-device-btn">Wake device (WoL)</button>
+              <button type="button" class="pill-btn pill-btn-primary hidden" id="wol-device-btn">Wake device (WoL)</button>
             </div>
           </div>
 
@@ -405,9 +405,9 @@
 
               <div class="term-target mono" id="term-active-label" role="status">No session attached</div>
               <form class="term-input-form" id="term-input-form">
-                <span class="accent-mint mono">$</span>
+                <span class="accent-text mono">$</span>
                 <input type="text" id="term-input" class="term-input mono" placeholder="Type a command (try help)" autocomplete="off" aria-label="Terminal command" />
-                <button type="submit" class="pill-btn pill-btn-mint">Run</button>
+                <button type="submit" class="pill-btn pill-btn-primary">Run</button>
               </form>
             </div>
           </div>
@@ -439,7 +439,7 @@
                   <option value="300">5 min</option>
                   <option value="3600">1 h</option>
                 </select>
-                <button type="button" class="pill-btn pill-btn-mint" id="clipboard-push-btn">Send</button>
+                <button type="button" class="pill-btn pill-btn-primary" id="clipboard-push-btn">Send</button>
               </div>
               <div id="clipboard-history" aria-label="Clipboard history" role="region"></div>
               <dialog id="clipboard-editor" aria-labelledby="clip-edit-title">
@@ -447,7 +447,7 @@
                 <textarea rows="5" class="glass-input" aria-label="Edit clip text" autocomplete="off" spellcheck="false"></textarea>
                 <div class="clip-tools">
                   <button type="button" id="clip-cancel">Cancel</button>
-                  <button type="button" id="clip-save" class="pill-btn pill-btn-mint">Save</button>
+                  <button type="button" id="clip-save" class="pill-btn pill-btn-primary">Save</button>
                 </div>
                 <div role="alert"></div>
               </dialog>
@@ -460,11 +460,11 @@
                     <h2 class="card-h2">NodeHQ Upload</h2>
                     <p class="side-k">Chunked upload with SHA-256 verification</p>
                   </div>
-                  <span class="glass-badge badge-mint" id="upload-status-badge">Ready</span>
+                  <span class="glass-badge badge-active" id="upload-status-badge">Ready</span>
                 </div>
                 <div class="inline-form">
                   <input type="file" id="nodehq-file-input" class="glass-input" aria-label="Select file to upload" />
-                  <button type="button" class="pill-btn pill-btn-mint" id="nodehq-upload-btn">Upload</button>
+                  <button type="button" class="pill-btn pill-btn-primary" id="nodehq-upload-btn">Upload</button>
                 </div>
                 <div class="thin-bar" style="margin-top:10px"><div class="thin-bar-fill" id="upload-progress-bar" style="width:0%"></div></div>
                 <p class="side-k mono" id="upload-feedback">Choose a file up to 256 MiB.</p>
@@ -477,7 +477,7 @@
                 <div class="tx-dropzone" id="transfer-dropzone" aria-describedby="transfer-dropzone-hint">
                   <svg class="tx-drop-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4m0 0-4 4m4-4 4 4M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
                   <p class="tx-drop-title" id="transfer-dropzone-hint">Drop files here</p>
-                  <button type="button" class="pill-btn pill-btn-mint" id="transfer-pick-btn">Choose files</button>
+                  <button type="button" class="pill-btn pill-btn-primary" id="transfer-pick-btn">Choose files</button>
                   <input type="file" id="transfer-file-input" class="tx-file-input" multiple aria-label="Choose files to transfer" tabindex="-1" />
                 </div>
                 <p class="tx-notice" id="transfer-notice" role="status" hidden>Read-only demo. Transfers are off.</p>
@@ -520,7 +520,7 @@
             </div>
             <div class="hero-actions">
               <button type="button" class="pill-btn" id="screen-refresh-btn">Refresh</button>
-              <button type="button" class="pill-btn pill-btn-mint" id="screen-auto-btn" aria-pressed="true">Auto: ON</button>
+              <button type="button" class="pill-btn pill-btn-primary" id="screen-auto-btn" aria-pressed="true">Auto: ON</button>
               <a class="pill-btn hidden" id="screen-vnc-link" href="#" target="_blank" rel="noopener noreferrer">Open VNC</a>
             </div>
           </div>
@@ -540,7 +540,7 @@
             <article class="glass-card trackpad-card">
               <div class="card-head-row">
                 <h2 class="card-h2">Touch Trackpad</h2>
-                <span class="glass-badge badge-mint mono" id="trackpad-feedback" role="status">Ready</span>
+                <span class="glass-badge badge-active mono" id="trackpad-feedback" role="status">Ready</span>
               </div>
               <div class="trackpad-surface" id="trackpad-surface" tabindex="0" role="application" aria-label="Touch trackpad surface">
                 <span class="trackpad-hint">Drag to move · Tap to click</span>
@@ -572,7 +572,7 @@
                 <span class="side-k">BLENDER RENDER MONITOR · READ-ONLY</span>
                 <h2 class="card-h2" id="blender-project-title">Blender Render</h2>
               </div>
-              <span class="glass-badge badge-mint" id="blender-status-badge">—</span>
+              <span class="glass-badge badge-active" id="blender-status-badge">—</span>
             </div>
             <div class="mini-three-grid mono" style="margin:12px 0">
               <div class="sub-box"><span class="side-k">Frames</span><strong id="blender-frames">—</strong></div>

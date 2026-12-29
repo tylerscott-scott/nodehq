@@ -5,6 +5,8 @@ import json
 import re
 from urllib.parse import unquote, urljoin, urlsplit
 
+from PIL import ImageColor
+
 from nodehq.main import STATIC_DIR
 from nodehq.services.fleet import ICON_FILES
 
@@ -61,6 +63,21 @@ def asset_paths():
     # User-selectable fleet icons can be returned by the API without a JS literal.
     paths.update("/static/devices/" + name for name in ICON_FILES.values())
     return paths - {None}
+
+
+def test_dashboard_color_literals_are_blue_or_neutral() -> None:
+    # Include hover states, gradients and optional device artwork that the
+    # demo screenshots don't necessarily exercise.
+    for asset in STATIC_DIR.rglob("*"):
+        if asset.suffix not in {".css", ".js", ".html", ".svg"}:
+            continue
+        source = asset.read_text(encoding="utf-8")
+        for value in re.findall(r"#(?:[\da-f]{3,4}|[\da-f]{6}|[\da-f]{8})(?![\w-])", source, re.I):
+            red, green, blue = ImageColor.getrgb(value)[:3]
+            assert red <= green <= blue, (asset.name, value)
+        for channels in re.findall(r"rgba?\(\s*(\d+),\s*(\d+),\s*(\d+)", source):
+            red, green, blue = map(int, channels)
+            assert red <= green <= blue, (asset.name, channels)
 
 
 def test_readme_targets():

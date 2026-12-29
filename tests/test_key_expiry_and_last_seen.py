@@ -1,3 +1,5 @@
+import json
+import subprocess
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -7,7 +9,7 @@ from fastapi.testclient import TestClient
 
 from nodehq.config import Settings
 from nodehq.main import create_app
-from nodehq.services import fleet
+from nodehq.services import fleet, tailscale
 
 NOW = datetime(2026, 6, 1, 12, tzinfo=UTC)
 WARN_ENV = "NODEHQ_KEY_EXPIRY_WARN_DAYS"
@@ -135,10 +137,67 @@ def test_custom_warning_window(monkeypatch: pytest.MonkeyPatch, setting: str, da
     assert device["key_expiry_warning"] is warn
 
 
+def stub_status_cli(monkeypatch: pytest.MonkeyPatch, primary: dict, app: dict | None = None) -> None:
+    def run(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
+        assert cmd[1:] == ["status", "--json"]
+        payload = app if cmd[0] == tailscale.MAC_APP_CLI else primary
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload))
+
+    monkeypatch.setattr(tailscale, "tailscale_cli", lambda: "tailscale")
+    monkeypatch.setattr(tailscale, "_executable", lambda path: app is not None)
+    monkeypatch.setattr(tailscale.subprocess, "run", run)
+
+
+@pytest.mark.parametrize("evidence", [
+    {"Expired": True},
+    {"Expired": True, "KeyExpiry": "2099-01-01T00:00:00Z"},
+    {"KeyExpiry": "2000-01-01T00:00:00Z"},
+])
+def test_cli_expired_host_is_offline_without_cached_peers(monkeypatch: pytest.MonkeyPatch, evidence: dict) -> None:
+    stub_status_cli(monkeypatch, {
+        "BackendState": "NeedsLogin",
+        "Self": {"ID": "host", "Online": True, "PublicKey": "omit-marker", **evidence},
+        "Peer": {"p": {"ID": "cached-marker", "Online": True}},
+        "MagicDNSSuffix": "old-marker.example.test",
+    })
+    assert tailscale.read_status() is None
+    data = fleet.get_fleet_status(wol_allowlist=())
+    host, = data["devices"]
+    assert host["id"] == "host" and host["is_self"]
+    assert host["status"] == "offline" and host["status_label"] == "Offline"
+    assert host["key_expired"] and host["key_expiry_warning"]
+    assert data["summary"]["offline"] == 1 and data["summary"]["online"] == 0
+    assert data["tailnet"] == "unavailable" and "expired" in data["notice"]
+    assert "marker" not in json.dumps(data)
+
+
+@pytest.mark.parametrize(("state", "host"), [
+    ("NeedsLogin", None),
+    ("NeedsLogin", {}),
+    ("NeedsLogin", {"Expired": "true", "KeyExpiry": "invalid"}),
+    ("NeedsLogin", {"KeyExpiry": "0001-01-01T00:00:00Z"}),
+    ("NeedsLogin", {"KeyExpiry": "2099-01-01T00:00:00Z"}),
+    ("Stopped", {"Expired": True}),
+])
+def test_cli_unconfirmed_expiry_stays_unavailable(
+    monkeypatch: pytest.MonkeyPatch, state: str, host: dict | None,
+) -> None:
+    stub_status_cli(monkeypatch, {"BackendState": state, "Self": host, "Peer": {"p": {"Online": True}}})
+    assert fleet.get_fleet_status(wol_allowlist=())["devices"] == []
+
+
+def test_cli_running_app_wins_over_expired_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    stub_status_cli(monkeypatch, {"BackendState": "NeedsLogin", "Self": {"Expired": True}},
+                    {"BackendState": "Running", "Self": {"ID": "active"}})
+    host, = fleet.get_fleet_status(wol_allowlist=())["devices"]
+    assert host["id"] == "active" and host["status"] == "online"
+    assert not host["key_expiry_warning"]
+
+
 def test_live_endpoint_only_returns_normalized_times(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     raw = {"Self": {"ID": "host", "KeyExpiry": "invalid-marker", "PublicKey": "omit-marker"},
            "Peer": {"p": {"ID": "p", "LastSeen": "2026-06-01T11:46:00Z", "KeyExpiry": "invalid-marker"}}}
-    monkeypatch.setattr(fleet, "read_status", lambda: raw)
+    monkeypatch.setattr(fleet, "read_fleet_status", lambda: raw)
     response = client.get("/api/fleet?demo=0")
     assert response.status_code == 200
     assert "marker" not in response.text
@@ -149,7 +208,7 @@ def test_live_endpoint_only_returns_normalized_times(client: TestClient, monkeyp
 
 @pytest.mark.parametrize("status", [None, {"Self": {"ID": "host"}}])
 def test_unjoined_lan_has_no_timestamps(monkeypatch: pytest.MonkeyPatch, status: dict | None) -> None:
-    monkeypatch.setattr(fleet, "read_status", lambda: status)
+    monkeypatch.setattr(fleet, "read_fleet_status", lambda: status)
     monkeypatch.setattr(fleet, "_local_config", lambda: {"lan_devices": [{"id": "desk"}]})
     devices = fleet.get_fleet_status(wol_allowlist=())["devices"]
     lan = next(d for d in devices if d["id"] == "desk")
@@ -164,7 +223,7 @@ def test_forced_demo_uses_only_sample_times(
     def unexpected() -> None:
         pytest.fail("Demo must not consult host status or local devices")
 
-    monkeypatch.setattr(fleet, "read_status", unexpected)
+    monkeypatch.setattr(fleet, "read_fleet_status", unexpected)
     monkeypatch.setattr(fleet, "_local_config", unexpected)
     monkeypatch.setenv(WARN_ENV, "0")
     cfg = replace(settings, demo_mode=True, hosted_demo=hosted, windows_agent_hostname="private-marker")

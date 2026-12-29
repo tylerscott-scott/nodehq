@@ -110,6 +110,41 @@ async function verifyDeviceTimes(page, openDetails = false) {
   }
 }
 
+function themeColors(theme) {
+  return theme === "glacier"
+    ? {info: "rgb(11, 79, 168)", online: "rgb(0, 102, 214)", line: "rgb(0, 102, 214)", fill: "rgb(0, 122, 255)"}
+    : {info: "rgb(120, 199, 255)", online: "rgb(64, 156, 255)", line: "rgb(169, 216, 255)", fill: "rgb(169, 216, 255)"};
+}
+
+async function verifyPalette(page, theme) {
+  const colors = themeColors(theme);
+  const actual = await page.evaluate(() => {
+    const style = selector => getComputedStyle(document.querySelector(selector));
+    // Probe the real transfer selectors without uploading files or changing the queue.
+    const state = document.createElement("span");
+    state.className = "tx-state";
+    document.querySelector("#transfers-card").append(state);
+    const transfers = ["failed", "expired"].map(value => {
+      state.dataset.state = value;
+      return getComputedStyle(state).color;
+    });
+    state.remove();
+    return {
+      mode: style("#mode-dot").backgroundColor,
+      online: style('[data-device-id="workstation"] .status-dot').backgroundColor,
+      spark: style("#side-spark-gen polyline").stroke,
+      line: style("#local-ai-chart polyline").stroke,
+      fill: style("#local-ai-chart stop").stopColor,
+      send: style("#clipboard-push-btn").backgroundColor,
+      transfers,
+    };
+  });
+  assert.deepEqual(actual, {
+    mode: colors.info, online: colors.online, spark: colors.line, line: colors.line,
+    fill: colors.fill, send: "rgb(0, 102, 214)", transfers: [colors.info, colors.info],
+  }, theme + " dashboard palette");
+}
+
 async function verifyQR(page, theme) {
   const errors = [];
   const collect = message => { if (message.type() === "error") errors.push(message.text()); };
@@ -254,8 +289,7 @@ async function verifyDemo(BASE_URL) {
   await verifyDeviceTimes(page);
   for (const theme of ["glacier", "slate", "dusk"]) {
     await page.waitForSelector("body.theme-" + theme);
-    const dot = await page.locator("#mode-dot").evaluate(el => getComputedStyle(el).backgroundColor);
-    assert.equal(dot, theme === "glacier" ? "rgb(11, 79, 168)" : "rgb(120, 199, 255)");
+    await verifyPalette(page, theme);
     const wallpaper = page.locator(".wallpaper-layer");
     if (theme === "slate") {
       assert.match(await wallpaper.evaluate(el => getComputedStyle(el).backgroundImage), /rgba\(10, 132, 255,/);
@@ -436,7 +470,7 @@ async function verifyDemo(BASE_URL) {
   } }));
   await page.click("#tab-btn-services");
   await page.waitForFunction(() => document.querySelector("#services-grid").textContent.includes("unreachable"));
-  assert.equal(await page.locator("#services-grid .badge-mint").count(), 0);
+  assert.equal(await page.locator("#services-grid .badge-active").count(), 0);
   await page.route("**/api/files/list?*", route => route.fulfill({ status: 500, json: { detail: "Directory unavailable" } }));
   await page.click("#tab-btn-files");
   await page.waitForFunction(() => document.querySelector("#connection-message").textContent.includes("Directory unavailable"));
@@ -587,13 +621,21 @@ async function verifyDemo(BASE_URL) {
   await mPage.waitForSelector("#constellation-svg .const-node");
   await assertNoHorizontalOverflow(mPage, "constellation-390x844");
   await screenshot(mPage, "v2-fleet-constellation-390x844.png");
-  await mPage.click("#mob-theme-btn");
   const idle = mPage.locator('[data-node-id="ipad"] .const-node-dot');
   const relay = mPage.locator('#constellation-svg line[stroke-dasharray="6 4"]');
-  assert.equal(await idle.evaluate(el => getComputedStyle(el).fill), "rgb(120, 199, 255)");
-  assert.equal(await relay.evaluate(el => getComputedStyle(el).stroke), "rgb(120, 199, 255)");
-  await mPage.click("#mob-theme-btn");
-  await mPage.click("#mob-theme-btn");
+  const online = mPage.locator('[data-node-id="workstation"] .const-node-dot');
+  const direct = mPage.locator("#constellation-svg > line:not([stroke-dasharray])");
+  for (const theme of ["glacier", "slate", "dusk"]) {
+    await mPage.waitForSelector("body.theme-" + theme);
+    const colors = themeColors(theme);
+    const secondary = theme === "glacier" ? "rgb(2, 132, 199)" : colors.info;
+    assert.equal(await idle.evaluate(el => getComputedStyle(el).fill), secondary);
+    assert.equal(await relay.evaluate(el => getComputedStyle(el).stroke), secondary);
+    assert.equal(await online.evaluate(el => getComputedStyle(el).fill), colors.online);
+    assert.deepEqual(await direct.evaluateAll(lines => lines.map(el => getComputedStyle(el).stroke)),
+      [colors.line, colors.line]);
+    await mPage.click("#mob-theme-btn");
+  }
 
   // Mobile Quick-Action bottom sheet
   await mPage.click("#mob-bottom-search-btn");

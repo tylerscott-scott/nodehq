@@ -109,7 +109,7 @@ function syncDemoUI() {
     [...requestErrors.values()].some(message => message.startsWith("Access denied"));
   const active = lastFleet?.tailnet && lastFleet.tailnet !== "unavailable" &&
     lastFleet.devices?.some(device => device.is_self && device.status === "online");
-  const dot = disconnected ? "dot-gray" : state.demo ? "dot-info" : active ? "dot-green" : "dot-gray";
+  const dot = disconnected ? "dot-gray" : state.demo ? "dot-info" : active ? "dot-online" : "dot-gray";
   const label = disconnected ? "Disconnected" : state.readOnly ? "Read-only demo" : state.demo ? "Demo" : "Live";
   const detail = disconnected ? "Disconnected" : state.readOnly ? "Public read-only sample fleet" : state.demo ? "Simulated tailnet" :
     active ? "Tailscale active" : "Tailscale unavailable";
@@ -125,15 +125,15 @@ function syncDemoUI() {
 function chartPalette() {
   if (document.body.classList.contains("theme-glacier")) {
     return {
-      line: "#0066D6",
-      fill: "#007AFF",
+      line: "var(--chart-line)",
+      fill: "var(--chart-fill)",
       dotStroke: "#ffffff",
       grid: "rgba(11,27,51,0.12)",
       axis: "#334155",
       waiting: "#334155",
       baseline: "#0369A1",
       baselineText: "#075985",
-      direct: "#0066D6",
+      direct: "var(--chart-line)",
       relay: "#0284C7",
       labelBg: "rgba(255,255,255,0.92)",
       labelText: "#0B1B33",
@@ -141,21 +141,21 @@ function chartPalette() {
       nodeFill: "rgba(255,255,255,0.88)",
       nodeText: "#0B1B33",
       nodeSub: "#334155",
-      online: "#10B981",
+      online: "var(--online)",
       idle: "#0284C7",
       offline: "#64748B",
     };
   }
   return {
-    line: "#6ee7b7",
-    fill: "#6ee7b7",
+    line: "var(--chart-line)",
+    fill: "var(--chart-fill)",
     dotStroke: "#0b1b33",
     grid: "rgba(255,255,255,0.12)",
     axis: "rgba(255,255,255,0.55)",
     waiting: "rgba(255,255,255,0.6)",
     baseline: "var(--info)",
     baselineText: "var(--info-text)",
-    direct: "#6ee7b7",
+    direct: "var(--chart-line)",
     relay: "var(--info)",
     labelBg: "rgba(11,27,51,0.82)",
     labelText: "#fff",
@@ -163,7 +163,7 @@ function chartPalette() {
     nodeFill: "rgba(255,255,255,0.14)",
     nodeText: "#fff",
     nodeSub: "rgba(255,255,255,0.65)",
-    online: "#4ade80",
+    online: "var(--online)",
     idle: "var(--info)",
     offline: "#9ca3af",
   };
@@ -185,7 +185,7 @@ function cycleTheme() {
   state.themeIdx = (state.themeIdx + 1) % state.themes.length;
   document.body.classList.add(state.themes[state.themeIdx]);
   if (state.lastLocalAI) {
-    renderMintSpark(qs("side-spark-gen"), state.lastLocalAI.history || []);
+    renderSparkline(qs("side-spark-gen"), state.lastLocalAI.history || []);
     const perf = state.lastLocalAI.performance || {};
     renderHistoryChart(state.lastLocalAI.history || [], perf.baseline_tps);
   }
@@ -219,7 +219,7 @@ function switchTab(tabName) {
 
 /* ---------- CONNECTIONS HOME (Apple Liquid Glass Squircle Cards) ---------- */
 function dotClassFor(status) {
-  if (status === "online") return "dot-green";
+  if (status === "online") return "dot-online";
   if (status === "idle" || status === "degraded") return "dot-info";
   return "dot-gray";
 }
@@ -496,8 +496,15 @@ function renderFleet(data, background = false) {
       renderFleet(lastFleet);
     });
   }
+  if (cmdState.open) {
+    const device = findFleetDevice(cmdState.deviceId);
+    if (cmdState.deviceId && !device) return closeCmdPalette();
+    if (device) setDeviceMenuHeader(device);
+    renderCmdList({ preserveSelection: true });
+  }
 }
 
+const FLEET_TIMEOUT_MS = 10000;
 let fleetLoading = false;
 
 function canPollFleet() {
@@ -512,9 +519,11 @@ function pollLiveFleet() {
 
 async function fetchFleet(background = false) {
   if (fleetLoading) return;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), FLEET_TIMEOUT_MS);
   fleetLoading = true;
   try {
-    const res = await apiFetch(apiUrl("/api/fleet"), { cache: "no-store" });
+    const res = await apiFetch(apiUrl("/api/fleet"), { cache: "no-store", signal: controller.signal });
     if (res.ok) {
       const data = await res.json();
       if (background && !canPollFleet()) return;
@@ -523,23 +532,15 @@ async function fetchFleet(background = false) {
       }
       syncDeviceClock(data.updated_at);
       renderFleet(data, background);
-      if (cmdState.open && cmdState.deviceId) {
-        const device = findFleetDevice(cmdState.deviceId);
-        if (device) {
-          setDeviceMenuHeader(device);
-          renderCmdList();
-        } else {
-          closeCmdPalette();
-        }
-      }
       return;
     }
   } catch {
     if (!requestErrors.has("/api/fleet")) setRequestError("/api/fleet", "Invalid fleet response. Reload to reconnect.");
   } finally {
+    clearTimeout(timeout);
     fleetLoading = false;
   }
-  if (cmdState.open && cmdState.deviceId) closeCmdPalette();
+  if (background && !canPollFleet()) return;
   renderFleet({devices: [], notice: "Fleet data unavailable."});
   qs("side-tailnet-meta").textContent = "Disconnected";
 }
@@ -549,7 +550,7 @@ function formatMetric(value, decimals = 1, unit = "") {
   return Number.isFinite(value) ? value.toFixed(decimals) + unit : "—";
 }
 
-function renderMintSpark(svgEl, points, width = 180, height = 28) {
+function renderSparkline(svgEl, points, width = 180, height = 28) {
   if (!svgEl) return;
   const vals = points.map(p => p.gen_tps ?? p).filter(Number.isFinite);
   if (vals.length < 2) { svgEl.replaceChildren(); return; }
@@ -613,10 +614,10 @@ function renderHistoryChart(history, baselineTps) {
   const lastX = toX(pts.length - 1).toFixed(1), lastY = toY(pts[pts.length - 1].gen_tps).toFixed(1);
 
   svg.innerHTML =
-    '<defs><linearGradient id="mintGrad" x1="0" y1="0" x2="0" y2="1">' +
+    '<defs><linearGradient id="historyGradient" x1="0" y1="0" x2="0" y2="1">' +
     '<stop offset="0%" stop-color="' + chartPalette().fill + '" stop-opacity="0.30"/><stop offset="100%" stop-color="' + chartPalette().fill + '" stop-opacity="0.01"/>' +
     "</linearGradient></defs>" + grid + baseLine +
-    '<polygon points="' + areaCoords + '" fill="url(#mintGrad)"/>' +
+    '<polygon points="' + areaCoords + '" fill="url(#historyGradient)"/>' +
     '<polyline fill="none" stroke="' + chartPalette().line + '" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" points="' + lineCoords.join(" ") + '"/>' +
     '<circle cx="' + lastX + '" cy="' + lastY + '" r="4.5" fill="' + chartPalette().line + '" stroke="' + chartPalette().dotStroke + '" stroke-width="2"/>';
 }
@@ -694,19 +695,19 @@ function renderLocalAI(data) {
     qs("side-saved-usd").textContent = tok.cloud_saved_usd_24h == null ? "—" : "$" + formatMetric(tok.cloud_saved_usd_24h, 2);
     qs("side-tokens-24h").textContent = tok.total_tokens_24h?.toLocaleString() ?? "—";
     qs("side-savings-badge").textContent = isDemo ? "DEMO" : "LIVE";
-    renderMintSpark(qs("side-spark-gen"), data.history || []);
+    renderSparkline(qs("side-spark-gen"), data.history || []);
   }
 
   populateModelSelects(data.models, data.reachable === false ? "" : model.name);
 
   // Full Local AI View
   qs("local-ai-source-badge").textContent = isDemo ? "DEMO" : "LIVE";
-  qs("local-ai-source-badge").className = "glass-badge " + (isDemo ? "badge-info" : "badge-mint");
-  qs("local-ai-status-badge").classList.toggle("badge-mint", Boolean(data.reachable));
+  qs("local-ai-source-badge").className = "glass-badge " + (isDemo ? "badge-info" : "badge-active");
+  qs("local-ai-status-badge").classList.toggle("badge-active", Boolean(data.reachable));
   qs("local-ai-status-badge").textContent = data.reachable ? "Healthy" : "Unreachable";
   qs("local-ai-model-name").textContent = model.name || "No active model";
   qs("local-ai-model-sub").textContent = [model.accelerator, model.quant].filter(Boolean).join(" · ") || "—";
-  qs("side-local-ai-block").querySelector(".status-dot").className = "status-dot " + (data.reachable ? "dot-green" : "dot-gray");
+  qs("side-local-ai-block").querySelector(".status-dot").className = "status-dot " + (data.reachable ? "dot-online" : "dot-gray");
   qs("local-ai-offline-banner").classList.toggle("hidden", data.reachable || isDemo);
 
   qs("kpi-gen-tps").textContent = formatMetric(perf.gen_tps);
@@ -743,7 +744,7 @@ function renderLocalAI(data) {
       const pct = s.n_ctx > 0 ? Math.min(100, (s.tokens_used / s.n_ctx) * 100) : 0;
       return (
         '<div class="list-row"><div class="card-head-row"><strong class="mono">Slot ' + escapeHtml(s.id) +
-        '</strong><span class="glass-badge ' + (s.state === "generating" ? "badge-mint" : "") + '">' + escapeHtml(s.state) + "</span></div>" +
+        '</strong><span class="glass-badge ' + (s.state === "generating" ? "badge-active" : "") + '">' + escapeHtml(s.state) + "</span></div>" +
         '<div class="side-k">' + escapeHtml(s.task) + " · " + formatMetric(s.gen_tps, 1, " tok/s") + "</div>" +
         '<div class="thin-bar"><div class="thin-bar-fill" style="width:' + pct.toFixed(1) + '%"></div></div></div>'
       );
@@ -1089,7 +1090,7 @@ function renderTopology(data) {
       const target = nodeMap.get(l.to);
       return (
         '<div class="list-row"><div class="card-head-row">' +
-        '<span><strong>' + escapeHtml(target ? target.label : l.to) + '</strong> <span class="glass-badge ' + (l.transport === "DIRECT" ? "badge-mint" : "badge-info") + '">' + escapeHtml(l.transport === "DERP" ? "Relay" + (l.relay ? " " + l.relay : "") : l.transport) + "</span></span>" +
+        '<span><strong>' + escapeHtml(target ? target.label : l.to) + '</strong> <span class="glass-badge ' + (l.transport === "DIRECT" ? "badge-active" : "badge-info") + '">' + escapeHtml(l.transport === "DERP" ? "Relay" + (l.relay ? " " + l.relay : "") : l.transport) + "</span></span>" +
         '<span class="mono">' + escapeHtml(pingText(l)) + "</span></div>" +
         '<svg width="100" height="22" viewBox="0 0 100 22"><polyline fill="none" stroke="' + chartPalette().line + '" stroke-width="1.8" points="' + pts + '"/></svg></div>'
       );
@@ -1151,7 +1152,7 @@ function renderServices(data) {
   if (qs("blender-project-title")) {
     qs("blender-project-title").textContent = b.project || "Blender Render";
     qs("blender-status-badge").textContent = (b.status || "—").toUpperCase();
-    qs("blender-status-badge").classList.toggle("badge-mint", b.status === "rendering");
+    qs("blender-status-badge").classList.toggle("badge-active", b.status === "rendering");
     qs("blender-frames").textContent = frames || "—";
     qs("blender-pct").textContent = frames ? Number(b.percent || 0).toFixed(1) + "%" : "—";
     qs("blender-eta").textContent = b.eta_human || "—";
@@ -1166,7 +1167,7 @@ function renderServices(data) {
           .join("");
         return (
           '<article class="glass-card"><div class="card-head-row"><h2 class="card-h2">' + escapeHtml(s.name) +
-          '</h2><span class="glass-badge ' + (["running", "rendering", "healthy"].includes(s.status) ? "badge-mint" : "") + '">' + escapeHtml(s.status) + "</span></div>" +
+          '</h2><span class="glass-badge ' + (["running", "rendering", "healthy"].includes(s.status) ? "badge-active" : "") + '">' + escapeHtml(s.status) + "</span></div>" +
           '<p class="side-k mono">' + escapeHtml(s.metric) + '</p><div class="chip-row">' + btns + "</div></article>"
         );
       })
@@ -1293,14 +1294,14 @@ function ensureTerminalWS() {
   ws.addEventListener("open", () => {
     if (state.ws !== ws) return;
     qs("term-ws-badge").textContent = "Connected";
-    qs("term-ws-badge").classList.add("badge-mint");
+    qs("term-ws-badge").classList.add("badge-active");
     for (const data of pendingTerminal) ws.send(data);
     pendingTerminal = [];
   });
   ws.addEventListener("close", (event) => {
     if (state.ws !== ws) return;
     qs("term-ws-badge").textContent = "Disconnected";
-    qs("term-ws-badge").classList.remove("badge-mint");
+    qs("term-ws-badge").classList.remove("badge-active");
     updateTerminalKeys(false);
     qs("term-active-label").textContent = event.reason || "Session disconnected";
     if (pendingTerminal.length) appendTermLines(["Connection closed before queued input could be sent."]);
@@ -1679,29 +1680,35 @@ function deviceTabs(d) {
   return kind === "lan" ? [] : ["files"];
 }
 
+function wakeAction(d) {
+  const target = d.wol_id || d.id;
+  return {
+    id: "wake:" + target,
+    title: "Wake " + d.name + " (Wake-on-LAN)",
+    sub: "Send allowlisted magic packet to " + d.name,
+    category: "WoL",
+    run: () => { switchTab("constellation"); triggerWoL(target); },
+  };
+}
+
 function getDeviceActions(d) {
   const items = [];
-  if (d.wol_eligible && !state.readOnly) {
-    items.push({
-      title: "Wake " + d.name + " (Wake-on-LAN)",
-      sub: "Send allowlisted magic packet to " + d.name,
-      category: "WoL",
-      run: () => { switchTab("constellation"); triggerWoL(d.wol_id || d.id); },
-    });
-  }
+  if (d.wol_eligible && !state.readOnly) items.push(wakeAction(d));
   items.push({
+    id: "map",
     title: "View on Tailnet Constellation",
     sub: "Open the map and focus " + d.name,
     category: "Map",
     run: () => focusConstellationNode(d.id),
   });
-  if (canCopySSH(d) && !matchMedia("(max-width: 640px)").matches) items.push({ title: "Copy SSH", sub: "Copy a command for this peer", category: "Copy", run: () => copySSH(d) });
+  if (canCopySSH(d) && !matchMedia("(max-width: 640px)").matches) items.push({ id: "copy-ssh", title: "Copy SSH", sub: "Copy a command for this peer", category: "Copy", run: () => copySSH(d) });
   deviceTabs(d).forEach((tab) => {
     const info = DEVICE_TAB_INFO[tab];
-    if (info) items.push({ title: info.title, sub: info.sub, category: "Open", run: () => switchTab(tab) });
+    if (info) items.push({ id: "open:" + tab, title: info.title, sub: info.sub, category: "Open", run: () => switchTab(tab) });
   });
   const addr = deviceAddress(d);
   items.push({
+    id: "copy-address",
     title: "Copy Address",
     sub: addr ? "Copy " + addr + " to the clipboard" : "No address available",
     category: "Copy",
@@ -1709,6 +1716,7 @@ function getDeviceActions(d) {
   });
   const starred = readStars().includes(d.id);
   items.push({
+    id: starred ? "unstar" : "star",
     title: (starred ? "Unstar " : "Star ") + d.name,
     sub: starred ? "Remove from starred devices" : "Pin to the top of Connections",
     category: "Star",
@@ -1763,33 +1771,30 @@ function focusCmdInput() {
 
 function getQuickActions() {
   const actions = [
-    { title: "Jump to Screen & Trackpad", sub: "Live display & touch pointer bridge", category: "View", run: () => switchTab("screen") },
-    ...(state.readOnly ? [] : [{ title: "Run Local AI Throughput Test", sub: "Benchmark active model tok/s & draft accept", category: "Local AI", run: () => { switchTab("local-ai"); runSpeedTest(); } }]),
-    { title: "Jump to Connections Home", sub: "Fleet overview & quick controls", category: "View", run: () => switchTab("connections") },
-    { title: "Jump to Live Local AI Dashboard", sub: "Generation speed and estimated 24h savings", category: "View", run: () => switchTab("local-ai") },
-    { title: "Jump to Tailnet Constellation Map", sub: "Direct vs DERP links & ping sparklines", category: "View", run: () => switchTab("constellation") },
-    ...fleetDevices().filter((d) => d.wol_eligible && !state.readOnly).map((d) => ({
-      title: "Wake " + d.name + " (Wake-on-LAN)",
-      sub: "Send allowlisted magic packet to " + d.name,
-      category: "WoL",
-      run: () => { switchTab("constellation"); triggerWoL(d.wol_id || d.id); },
-    })),
-    { title: "Jump to Files & Clipboard", sub: "SHA-256 chunked upload & clipboard sync", category: "Files", run: () => switchTab("files") },
-    { title: "Jump to Terminal & tmux", sub: "WebSocket session with touch modifier bar", category: "View", run: () => switchTab("terminal") },
-    { title: "Jump to Services", sub: "Local service health and controls", category: "View", run: () => switchTab("services") },
-    { title: "Switch Theme", sub: "Cycle Glacier, Slate and Dusk", category: "View", run: cycleTheme },
-    { title: "Refresh", sub: "Reload the Connections overview", category: "View", run: () => switchTab("connections") },
-    ...state.serverDemo ? [] : [{ title: state.demo ? "Switch to Live Mode" : "Switch to Demo Mode", sub: "Toggle simulated Demo vs live host", category: "Mode", run: () => setDemoMode(!state.demo) }],
+    { id: "screen", title: "Jump to Screen & Trackpad", sub: "Live display & touch pointer bridge", category: "View", run: () => switchTab("screen") },
+    ...(state.readOnly ? [] : [{ id: "speed-test", title: "Run Local AI Throughput Test", sub: "Benchmark active model tok/s & draft accept", category: "Local AI", run: () => { switchTab("local-ai"); runSpeedTest(); } }]),
+    { id: "connections", title: "Jump to Connections Home", sub: "Fleet overview & quick controls", category: "View", run: () => switchTab("connections") },
+    { id: "local-ai", title: "Jump to Live Local AI Dashboard", sub: "Generation speed and estimated 24h savings", category: "View", run: () => switchTab("local-ai") },
+    { id: "constellation", title: "Jump to Tailnet Constellation Map", sub: "Direct vs DERP links & ping sparklines", category: "View", run: () => switchTab("constellation") },
+    ...fleetDevices().filter((d) => d.wol_eligible && !state.readOnly).map(wakeAction),
+    { id: "files", title: "Jump to Files & Clipboard", sub: "SHA-256 chunked upload & clipboard sync", category: "Files", run: () => switchTab("files") },
+    { id: "terminal", title: "Jump to Terminal & tmux", sub: "WebSocket session with touch modifier bar", category: "View", run: () => switchTab("terminal") },
+    { id: "services", title: "Jump to Services", sub: "Local service health and controls", category: "View", run: () => switchTab("services") },
+    { id: "theme", title: "Switch Theme", sub: "Cycle Glacier, Slate and Dusk", category: "View", run: cycleTheme },
+    { id: "refresh", title: "Refresh", sub: "Reload the Connections overview", category: "View", run: () => switchTab("connections") },
+    ...state.serverDemo ? [] : [{ id: "mode", title: state.demo ? "Switch to Live Mode" : "Switch to Demo Mode", sub: "Toggle simulated Demo vs live host", category: "Mode", run: () => setDemoMode(!state.demo) }],
   ];
   return state.localAIHidden ? actions.filter((a) => !/Local AI/.test(a.title)) : actions;
 }
 
-function renderCmdList() {
+function renderCmdList({ preserveSelection = false } = {}) {
+  const selectedId = cmdState.filtered[cmdState.selectedIdx]?.id;
   const q = (qs("cmd-filter-input").value || "").trim().toLowerCase();
   const scoped = cmdState.deviceId ? findFleetDevice(cmdState.deviceId) : null;
   const all = scoped ? getDeviceActions(scoped) : getQuickActions();
   cmdState.filtered = q ? all.filter((a) => (a.title + " " + a.sub + " " + a.category).toLowerCase().includes(q)) : all;
-  if (cmdState.selectedIdx >= cmdState.filtered.length) cmdState.selectedIdx = Math.max(0, cmdState.filtered.length - 1);
+  // A removed action leaves no selection. Enter must stay inert until the user selects again.
+  if (preserveSelection) cmdState.selectedIdx = cmdState.filtered.findIndex(a => a.id === selectedId);
   const html = cmdState.filtered
     .map((a, idx) => '<button type="button" class="cmd-item ' + (idx === cmdState.selectedIdx ? "selected" : "") + '" data-cmd-idx="' + idx + '"><div class="cmd-item-main"><span class="cmd-item-title">' + escapeHtml(a.title) + '</span><span class="cmd-item-sub">' + escapeHtml(a.sub) + '</span></div><span class="cmd-item-cat mono">' + escapeHtml(a.category) + "</span></button>")
     .join("") || '<p class="cmd-empty" role="status">No matching actions</p>';
@@ -1946,7 +1951,7 @@ async function init() {
     if (!cmdState.open) return;
     if (e.key === "Escape") { e.preventDefault(); closeCmdPalette(); }
     else if (e.key === "ArrowDown" && cmdState.filtered.length) { e.preventDefault(); cmdState.selectedIdx = (cmdState.selectedIdx + 1) % cmdState.filtered.length; renderCmdList(); }
-    else if (e.key === "ArrowUp" && cmdState.filtered.length) { e.preventDefault(); cmdState.selectedIdx = (cmdState.selectedIdx - 1 + cmdState.filtered.length) % cmdState.filtered.length; renderCmdList(); }
+    else if (e.key === "ArrowUp" && cmdState.filtered.length) { e.preventDefault(); cmdState.selectedIdx = (Math.max(0, cmdState.selectedIdx) - 1 + cmdState.filtered.length) % cmdState.filtered.length; renderCmdList(); }
     else if (e.key === "Enter") { e.preventDefault(); executeCmd(cmdState.selectedIdx); }
   });
 
