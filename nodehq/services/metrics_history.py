@@ -18,6 +18,7 @@ HOST_INTERVAL = 5
 MAX_POINTS = WINDOWS["6h"] // HOST_INTERVAL
 MAX_DEVICES = 128
 MAX_SPARK_POINTS = 60
+SPARK_MAX_AGE = 30
 SPARK_FIELDS = ("cpu_percent", "memory_percent", "net_rx_bps", "net_tx_bps")
 DEMO_PROFILES = {"workstation": (0, 34, 50), "windows-pc": (17, 22, 40),
                  "mini-pc": (34, 15, 26), "iphone": (51, 18, 46), "ipad": (68, 13, 38)}
@@ -190,17 +191,16 @@ class MetricsHistory:
             if key is None and not self._awaiting_fleet:
                 # Never transfer readings from an unidentified host to a later fleet.
                 return
-            if unavailable:
-                series = self._rings.get(key)
-                if series is not None:
-                    series.latest_unavailable = max(series.latest_unavailable, point.ts)
-                return
             if key not in self._rings:
                 if len(self._rings) >= self._max_devices:
                     self._rings.popitem(last=False)
                 self._rings[key] = _Series(host=key == self._host_id)
-            self._rings[key].add(point, self._max_points)
+            series = self._rings[key]
             self._rings.move_to_end(key)
+            if unavailable:
+                series.latest_unavailable = max(series.latest_unavailable, point.ts)
+                return
+            series.add(point, self._max_points)
 
     def record_host(self, hardware: dict[str, Any]) -> None:
         """Accept both Local AI hardware and the Windows host telemetry schema."""
@@ -221,6 +221,7 @@ class MetricsHistory:
         end = self.demo_end if demo else time.time()
         for device in devices:
             device.pop("sparklines", None)
+            device.pop("sparklines_fresh_ms", None)
             device_id = device["id"]
             if device.get("status") in ("offline", "not_joined") or not valid_id(device_id):
                 continue
@@ -239,7 +240,7 @@ class MetricsHistory:
                     tail = list(series_obj.points[-points:]) if series_obj else []
                     failed_at = series_obj.latest_unavailable if series_obj else 0.0
                 tail = [p for p in tail if end - WINDOWS["15m"] <= p.ts <= end]
-            if not tail or end - tail[-1].ts >= 30 or failed_at > tail[-1].ts:
+            if not tail or end - tail[-1].ts >= SPARK_MAX_AGE or failed_at > tail[-1].ts:
                 continue
             series: dict[str, list[float | None]] = {"ts": [p.ts for p in tail]}
             for key in SPARK_FIELDS:
@@ -248,6 +249,8 @@ class MetricsHistory:
                     series[key] = values
             if len(series) > 1:
                 device["sparklines"] = series
+                if not demo:
+                    device["sparklines_fresh_ms"] = int((SPARK_MAX_AGE - max(0.0, end - tail[-1].ts)) * 1000)
 
     def read(self, device_id: str, window: str = "1h", *, demo: bool = False,
              now: float | None = None) -> dict[str, Any]:

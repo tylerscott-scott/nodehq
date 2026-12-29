@@ -16,7 +16,7 @@ import pytest
 
 from nodehq.helper import metrics
 from nodehq.main import create_app
-from nodehq.services import remote_helper, telemetry
+from nodehq.services import metrics_history, remote_helper, telemetry
 from nodehq.services.metrics_history import (
     HOST_INTERVAL, MAX_POINTS, MAX_SPARK_POINTS, MetricsHistory, Point, counter_point,
 )
@@ -139,9 +139,9 @@ async def test_dashboard_requests_rates_but_accepts_old_helpers(monkeypatch, tmp
 
 
 def test_ring_keeps_network_only_samples_and_drops_invalid_values(monkeypatch):
-    times = iter([100.0, 105.0, 110.0, 115.0])
-    monkeypatch.setattr("nodehq.services.metrics_history.time.time", lambda: next(times))
     history = MetricsHistory(max_points=2)
+    times = iter([100.0, 105.0, 110.0, 115.0])
+    monkeypatch.setattr(metrics_history, "time", SimpleNamespace(time=lambda: next(times)))
     history.record_host({"net_rx_bps": float("inf"), "net_tx_bps": -2})
     assert not history.read("host", now=115.0)["points"]
     history.record_host({"cpu_percent": 10})
@@ -194,6 +194,46 @@ def test_entirely_unavailable_sample_suppresses_sparkline():
         history.record(key, Point(now - 1, 35, 52, None, None, 1200, 220))
         history.attach_sparklines([device], 24, demo=False)
         assert device["sparklines"]["cpu_percent"][-1] == 35
+
+
+def test_initial_unavailable_measurement_suppresses_older_valid_sparkline():
+    history = MetricsHistory()
+    history.set_host_id("local")
+    now = time.time()
+    host = {"id": "local", "is_self": True, "status": "online"}
+    peer = {"id": "peer", "status": "online", "helper": {"state": "live"}}
+    for device, key in ((host, None), (peer, "peer")):
+        # An unavailable measurement arriving before any valid point must be retained.
+        history.record(key, Point(now - 5, None, None, None, None, None, None))
+        history.record(key, Point(now - 10, 30, 50, None, None, 1000, 200))
+        history.attach_sparklines([device], 24, demo=False)
+        assert "sparklines" not in device
+        assert "sparklines_fresh_ms" not in device
+        # A newer valid reading restores the sparkline.
+        history.record(key, Point(now - 1, 35, 52, None, None, 1200, 220))
+        history.attach_sparklines([device], 24, demo=False)
+        assert device["sparklines"]["cpu_percent"][-1] == 35
+        assert 0 < device["sparklines_fresh_ms"] <= 30000
+
+
+def test_host_sparklines_include_server_remaining_freshness(monkeypatch):
+    history = MetricsHistory()
+    history.set_host_id("local")
+    now = 10_000.0
+    monkeypatch.setattr(metrics_history, "time", SimpleNamespace(time=lambda: now))
+    history.record(None, Point(now - 12.0, 28, 44, None, None, None, None))
+    host = {"id": "local", "is_self": True, "status": "online"}
+    history.attach_sparklines([host], 24, demo=False)
+    assert host["sparklines"]["cpu_percent"] == [28]
+    assert host["sparklines_fresh_ms"] == 18000
+    # Once 30 seconds elapse, both sparklines and remaining freshness are omitted.
+    now = 10_018.0
+    history.attach_sparklines([host], 24, demo=False)
+    assert "sparklines" not in host and "sparklines_fresh_ms" not in host
+    # Demo sparklines remain static and omit live freshness metadata.
+    demo_host = {"id": "workstation", "is_self": True, "status": "online"}
+    history.attach_sparklines([demo_host], 24, demo=True)
+    assert "sparklines" in demo_host and "sparklines_fresh_ms" not in demo_host
 
 
 def test_cards_skip_stale_missing_offline_and_unpaired_samples():
@@ -256,10 +296,12 @@ def test_fleet_batches_host_and_helper_without_repolling(client, monkeypatch, tm
     assert token not in response.text and url not in response.text
     local, paired, other = response.json()["devices"]
     assert local["sparklines"] == {"ts": [ts2, ts3], "cpu_percent": [22, 21], "net_rx_bps": [None, 0]}
-    assert "sparklines" not in other
+    assert 0 < local["sparklines_fresh_ms"] <= 30000
+    assert "sparklines" not in other and "sparklines_fresh_ms" not in other
     assert paired["sparklines"]["memory_percent"] == [25]
     assert paired["sparklines"]["net_rx_bps"] == [1_200_000]
     assert paired["sparklines"]["net_tx_bps"] == [400]
+    assert 0 < paired["sparklines_fresh_ms"] <= 30000
     assert client.get("/api/fleet/peer/history").json()["points"][0]["net_tx_bps"] == 400
     path.write_text("{}")
     assert "sparklines" not in client.get("/api/fleet").json()["devices"][1]
@@ -336,10 +378,12 @@ def test_pairing_replacement_rotates_series_and_clears_sparklines(client, monkey
 
     path.write_text(json.dumps({"helpers": {"peer": {"url": url, "token": token_b}}}))
     before_poll = client.get("/api/fleet").json()["devices"][1]
-    assert before_poll["helper"] == {"state": "pending"}
+    assert before_poll["helper"]["state"] == "pending"
+    series_b = before_poll["helper"]["series"]
+    assert series_b and series_b != series_a and token_b not in series_b and url not in series_b
     assert "sparklines" not in before_poll
     second = client.get("/api/fleet/helpers").json()["peer"]
-    assert second["series"] and second["series"] != series_a and token_b not in second["series"]
+    assert second["series"] == series_b
     after_poll = client.get("/api/fleet").json()["devices"][1]
     assert after_poll["sparklines"]["cpu_percent"] == [77]
 

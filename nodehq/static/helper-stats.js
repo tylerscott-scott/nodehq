@@ -42,17 +42,34 @@ async function fetchSamples(signal) {
 }
 
 // Host counters don't depend on a paired peer or a configured Local AI service.
-function watchHost(card, device, signal) {
+const HOST_FRESH_MS = 30000;
+function watchHost(hostCard, signal, showHostStatus) {
+  const {element: card, device} = hostCard;
   let timer;
   signal.addEventListener("abort", () => clearTimeout(timer), {once: true});
   async function poll() {
     if (!document.hidden && card.getClientRects().length) {
+      const started = startStatsRequest();
       let point;
       try {
         point = (await fetchStats("/api/telemetry/host", signal)).data;
       } catch { /* Clear unavailable readings below. */ }
       if (signal.aborted) return;
-      renderSparklines(card, device, false, point ?? null);
+      if (point) {
+        renderSparklines(card, device, false, point);
+        if (device.sparklines?.ts?.length) {
+          rememberHost(device, started, HOST_FRESH_MS);
+        } else {
+          const previous = hostObservations.get(device.id);
+          if (previous) previous.mono = 0;
+        }
+        showHostStatus(hostCard);
+      } else {
+        const previous = hostObservations.get(device.id);
+        if (previous) previous.mono = 0;
+        clearTimeout(hostCard.expiry);
+        renderSparklines(card, device, false, null);
+      }
       for (const row of card.querySelectorAll("[data-counter]")) {
         const key = row.dataset.counter;
         const value = point?.[key + "_percent"];
@@ -147,6 +164,33 @@ function remember(device, started) {
   });
 }
 
+const hostObservations = new Map();
+function rememberHost(device, started, freshMs = device.sparklines_fresh_ms) {
+  const {id, sparklines} = device;
+  if (hostObservations.get(id)?.identity !== device.history_identity) hostObservations.delete(id);
+  const previous = hostObservations.get(id);
+  if (!device.is_self || device.helper || device.history_available === false) {
+    hostObservations.delete(id);
+    return;
+  }
+  if (!sparklines?.ts?.length) return;
+  const ts = sparklines.ts.at(-1);
+  if (previous?.sparklines === sparklines && previous.ts === ts) return; // Local redraw.
+  const repeat = previous && previous.ts === ts;
+  const older = previous && ts < previous.ts;
+  if (older) {
+    device.sparklines = previous.sparklines;
+    return;
+  }
+  const ms = Number.isFinite(freshMs) ? freshMs : 0;
+  hostObservations.set(id, {
+    identity: device.history_identity, sparklines: device.sparklines, ts,
+    order: Math.max(started.order, previous?.order ?? 0),
+    mono: Math.min(started.mono + ms, repeat ? previous.mono : Infinity),
+    wall: Math.min(started.wall + ms, repeat ? previous.wall : Infinity),
+  });
+}
+
 let activePoll;
 export function watchHelpers(grid, fleet, reloadFleet, started = startStatsRequest()) {
   activePoll?.abort();
@@ -164,12 +208,18 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
   const restored = new Set();
   if (!retryAttachment) {
     for (const id of observations.keys()) if (!devices.has(id)) observations.delete(id);
+    for (const id of hostObservations.keys()) if (!devices.has(id)) hostObservations.delete(id);
     for (const device of devices.values()) {
       const incoming = device.helper;
       remember(device, started);
       if (device.helper !== incoming) {
         restored.add(device.id);
         if (device.helper?.series !== incoming?.series) delete device.sparklines;
+      }
+      if (fleet.mode === "live" && device.is_self && !device.helper) {
+        rememberHost(device, started);
+      } else {
+        hostObservations.delete(device.id);
       }
     }
   }
@@ -179,6 +229,7 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
   bindHistory(grid, devices, fleet.mode, signal);
   const demo = fleet.mode === "demo";
   const cards = [];
+  const hostCards = [];
   for (const card of grid.querySelectorAll(".hw-card")) {
     const device = devices.get(card.dataset?.deviceId ?? card.closest("[data-device-id]")?.dataset.deviceId);
     if (!device) continue;
@@ -186,10 +237,36 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
       const block = card.querySelector(".helper-stats");
       if (block && restored.has(device.id)) block.querySelector(".helper-values").innerHTML = rows(device.helper);
       cards.push({element: card, block, device});
+    } else if (!demo && device.is_self && !device.helper) {
+      hostCards.push({element: card, device});
     } else {
       renderSparklines(card, device, demo);
-      if (!demo && device.is_self && !device.helper) watchHost(card, device, signal);
     }
+  }
+  function showHostStatus(hostCard) {
+    clearTimeout(hostCard.expiry);
+    const {element, device} = hostCard;
+    if (device.sparklines?.ts?.length) {
+      const deadline = hostObservations.get(device.id);
+      const ms = deadline ? Math.min(deadline.mono - performance.now(), deadline.wall - Date.now()) : 0;
+      if (ms > 0) {
+        hostCard.expiry = setTimeout(() => showHostStatus(hostCard), Math.ceil(ms));
+      } else {
+        if (deadline) deadline.mono = 0; // A clock correction cannot revive this sample.
+        delete device.sparklines;
+      }
+    }
+    renderSparklines(element, device, false);
+  }
+  if (hostCards.length) {
+    const refreshHostStatus = () => hostCards.forEach(showHostStatus);
+    signal.addEventListener("abort", () => {
+      for (const hostCard of hostCards) clearTimeout(hostCard.expiry);
+    }, {once: true});
+    document.addEventListener("visibilitychange", refreshHostStatus, {signal});
+    window.addEventListener("pageshow", refreshHostStatus, {signal});
+    refreshHostStatus();
+    for (const hostCard of hostCards) watchHost(hostCard, signal, showHostStatus);
   }
   // The dashboard owns the single capped retry timer for incomplete fleets.
   if (retryAttachment) return;

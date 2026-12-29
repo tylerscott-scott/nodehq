@@ -323,19 +323,23 @@ export async function verifyHelperCards(browser, url, screenshot, checkWidth) {
     const sample = {state: "live", fresh_ms: 20000, cpu_pct: 23, gpu_pct: 10, net_rx_bps: 0, net_tx_bps: null,
       ram: {used: 2 ** 30, total: 2 ** 32}, disk: {used: 2 ** 36, total: 2 ** 38}};
     // Hold host readings fixed so a new counter cannot change the layout mid-comparison.
+    let hostTs = 50000;
     await page.route("**/api/telemetry/host", route => route.fulfill({json: {
-      ts: 50000, cpu_percent: 24, memory_percent: 50, disk_percent: 60,
+      ts: ++hostTs, cpu_percent: 24, memory_percent: 50, disk_percent: 60,
     }}));
     let paired = false;
     await page.route("**/api/fleet?*", async route => {
       const response = await route.fetch();
       const fleet = await response.json();
+      const latest = ++hostTs;
       const box = {...fleet.devices[0], tier: "primary",
-        sparklines: {ts: [49990, 50000], cpu_percent: [18, 24], memory_percent: [48, 50]}};
+        sparklines: {ts: [latest - 10, latest], cpu_percent: [18, 24], memory_percent: [48, 50]},
+        sparklines_fresh_ms: 20000};
       const peer = {...box, id: "peer", is_self: false, name: "Peer", hostname: "peer", os: "linux",
         role: "Tailnet Peer", ip: "100.64.10.12", image: "/static/devices/mini-pc.png"};
       // The server says the reading is ten seconds old. The browser is 45s ahead.
       delete peer.sparklines;
+      delete peer.sparklines_fresh_ms;
       if (paired) peer.helper = {...sample, timestamp: Date.now() / 1000 - 55};
       await route.fulfill({json: {...fleet, devices: [box, peer]}});
     });

@@ -30,11 +30,12 @@ function fixture(t, {legacy = false, view = "live"} = {}) {
   const reload = t.mock.fn();
   const grid = {
     dataset: {view},
-    querySelector: selector => (view === "live" && selector === ".helper-stats" ? cards[0] : null),
+    querySelector: selector => (view === "live" && selector === ".helper-stats" ? cards.find(c => c.hasHelper) ?? null : null),
     querySelectorAll(selector) {
       if (legacy && selector.includes(":has(")) throw new SyntaxError("Unsupported selector");
       if (selector === ".hw-card") return cards;
-      if (view === "live" && (selector === ".helper-stats" || selector === ".hw-live")) return cards;
+      if (view === "live" && selector === ".helper-stats") return cards.filter(c => c.hasHelper);
+      if (view === "live" && selector === ".hw-live") return cards;
       return [];
     },
     getClientRects: () => [{}],
@@ -48,8 +49,8 @@ function fixture(t, {legacy = false, view = "live"} = {}) {
 
   function paint(devices) {
     cards.length = 0;
-    for (const {id, helper} of devices) {
-      if (!helper) continue;
+    for (const {id, helper, is_self} of devices) {
+      if (!helper && !is_self) continue;
       const messages = [];
       const status = {
         get textContent() { return messages.at(-1) || ""; },
@@ -60,8 +61,11 @@ function fixture(t, {legacy = false, view = "live"} = {}) {
       const sparklines = {innerHTML: ""};
       cards.push({
         dataset: {deviceId: id},
+        hasHelper: Boolean(helper),
         note, values, messages, sparklines,
         closest: () => ({dataset: {deviceId: id}}),
+        getClientRects: () => [{}],
+        querySelectorAll: () => [],
         querySelector(selector) {
           if (selector === ".helper-stats") return view === "live" && helper ? this : null;
           if (selector === ".helper-note") return note;
@@ -423,12 +427,13 @@ test("announce each device's outage and recovery once", async function statusTra
 });
 
 test("pairing replacement clears browser-side sparkline series", async function sparklinePairingReset(t) {
-  const {cards, render, poll} = fixture(t);
+  const {cards, render, responses, poll} = fixture(t);
   const device = {
     id: "peer", name: "Peer", status: "online",
     helper: live(20, 100, "gen-a"),
     sparklines: {ts: [100], cpu_percent: [20]},
   };
+  responses.push({peer: live(20, 100, "gen-a")});
   await render([device]);
   assert.match(cards[0].sparklines.innerHTML, /CPU <b>20%<\/b>/);
   await poll({peer: live(35, 105, "gen-a")});
@@ -442,7 +447,7 @@ test("pairing replacement clears browser-side sparkline series", async function 
 
 for (const view of ["live", "library"]) {
   test("expired sparklines stay cleared across repeats and delayed responses on " + view, async function sparklineExpiryNoRevive(t) {
-    const {cards, render, poll} = fixture(t, {view});
+    const {cards, render, responses, poll} = fixture(t, {view});
     let elapsed = 0;
     t.mock.method(Date, "now", () => 100000 + elapsed);
     t.mock.method(performance, "now", () => elapsed);
@@ -451,6 +456,7 @@ for (const view of ["live", "library"]) {
       helper: live(20, 100, "gen-a"),
       sparklines: {ts: [100], cpu_percent: [20]},
     });
+    responses.push({peer: live(20, 100, "gen-a")});
     await render([makePeer()]);
     assert.match(cards[0].sparklines.innerHTML, /CPU <b>20%<\/b>/);
     elapsed = 21000;
@@ -473,13 +479,49 @@ for (const view of ["live", "library"]) {
   });
 }
 
+for (const view of ["live", "library"]) {
+  test("unpaired host sparklines enforce request-start deadlines and sleep expiry on " + view, async function hostSparklineFreshness(t) {
+    const {cards, render} = fixture(t, {view});
+    let wall = 100000;
+    let mono = 100;
+    t.mock.method(Date, "now", () => wall);
+    t.mock.method(performance, "now", () => mono);
+    const makeHost = (ts, cpu, freshMs = 20000) => ({
+      id: "host", name: "Host", is_self: true, status: "online", history_identity: "h1",
+      sparklines: {ts: [ts], cpu_percent: [cpu]},
+      sparklines_fresh_ms: freshMs,
+    });
+    // An 80-second-delayed fleet response must not render an expired host chart.
+    const delayed = startStatsRequest();
+    wall += 80000;
+    mono += 80000;
+    await render([makeHost(100, 25, 20000)], delayed);
+    assert.equal(cards[0].sparklines.innerHTML, "");
+    // A fresh fleet response renders, then expires when visibility returns after sleep.
+    await render([makeHost(110, 30, 20000)]);
+    assert.match(cards[0].sparklines.innerHTML, /CPU <b>30%<\/b>/);
+    wall += 80000;
+    const event = view === "live" ? "visibilitychange" : "pageshow";
+    (event === "pageshow" ? window : document).dispatchEvent(new Event(event));
+    assert.equal(cards[0].sparklines.innerHTML, "");
+    // A wall-clock rollback and repeat cannot revive the expired host chart.
+    wall -= 90000;
+    await render([makeHost(110, 30, 20000)]);
+    assert.equal(cards[0].sparklines.innerHTML, "");
+    // A newer fresh reading restores the host sparkline.
+    await render([makeHost(120, 44, 20000)]);
+    assert.match(cards[0].sparklines.innerHTML, /CPU <b>44%<\/b>/);
+  });
+}
+
 test("sparklines deduplicate server-normalized timestamps and suppress unavailable reads", async function sparklineNormalizedTimestamps(t) {
-  const {cards, render, poll} = fixture(t);
+  const {cards, render, responses, poll} = fixture(t);
   const device = {
     id: "peer", name: "Peer", status: "online",
     helper: live(20, 1000, "gen-a"),
     sparklines: {ts: [1000], cpu_percent: [20]},
   };
+  responses.push({peer: live(20, 1000, "gen-a")});
   await render([device]);
   await poll({peer: live(20, 1000, "gen-a")});
   assert.deepEqual(device.sparklines.ts, [1000]);
