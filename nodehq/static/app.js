@@ -199,6 +199,7 @@ let syncTransfersMode;
 
 function switchTab(tabName) {
   if (tabName === "local-ai" && state.localAIHidden) tabName = "connections";
+  if (tabName !== "connections" && qs("history-sheet").open) qs("history-sheet").close();
   if (tabName !== state.activeTab) document.querySelector(".deck-body").scrollTop = 0;
   state.activeTab = tabName;
   document.querySelectorAll("[data-tab]").forEach((btn) => {
@@ -510,10 +511,12 @@ async function fetchFleet() {
       // A timed-out config read says nothing about removal. Keep only
       // previously displayed values for the same devices until we know.
       if (fleet.mode === "live" && fleet.helpers_pending && lastFleet?.mode === "live") {
-        const previous = new Map(lastFleet.devices.map(d => [d.id, d.helper]));
+        const previous = new Map(lastFleet.devices.map(d => [d.id, d]));
         for (const device of fleet.devices) {
-          const helper = previous.get(device.id);
-          if (helper && device.history_available !== false) device.helper = {...helper, state: "offline"};
+          const prior = previous.get(device.id);
+          if (prior?.helper && device.history_available !== false && prior.history_identity === device.history_identity) {
+            device.helper = {...prior.helper, state: "offline"};
+          }
         }
       }
       const lostDiscovery = fleet.tailnet === "unavailable" &&

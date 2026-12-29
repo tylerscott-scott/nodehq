@@ -65,11 +65,27 @@ function watchHost(card, signal) {
   poll();
 }
 
+// Polling restarts on every grid render. The open sheet belongs to the device.
+let activeHistory;
 function bindHistory(grid, devices, mode, signal) {
   for (const card of grid.querySelectorAll(".hw-live[data-device-id]")) {
     const device = devices.get(card.dataset.deviceId);
     const button = card.querySelector("[data-history]");
-    button?.addEventListener("click", () => showHistory(device, mode === "demo", signal), {signal});
+    button?.addEventListener("click", () => {
+      const controller = new AbortController();
+      activeHistory = {device, mode, controller};
+      showHistory(device, mode === "demo", controller.signal);
+      document.getElementById("history-sheet").addEventListener("close", () => {
+        if (activeHistory?.controller !== controller) return;
+        activeHistory = undefined;
+        // A retry can replace the button the native dialog would focus.
+        if (signal.aborted && !controller.signal.aborted) {
+          const card = [...grid.querySelectorAll(".hw-live[data-device-id]")]
+            .find(item => item.dataset.deviceId === device.id);
+          card?.querySelector("[data-history]")?.focus();
+        }
+      }, {once: true});
+    }, {signal});
     if (mode === "live" && device.is_self && !device.helper) watchHost(card, signal);
   }
 }
@@ -106,6 +122,7 @@ export function startStatsRequest() {
 const observations = new Map();
 function remember(device, started) {
   const {id, helper} = device;
+  if (observations.get(id)?.identity !== device.history_identity) observations.delete(id);
   const previous = observations.get(id);
   if (!helper || helper.state === "simulated") {
     observations.delete(id);
@@ -123,7 +140,7 @@ function remember(device, started) {
   }
   const ms = helper.state === "live" ? helper.fresh_ms ?? 0 : Infinity;
   observations.set(id, {
-    helper: device.helper, order: Math.max(started.order, previous?.order ?? 0),
+    identity: device.history_identity, helper: device.helper, order: Math.max(started.order, previous?.order ?? 0),
     mono: Math.min(started.mono + ms, repeat ? previous.mono : Infinity),
     wall: Math.min(started.wall + ms, repeat ? previous.wall : Infinity),
   });
@@ -133,6 +150,15 @@ let activePoll;
 export function watchHelpers(grid, fleet, reloadFleet, started = startStatsRequest()) {
   activePoll?.abort();
   const devices = new Map((fleet.devices || []).map(d => [d.id, d]));
+  if (activeHistory) {
+    const {device, mode, controller} = activeHistory;
+    const current = devices.get(device.id);
+    if (grid.dataset.view !== "live" || mode !== fleet.mode || !current || current.history_available === false ||
+        current.history_identity !== device.history_identity || current.is_self !== device.is_self ||
+        (!current.is_self && (!current.helper || current.helper.series !== device.helper?.series))) {
+      controller.abort();
+    }
+  }
   const retryAttachment = fleet.mode === "live" && fleet.helpers_unavailable;
   const restored = new Set();
   if (!retryAttachment) {

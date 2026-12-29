@@ -84,7 +84,7 @@ function fixture(t, {legacy = false} = {}) {
 
 // Run the dashboard request and rendering code without starting unrelated tabs.
 function dashboard(t) {
-  const {cards, responses, timers, grid, paint, reload} = fixture(t);
+  const {cards, responses, timers, grid, paint} = fixture(t);
   const elements = new Map([["fleet-grid", grid]]);
   document.querySelectorAll = () => [];
   document.getElementById = id => {
@@ -218,6 +218,16 @@ test("only a confirmed removal reloads paired cards", async function retryHelper
   assert.equal(reload.mock.callCount(), 1);
 });
 
+test("a stale reading cannot follow a reused card ID", async function changedIdentity(t) {
+  const {render, cards, responses} = fixture(t);
+  const started = startStatsRequest();
+  responses.push({peer: live(65, 101)});
+  await render([{id: "peer", history_identity: "old", helper: live(21, 100)}]);
+  await render([{id: "peer", history_identity: "new", helper: {state: "pending", series: "new"}}], started);
+  assert.doesNotMatch(cards[0].values.innerHTML, /65%/);
+  assert.equal(cards[0].note.textContent, "Checking helper…");
+});
+
 test("an inconclusive fleet retries without helper markup", async function retryAttachment(t) {
   const {fetchFleet, requests, timers, retry} = dashboard(t);
   const pending = fetchFleet();
@@ -236,6 +246,41 @@ test("an inconclusive fleet retries without helper markup", async function retry
   requests.shift().resolve(Response.json({mode: "demo", devices: [], helpers_unavailable: true}));
   await demo;
   assert.equal(timers.size, 0);
+});
+
+test("host History survives retries until identity or view changes", async function historyRetry(t) {
+  const {grid, render} = fixture(t);
+  const sheet = Object.assign(new EventTarget(), {
+    querySelectorAll: () => [],
+    showModal() { this.open = true; },
+    close() { this.open = false; this.dispatchEvent(new Event("close")); },
+  });
+  const plots = {replaceChildren() {}};
+  document.getElementById = id => ({"history-sheet": sheet, "history-plots": plots}[id] ?? {});
+  const button = new EventTarget();
+  button.focus = t.mock.fn();
+  const card = {dataset: {deviceId: "host"}, querySelector: () => button, getClientRects: () => []};
+  grid.querySelectorAll = selector => selector === ".hw-live[data-device-id]" ? [card] : [];
+  const host = {id: "host", name: "Host", is_self: true, history_identity: "first"};
+  const pending = {helpers_unavailable: true, helpers_pending: true};
+  await render([host], undefined, pending);
+  button.dispatchEvent(new Event("click"));
+  assert.equal(sheet.open, true);
+  await render([{...host}], undefined, pending);
+  await render([{...host}]);
+  assert.equal(sheet.open, true);
+  sheet.close();
+  assert.equal(button.focus.mock.callCount(), 1);
+  button.dispatchEvent(new Event("click"));
+  assert.equal(sheet.open, true);
+  const replacement = {...host, history_identity: "replacement"};
+  await render([replacement], undefined, pending);
+  assert.equal(sheet.open, false);
+  button.dispatchEvent(new Event("click"));
+  assert.equal(sheet.open, true);
+  grid.dataset.view = "library";
+  await render([replacement]);
+  assert.equal(sheet.open, false);
 });
 
 test("legacy stats requests clean up on success, timeout and cancellation", async function legacyDeadline(t) {

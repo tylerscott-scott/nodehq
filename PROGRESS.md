@@ -21,3 +21,9 @@ The first CC-390 review used `33952d7`. Accepted helper samples now feed history
 Rebased onto `a2f1292`. Retained the CC-382 socket checks, observation ordering and freshness deadlines. Pairing generations protect against late responses. An uncertain configuration suspends dispatch and the Live view retries. A fleet outage hides retained readings until reconciliation. Provisional host readings stay private. Charts and host counters share a timeout fallback, and the dashboard and Swift theme use blues and neutrals.
 
 Mac verification was limited to syntax and whitespace checks. The CC-382 counts above cover the base only. Next, run `REQUIRE_E2E=1 ./scripts/test.sh` on Linux, including the helper Node cases, and inspect the 390px and 1440px captures. No push, merge or deployment.
+
+### Review round 3
+
+Rebased onto `f6254d9` and kept both sets of Live regressions. Confirmed identity and pairing changes clear old readings even when discovery or configuration fails. The server checks discovery at most once every five seconds on behalf of polling tabs. Dashboard retries back off to 30 seconds. History stays open across refreshes for the same host.
+
+Only syntax, Git ancestry and whitespace checks ran on the Mac. Runtime and visual verification remain pending on Linux with `REQUIRE_E2E=1 ./scripts/test.sh`. No push or merge.

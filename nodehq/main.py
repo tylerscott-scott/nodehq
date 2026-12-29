@@ -399,6 +399,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     history = MetricsHistory()
     helpers = HelperStats(cfg.file_browser_root, STATIC_DIR, history=history)
     last_fleet_start = 0
+    discovery_retry = asyncio.Lock()
 
     @app.get("/api/fleet")
     async def api_fleet(demo: bool | None = Query(default=None)) -> dict[str, Any]:
@@ -416,6 +417,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # newer request has suspended or replaced its associations.
         if started < last_fleet_start:
             fleet["helpers_unavailable"] = True
+            for device in fleet["devices"]:
+                device.pop("_stable_id", None)
             return fleet
         last_fleet_start = started
         available = not fleet.get("fleet_unavailable") and fleet.get("tailnet") != "unavailable"
@@ -423,6 +426,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             history.suspend()
         if not await helpers.attach(fleet["devices"], discovery_available=available):
             fleet["helpers_pending"] = True
+        for device in fleet["devices"]:
+            device.pop("_stable_id", None)
         if helpers.suspended or started != last_fleet_start:
             fleet["helpers_unavailable"] = True
         if available and started == last_fleet_start:
@@ -431,10 +436,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             history.set_host_id(host_id, resume=not helpers.suspended)
         return fleet
 
+    async def retry_discovery() -> None:
+        # A different client may have suspended discovery. Existing Live tabs
+        # only poll helpers or host counters. Share one retry per five seconds.
+        if (helpers.discovery_available or discovery_retry.locked()
+                or time.monotonic_ns() - last_fleet_start < 5_000_000_000):
+            return
+        async with discovery_retry:
+            await api_fleet(demo=False)
+
     @app.get("/api/fleet/helpers")
     async def api_helpers(response: Response, demo: bool | None = Query(default=None)) -> dict[str, Any]:
         if _is_demo(demo):
             return {}
+        await retry_discovery()
         samples = await helpers.poll()
         if helpers.suspended:
             # Only a successful empty response confirms removal to Live cards.
@@ -477,10 +492,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return snapshot
 
     @app.get("/api/telemetry/host")
-    def api_host_stats(demo: bool | None = Query(default=None)) -> dict[str, Any]:
+    async def api_host_stats(demo: bool | None = Query(default=None)) -> dict[str, Any]:
         if _is_demo(demo):
             return history.read("workstation", "15m", demo=True)["points"][-1]
-        point = collect_host_stats()
+        await retry_discovery()
+        point = await asyncio.to_thread(collect_host_stats)
         history.record(None, point)
         return point._asdict()
 

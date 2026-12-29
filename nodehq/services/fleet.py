@@ -448,6 +448,9 @@ def parse_tailscale_status(
         # with a display name or an ID that the history route cannot accept.
         if not valid_id(node.get("ID")):
             device["history_available"] = False
+        else:
+            # Card URLs are lowercase. Ownership is case-sensitive.
+            device["_stable_id"] = node["ID"]
         if lan:
             device["lan_id"] = lan["id"]
             device["lan_device"] = True

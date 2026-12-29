@@ -1,5 +1,20 @@
 # Bug ledger
 
+## 2026-12-28 · CC-390 · History chart review round 3
+
+Local fixes on `cc390-stats-history-charts` rebased onto `f6254d9`.
+
+| Symptom | Cause and fix | Regression |
+| --- | --- | --- |
+| The history branch lost base discovery and request ordering fixes | Retain offline samples, pairing and socket checks, guarded errors, capped retries and the Live fixture. | `tests/test_remote_helper.py::test_discovery_loss_during_poll`, `tests/test_remote_helper.py::test_recheck_after_delayed_connect`, `tests/helper-stats.test.mjs::fleetRequestOrder`, `tests/helper-stats.test.mjs::retryFleet`, `tests/helper-stats.test.mjs::delayedPending` |
+| Pending assertions omitted the pairing series | Check that each replacement starts a fresh series and its first successful poll keeps it. | `tests/test_stats_history.py::test_helper_replay_and_identical_repair`, `tests/test_stats_history.py::test_config_uncertainty_suspends_polling_without_forgetting` |
+| Clock rollback froze the last reading | Only a fresh sample can restart a series whose previous timestamp is too far in the future. Clear the old chart when it does. | `tests/test_stats_history.py::test_clock_rollback_restarts_helper_history` |
+| Restoring credentials after removal during an outage revived old readings | Apply confirmed config changes against retained devices while dispatch stays suspended. | `tests/test_stats_history.py::test_fleet_outage_hides_and_reconciles_history` |
+| A missing peer kept its chart while config was unreadable | Reconcile confirmed fleet changes before suspending on config failure. | `tests/test_stats_history.py::test_identity_loss_while_config_unreadable` |
+| Case-only changes transferred host and peer history | Compare exact owners on the server and use opaque identifiers to distinguish reused cards. | `tests/test_stats_history.py::test_fleet_outage_hides_and_reconciles_history`, `tests/helper-stats.test.mjs::changedIdentity` |
+| Live tabs stalled after another client detected an outage | Host and helper polls share a rate-limited discovery retry. | `tests/test_stats_history.py::test_live_polls_retry_suspended_discovery` |
+| Attachment retries closed History | Separate the dialog from card polling and close it on device or view changes. | `tests/helper-stats.test.mjs::historyRetry` |
+
 ## 2026-12-28 · CC-390 · History chart review round 2
 
 Local fixes on `cc390-stats-history-charts` after rebasing onto `a2f1292`. No pull request opened.

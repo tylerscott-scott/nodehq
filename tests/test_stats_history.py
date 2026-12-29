@@ -220,7 +220,9 @@ def test_provisional_host_is_private_until_identified(client, monkeypatch, tmp_p
     assert client.get("/api/fleet/host/history").json()["points"] == []
 
 
-@pytest.mark.parametrize("recovery", ["same", "different", "rotated", "removed", "hostname"])
+@pytest.mark.parametrize("recovery", [
+    "same", "different", "case", "rotated", "removed", "hostname", "removed_during", "rotated_during",
+])
 def test_fleet_outage_hides_and_reconciles_history(client, tmp_path, monkeypatch, recovery):
     path = tmp_path / "devices.local.json"
     monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(path))
@@ -237,9 +239,10 @@ def test_fleet_outage_hides_and_reconciles_history(client, tmp_path, monkeypatch
     def readings(key):
         return client.get(f"/api/fleet/{key}/history").json()["points"]
 
-    assert client.get("/api/fleet").is_success
+    original = client.get("/api/fleet").json()["devices"]
     assert client.get("/api/telemetry/host").is_success
-    assert client.get("/api/fleet/helpers").json()["peer"]["state"] == "live"
+    live = client.get("/api/fleet/helpers").json()["peer"]
+    assert live["state"] == "live"
     host, peer = readings("box"), readings("peer")
     assert host and peer
     status = None
@@ -252,6 +255,16 @@ def test_fleet_outage_hides_and_reconciles_history(client, tmp_path, monkeypatch
     assert client.get("/api/fleet/workstation/history?demo=1").json()["points"]
     assert not readings("box")
 
+    if recovery in ("removed_during", "rotated_during"):
+        replacement = {**pair, "token": secrets.token_urlsafe(32)}
+        path.write_text("{}" if recovery == "removed_during" else json.dumps({"helpers": {"peer": replacement}}))
+        assert client.get("/api/fleet").json()["helpers_unavailable"]
+        assert client.get("/api/fleet/helpers").status_code == 503
+        path.write_text(json.dumps({"helpers": {"peer": pair}}))
+        assert client.get("/api/fleet").json()["helpers_unavailable"]
+        assert client.get("/api/fleet/helpers").status_code == 503
+        request.assert_awaited_once()
+
     # A recovered fleet with an unreadable pairing file is still inconclusive.
     status = fleet
     path.write_text("{")
@@ -262,18 +275,103 @@ def test_fleet_outage_hides_and_reconciles_history(client, tmp_path, monkeypatch
     if recovery == "different":
         fleet["Self"]["ID"] = "new-box"
         fleet["Peer"]["p"]["ID"] = "new-peer"
+    if recovery == "case":
+        fleet["Self"]["ID"] = "Box"
+        fleet["Peer"]["p"]["ID"] = "PEER"
     if recovery == "hostname":
         fleet["Peer"]["p"] = {"HostName": "peer"}
     if recovery == "rotated":
         pair["token"] = secrets.token_urlsafe(32)
     path.write_text("{}" if recovery == "removed" else json.dumps({"helpers": {"peer": pair}}))
-    assert not client.get("/api/fleet").json().get("helpers_unavailable")
-    assert readings("box") == ([] if recovery == "different" else host)
+    restored = client.get("/api/fleet").json()
+    assert not restored.get("helpers_unavailable")
+    assert readings("box") == ([] if recovery in ("different", "case") else host)
     assert readings("peer") == (peer if recovery == "same" else [])
     assert not readings("new-box") and not readings("new-peer")
     if recovery == "same":
-        assert client.get("/api/fleet/helpers").json()["peer"]["state"] == "live"
+        assert restored["devices"][0]["history_identity"] == original[0]["history_identity"]
+        current = client.get("/api/fleet/helpers").json()["peer"]
+        assert current["state"] == "live" and current["series"] == live["series"]
         assert request.await_count == 2
+    if recovery == "case":
+        for before, after in zip(original, restored["devices"], strict=True):
+            assert before["id"] == after["id"] and "_stable_id" not in after
+            assert before["history_identity"] != after["history_identity"]
+    if recovery in ("case", "removed_during", "rotated_during"):
+        pending = restored["devices"][1]["helper"]
+        assert pending["state"] == "pending" and pending["series"] != live["series"]
+        assert "cpu_pct" not in pending
+        assert client.get("/api/fleet/helpers").json()["peer"]["series"] == pending["series"]
+
+
+@pytest.mark.parametrize("replacement", [None, {"HostName": "peer"}, {"ID": "Peer"}])
+def test_identity_loss_while_config_unreadable(client, tmp_path, monkeypatch, replacement):
+    path = tmp_path / "devices.local.json"
+    monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(path))
+    config = json.dumps({"helpers": {"peer": {
+        "url": "http://127.0.0.1", "token": secrets.token_urlsafe(32)}}})
+    path.write_text(config)
+    fleet = {"Self": {"ID": "box"}, "Peer": {"p": {"ID": "peer"}}}
+    monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: fleet)
+    request = AsyncMock(return_value=counters())
+    monkeypatch.setattr(remote_helper.HelperStats, "_request", request)
+    assert client.get("/api/fleet").is_success
+    previous = client.get("/api/fleet/helpers").json()["peer"]
+    assert client.get("/api/fleet/peer/history").json()["points"]
+    path.write_text("{")
+    fleet["Peer"] = {"p": replacement} if replacement else {}
+    incomplete = client.get("/api/fleet").json()
+    assert incomplete["helpers_pending"]
+    if replacement and "ID" not in replacement:
+        assert incomplete["devices"][1]["history_available"] is False
+    assert client.get("/api/fleet/peer/history").json()["points"] == []
+    fleet["Peer"] = {"p": {"ID": "peer"}}
+    path.write_text(config)
+    pending = client.get("/api/fleet").json()["devices"][1]["helper"]
+    assert pending["state"] == "pending" and pending["series"] != previous["series"]
+    assert not client.get("/api/fleet/peer/history").json()["points"]
+    request.assert_awaited_once()
+
+
+@pytest.mark.parametrize("host_only", [False, True])
+def test_live_polls_retry_suspended_discovery(client, tmp_path, monkeypatch, host_only):
+    path = tmp_path / "devices.local.json"
+    monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(path))
+    path.write_text("{}" if host_only else json.dumps({"helpers": {"box": {
+        "url": "http://127.0.0.1", "token": secrets.token_urlsafe(32)}}}))
+    fleet = {"Self": {"ID": "box"}}
+    lookups = []
+    status = fleet
+    now = 0
+
+    def discover():
+        lookups.append(now)
+        return status
+
+    monkeypatch.setattr("nodehq.main.time", SimpleNamespace(monotonic_ns=lambda: now * 10**9, time=time.time))
+    monkeypatch.setattr("nodehq.services.fleet.read_status", discover)
+    monkeypatch.setattr(telemetry.metrics, "collect", counters)
+    monkeypatch.setattr(remote_helper.HelperStats, "_request", AsyncMock(side_effect=lambda *args: counters()))
+    poll = "/api/telemetry/host" if host_only else "/api/fleet/helpers"
+    assert client.get("/api/fleet").is_success
+    assert client.get(poll).is_success
+    now = 1
+    status = None
+    assert client.get("/api/fleet").json()["fleet_unavailable"]
+    for now in (2, 6, 7):
+        assert client.get(poll).status_code == (200 if host_only else 503)
+        assert not client.get("/api/fleet/box/history").json()["points"]
+    assert lookups == [0, 1, 6]
+    now = 11
+    status = fleet
+    assert client.get(poll + "?demo=1").is_success
+    assert lookups == [0, 1, 6]
+    current = client.get(poll)
+    assert current.is_success
+    if not host_only:
+        assert current.json()["box"]["state"] == "live"
+    assert client.get("/api/fleet/box/history").json()["points"]
+    assert lookups == [0, 1, 6, 11]
 
 
 def test_config_outage_and_removal_have_distinct_responses(client, tmp_path, monkeypatch):
@@ -399,12 +497,40 @@ async def test_helper_replay_and_identical_repair(monkeypatch, tmp_path):
 
     monkeypatch.setattr(helpers, "_request", repair_in_flight)
     helpers.next_poll = 0
-    assert await helpers.poll() == {"peer": {"state": "pending"}}
+    pending = (await helpers.poll())["peer"]
+    assert pending == {"state": "pending", "series": devices[0]["helper"]["series"]}
+    assert pending["series"] and pending["series"] != observation["series"]
     assert not history.read("peer")["points"]
     monkeypatch.setattr(helpers, "_request", AsyncMock(return_value=first))
     current = (await helpers.poll())["peer"]
-    assert current["cpu_pct"] == 20 and current["series"] != observation["series"]
+    assert current["state"] == "live" and current["cpu_pct"] == 20 and current["series"] == pending["series"]
     assert len(history.read("peer")["points"]) == 1
+
+
+@pytest.mark.anyio
+async def test_clock_rollback_restarts_helper_history(monkeypatch, tmp_path):
+    monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(tmp_path / "absent.json"))
+    history = MetricsHistory()
+    helpers = remote_helper.HelperStats(history=history)
+    pair = remote_helper.pairing({"url": "http://127.0.0.1", "token": secrets.token_urlsafe(32)})
+    monkeypatch.setattr(helpers, "_config", lambda: {"peer": pair})
+    await helpers.attach([{"id": "peer", "hostname": "box"}])
+    now = 4600
+    monkeypatch.setattr(remote_helper, "time", SimpleNamespace(time=lambda: now, monotonic=time.monotonic))
+
+    async def poll(ts, cpu):
+        helpers.next_poll = 0
+        monkeypatch.setattr(helpers, "_request", AsyncMock(return_value={"timestamp": ts, "cpu_pct": cpu}))
+        return (await helpers.poll())["peer"]
+
+    original = await poll(4600, 20)
+    now = 1000
+    assert (await poll(900, 30))["series"] == original["series"]
+    current = await poll(1000, 80)
+    assert current["state"] == "live" and current["series"] != original["series"]
+    assert current["cpu_pct"] == (await poll(999, 10))["cpu_pct"] == 80
+    # The future sample must not reappear when the old wall time is reached.
+    assert [p["cpu_percent"] for p in history.read("peer", "6h", now=4600)["points"]] == [80]
 
 
 @pytest.mark.anyio
@@ -490,7 +616,8 @@ async def test_config_uncertainty_suspends_polling_without_forgetting(monkeypatc
     request = AsyncMock(return_value=sample)
     monkeypatch.setattr(helpers, "_request", request)
     await helpers.attach(devices)
-    assert (await helpers.poll())["peer"]["state"] == "live"
+    previous = (await helpers.poll())["peer"]
+    assert previous["state"] == "live"
     before = history.read("peer")["points"]
     assert len(before) == 1
 
@@ -524,7 +651,12 @@ async def test_config_uncertainty_suspends_polling_without_forgetting(monkeypatc
     else:
         assert history.read("peer")["points"] == []
         if recovery == "rotated":
-            assert devices[0]["helper"] == {"state": "pending"}
+            pending = devices[0]["helper"]
+            assert pending["state"] == "pending" and "timestamp" not in pending
+            assert pending["series"] and pending["series"] != previous["series"]
+            request.return_value = counters()
+            current = (await helpers.poll())["peer"]
+            assert current["state"] == "live" and current["series"] == pending["series"]
         else:
             assert await helpers.poll() == {}
 

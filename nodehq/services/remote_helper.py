@@ -196,8 +196,8 @@ class HelperStats:
     def __init__(self, shared_root: Path | None = None, static_root: Path | None = None,
                  *, history: MetricsHistory | None = None) -> None:
         self.history = history
-        self._fleet_roles: dict[str, str] = {}
-        self._history_roles: dict[str, str] = {}
+        self._identities: dict[str, tuple[str, str]] = {}
+        self._history_ids: dict[str, str] = {}
         self.public_roots = [root for root in (shared_root, static_root) if root is not None]
         self.names: dict[str, tuple[str, ...]] = {}
         self.targets: dict[str, Pair | None] = {}
@@ -301,16 +301,31 @@ class HelperStats:
             self.discovery_available = True
         self._offline_samples = {}
         self.names = unique_names
-        # A hostname fallback or a LAN placeholder may reuse the exact string
-        # of a former stable ID. It cannot inherit the old device's series.
-        self._fleet_roles = {
-            d["id"]: "host" if d.get("is_self") else "lan" if d.get("status") == "not_joined" else "peer"
-            for d in devices if d.get("history_available", True) and d["id"] in unique_names
-        }
+        # A complete inventory is authoritative even if config is unreadable.
+        # Never transfer readings between devices sharing a lowercase card ID.
+        identities = {}
+        for device in devices:
+            key = device["id"]
+            if key not in unique_names or not device.get("history_available", True):
+                device["history_available"] = False
+                continue
+            role = "host" if device.get("is_self") else "lan" if device.get("status") == "not_joined" else "peer"
+            identities[key] = (role, device.get("_stable_id", key))
+        for key in self._identities.keys() | self.targets.keys():
+            if key not in unique_names or self._identities.get(key) != identities.get(key):
+                self._forget(key)
+                self.targets.pop(key, None)
+                self._history_ids.pop(key, None)
+        self._identities = identities
         self._apply(entries)
         for device in devices:
-            if not self.suspended and device["id"] in self.targets:
-                device["helper"] = self.snapshot(device["id"])
+            key = device["id"]
+            if key in identities:
+                if key not in self._history_ids:
+                    self._history_ids[key] = uuid4().hex
+                device["history_identity"] = self._history_ids[key]
+            if not self.suspended and key in self.targets:
+                device["helper"] = self.snapshot(key)
             else:
                 device.pop("helper", None)
 
@@ -410,12 +425,11 @@ class HelperStats:
             return
 
         targets = self._resolve(self.names, entries)
-        if not self.suspended and targets == self.targets and self._history_roles == self._fleet_roles:
+        if not self.suspended and targets == self.targets:
             return
         self.suspended = not self.discovery_available
         for key, pair in self.targets.items():
-            if (key not in targets or targets[key] != pair
-                    or self._history_roles.get(key) != self._fleet_roles.get(key)):
+            if key not in targets or targets[key] != pair:
                 self._forget(key)
         # Re-adding the same URL and credentials still starts a new pairing.
         for key in targets:
@@ -423,7 +437,6 @@ class HelperStats:
                 self.samples[key] = {"state": "pending", "series": uuid4().hex}
             if not self.suspended:
                 self._pair_generations.setdefault(key, object())
-        self._history_roles = self._fleet_roles
         self.targets = targets
         self.next_poll = 0
 
@@ -523,8 +536,10 @@ class HelperStats:
                     sample = {**previous, "state": "offline"}
                 if self._pair_generations.get(key) is generation and self.samples.get(key) is previous:
                     self.samples[key] = sample
-                    if (self.history is not None and key in self._history_roles
+                    if (self.history is not None and key in self._identities
                             and sample["state"] == "live" and sample["timestamp"] != previous.get("timestamp")):
+                        if sample["series"] != previous["series"]:
+                            self.history.forget(key)
                         self.history.record(key, counter_point(sample))
 
         initial = self.targets
