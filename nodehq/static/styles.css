@@ -1407,8 +1407,11 @@ body.theme-glacier .cmd-device-meta { color: #0F284B; }
     grid-row: 1;
     height: clamp(248px, calc(100dvh - 272px - env(safe-area-inset-bottom) - env(safe-area-inset-top)), 400px);
     min-height: 0;
+    overflow-y: auto;
   }
-  .term-output { min-height: 0; }
+  /* Long host paths must not squeeze the command line out of the card. */
+  #term-cwd { max-height: 3lh; overflow-y: auto; }
+  .term-output { min-height: 3lh; }
   .term-main > :not(.term-output) { flex-shrink: 0; }
   .deck-toast { bottom: calc(136px + env(safe-area-inset-bottom, 0px)); }
   .mobile-bottom-nav {
@@ -1473,6 +1476,13 @@ body.theme-glacier .cmd-device-meta { color: #0F284B; }
   body.theme-glacier .glass-card:not(#clipboard-sheet) {
     background: linear-gradient(145deg, rgba(248, 252, 255, .78), rgba(225, 240, 255, .68));
   }
+}
+
+@media (max-width: 768px) and (max-height: 620px) {
+  .term-main .term-bar > :first-child { display: none; } /* Repeats the heading */
+  .term-main .term-bar, .term-input-form, .mod-bar { padding-block: 4px; }
+  .term-main .term-target { margin-block: 4px; }
+  .term-output { padding-block: 6px; }
 }
 
 @media (min-width: 641px) and (max-width: 768px) {
