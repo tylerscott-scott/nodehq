@@ -1,8 +1,6 @@
-/* Keep the map legible across wallpapers, with controls in their own row. */
+/* Preserve the shared frosted-glass surface; place controls in their own row. */
 #panel-constellation .constellation-card {
   min-width: 0;
-  background: linear-gradient(155deg, rgba(255, 255, 255, .94), rgba(228, 241, 255, .88));
-  color: #163a63;
 }
 .map-overlays {
   display: flex;
@@ -19,7 +17,7 @@
   backdrop-filter: blur(16px);
 }
 .map-overlays label { position: relative; flex: none; cursor: pointer; }
-.map-overlays input { position: absolute; inset: 0; margin: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
+.map-overlays input { position: absolute; z-index: 1; inset: 0; margin: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
 .map-overlays span {
   display: grid;
   place-items: center;
@@ -42,10 +40,16 @@
 .const-node[data-latency="medium"] { --label-ink: #425b76; --label-surface: #f4f8fc; --label-edge: #a8bed4; }
 .const-node[data-latency="high"] { --label-ink: #0b2d59; --label-surface: #d6e7fb; --label-edge: #0b4a99; }
 .const-node[data-latency="high"] .map-label-bg { stroke-width: 1.6; }
-.map-label-bg { fill: var(--label-surface); fill-opacity: .96; stroke: var(--label-edge); }
+.map-label-bg { fill: var(--label-surface); fill-opacity: .9; stroke: var(--label-edge); }
 .const-node-title {
+  font: 700 13px var(--font-sans);
+}
+.const-node-sub {
+  font: 400 10.5px var(--font-sans);
+}
+.map-label-value {
   fill: var(--label-ink);
-  font: 600 13px var(--font-sans);
+  font: 500 11px var(--font-sans);
   font-variant-numeric: tabular-nums;
 }
 .const-node:focus-visible .const-node-disc, .const-node-focus .const-node-disc { stroke: #0055b6; stroke-width: 4; }
@@ -70,5 +74,5 @@
 @media (forced-colors: active) {
   .map-overlays input:checked + span { outline: 2px solid Highlight; outline-offset: -4px; }
   .map-label-bg { fill: Canvas; stroke: CanvasText; }
-  .const-node-title { fill: CanvasText; }
+  .const-node-title, .const-node-sub, .map-label-value { fill: CanvasText; }
 }

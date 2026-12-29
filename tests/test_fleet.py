@@ -312,7 +312,7 @@ def test_demo_mini_pc_transport_is_consistent_between_fleet_and_topology(client:
     assert mini_link["transport"] == "DERP"
     assert mini_link["relay"] == "nyc"
     assert mini_card["status_label"] == "DERP nyc"
-    assert mini_node["sub"] == "DERP nyc"
+    assert mini_node["sub"] == "Linux Build Server"
 
 
 def test_unmatched_lan_placeholder_allocates_unique_id_and_keeps_wol_id(monkeypatch, settings) -> None:

@@ -116,15 +116,17 @@ export function layoutConstellation(nodes, mobile) {
   const columns = mobile ? 2 : 4;
   const rows = Math.ceil(count / columns);
   const grid = mobile || count > 8;
-  const height = grid ? 240 + rows * 110 : 540;
+  const spacing = 126;
+  const edge = 92;
+  const height = grid ? 250 + rows * spacing : 540;
   const cx = width / 2;
   const aboveRows = Math.ceil(rows / 2);
   const belowRows = rows - aboveRows;
   const cy = !grid ? 262
     : rows === 0 ? Math.round(height / 2)
     : belowRows > 0
-      ? Math.round((88 + (aboveRows - 1) * 110 + (height - 88 - (belowRows - 1) * 110)) / 2)
-      : Math.min(height - 96, 88 + (aboveRows - 1) * 110 + 138);
+      ? Math.round((edge + (aboveRows - 1) * spacing + (height - edge - (belowRows - 1) * spacing)) / 2)
+      : Math.min(height - 96, edge + (aboveRows - 1) * spacing + 138);
   const placed = [{ ...hub, x: cx, y: cy, r: mobile ? 32 : 36, hub: true }];
   others.forEach((node, i) => {
     let x, y;
@@ -133,7 +135,7 @@ export function layoutConstellation(nodes, mobile) {
       const above = row < aboveRows;
       const inRow = Math.min(columns, count - row * columns);
       x = (i % columns + 0.5) * width / inRow;
-      y = above ? 88 + row * 110 : height - 88 - (rows - row - 1) * 110;
+      y = above ? edge + row * spacing : height - edge - (rows - row - 1) * spacing;
     } else {
       const angle = -Math.PI / 2 + (2 * Math.PI * i) / count + (count > 1 ? Math.PI / count : 0);
       x = cx + 345 * Math.cos(angle);
@@ -382,50 +384,98 @@ export function routeLink(a, b, placed, bounds, pad = 6) {
   };
 }
 
-// Read widths together before writing backgrounds. The link layout reserves
-// the whole pill, including padding, even when the label is close to an edge.
+// Keep the device name and its subtitle in every mode. The selected overlay
+// is an additional, smaller line beneath them.
 export function drawMapLabels(svg, nodeMap, mode, width) {
   const nowMs = Date.now();
+  const light = !document.body || document.body.classList.contains("theme-glacier");
   const labels = [];
+  const makeText = (group, cls, value) => {
+    const text = document.createElementNS(svgNS, "text");
+    text.setAttribute("class", cls);
+    text.setAttribute("text-anchor", "middle");
+    text.textContent = value;
+    group.append(text);
+    return text;
+  };
   for (const group of svg.querySelectorAll(".const-node")) {
     const node = nodeMap.get(group.dataset.nodeId);
-    const value = mapLabel(node, mode, nowMs);
-    const description = [node.label, value].filter(Boolean).join(", ");
+    const value = mode === "host" ? "" : mapLabel(node, mode, nowMs);
+    const name = String(node.label || mapLabel(node, "host", nowMs) || node.id || "");
+    const sub = node.sub == null ? "" : String(node.sub);
+    const description = [name, sub, value].filter(Boolean).join(", ");
     group.setAttribute("aria-label", description);
     const title = document.createElementNS(svgNS, "title");
     title.textContent = description;
     group.prepend(title);
-    if (!value) continue;
-    const text = document.createElementNS(svgNS, "text");
-    text.setAttribute("class", "const-node-title");
-    text.setAttribute("text-anchor", "middle");
-    text.textContent = value;
-    group.append(text);
-    labels.push({ node, text });
+    const entries = [{ text: makeText(group, "const-node-title", name), kind: "name" }];
+    if (sub) entries.push({ text: makeText(group, "const-node-sub", sub), kind: "sub" });
+    if (value) entries.push({ text: makeText(group, "map-label-value", value), kind: "value" });
+    entries[0].text.setAttribute("fill", light ? "#0B1B33" : "#fff");
+    if (sub) entries[1].text.setAttribute("fill", light ? "#334155" : "#e2e8f0");
+    labels.push({ node, group, entries });
   }
-  const sizes = labels.map(({ text }) => text.getComputedTextLength());
-  return labels.map(({ node, text }, i) => {
-    const maxWidth = width <= 340 ? 160 : 184;
-    const w = Math.min(maxWidth, Math.ceil(sizes[i]) + 20);
-    const x = Math.max(5, Math.min(node.x - w / 2, width - w - 5));
-    const y = node.labelAbove ? node.y - node.r - 34 : node.y + node.r + 8;
-    const rect = document.createElementNS(svgNS, "rect");
-    rect.setAttribute("class", "map-label-bg");
-    for (const [key, val] of Object.entries({ x, y, width: w, height: 26, rx: 13 })) {
-      rect.setAttribute(key, val);
-    }
-    if (mode === "latency") text.parentNode.dataset.latency = latencyBand(freshLatencyMs(node, nowMs));
-    text.before(rect);
-    text.setAttribute("x", x + w / 2);
-    text.setAttribute("y", y + 17);
-    if (sizes[i] > w - 16) {
-      if (mode === "host") {
-        const chars = Math.max(1, Math.floor([...text.textContent].length * (w - 28) / sizes[i]));
-        text.textContent = [...text.textContent].slice(0, chars).join("") + "…";
+  // Read all widths before positioning labels or adding backgrounds.
+  for (const { entries } of labels) {
+    for (const e of entries) {
+      e.size = e.text.getComputedTextLength();
+      if (!e.size && e.text.textContent) {
+        e.size = [...e.text.textContent].length * (e.kind === "name" ? 7.5 : 6.2);
       }
-      text.setAttribute("textLength", w - 16);
-      text.setAttribute("lengthAdjust", "spacingAndGlyphs");
     }
-    return { kind: "rect", x, y, w, h: 26 };
+  }
+  return labels.map(({ node, group, entries }) => {
+    const maxWidth = width <= 340 ? 160 : 184;
+    const natural = entries.map(e => Math.ceil(e.size) + (e.kind === "value" ? 16 : 8));
+    const w = Math.min(maxWidth, Math.max(...natural));
+    const x = Math.max(5, Math.min(node.x - w / 2, width - w - 5));
+    const center = x + w / 2;
+    const hasSub = entries.some(e => e.kind === "sub");
+    const hasValue = entries.some(e => e.kind === "value");
+
+    // Build downwards from the name baseline, then place the whole block.
+    const subOffset = node.labelAbove && !hasValue ? 14 : 15;
+    const valueOffset = (hasSub ? subOffset : 0) + 5;
+    const bottomOffset = hasValue ? valueOffset + 17
+      : hasSub ? subOffset + (node.labelAbove ? 8 : 4) : 4;
+    const titleY = node.labelAbove
+      ? node.y - node.r - bottomOffset - (hasValue ? 5 : 0)
+      : node.y + node.r + 17;
+    const top = titleY - 14;
+
+    for (const e of entries) {
+      e.text.setAttribute("x", center);
+      if (e.kind === "name") e.text.setAttribute("y", titleY);
+      if (e.kind === "sub") e.text.setAttribute("y", titleY + subOffset);
+      if (e.kind === "value") {
+        const vw = Math.min(maxWidth, Math.ceil(e.size) + 16);
+        const rect = document.createElementNS(svgNS, "rect");
+        rect.setAttribute("class", "map-label-bg");
+        for (const [key, val] of Object.entries({
+          x: center - vw / 2, y: titleY + valueOffset, width: vw, height: 17, rx: 8.5,
+        })) rect.setAttribute(key, val);
+        e.text.before(rect);
+        e.text.setAttribute("y", titleY + valueOffset + 12.5);
+        if (mode === "latency") group.dataset.latency = latencyBand(freshLatencyMs(node, nowMs));
+      }
+      const available = maxWidth - (e.kind === "value" ? 12 : 8);
+      if (e.size > available) {
+        if (e.kind !== "value") {
+          const chars = [...e.text.textContent];
+          let count = Math.max(1, Math.floor(chars.length * available / e.size) - 1);
+          e.text.textContent = chars.slice(0, count).join("") + "…";
+          let measured = e.text.getComputedTextLength();
+          while (measured > available && count > 1) {
+            count--;
+            e.text.textContent = chars.slice(0, count).join("") + "…";
+            measured = e.text.getComputedTextLength();
+          }
+        } else {
+          e.text.setAttribute("textLength", available);
+          e.text.setAttribute("lengthAdjust", "spacingAndGlyphs");
+        }
+      }
+    }
+    return { kind: "rect", x, y: top, w, h: titleY + bottomOffset - top };
   });
 }

@@ -216,7 +216,7 @@ function switchTab(tabName) {
 /* ---------- CONNECTIONS HOME (Apple Liquid Glass Squircle Cards) ---------- */
 function dotClassFor(status) {
   if (status === "online") return "dot-green";
-  if (status === "idle" || status === "degraded") return "dot-amber";
+  if (["idle", "degraded", "stalled", "warning"].includes(status)) return "dot-amber";
   return "dot-gray";
 }
 
@@ -917,7 +917,7 @@ function pingText(link) {
 
 function constPillText(link) {
   const fresh = freshLatencyMs(link);
-  const ms = fresh != null ? fresh + "ms" : "";
+  const ms = fresh != null ? Math.round(fresh) + "ms" : "";
   if (link.transport === "DIRECT") return ms ? "Direct · " + ms : "Direct";
   if (link.transport === "DERP") return ms ? "Relay · " + ms : "Relay";
   return ms ? "Link · " + ms : "Idle";
@@ -947,10 +947,15 @@ function renderTopology(data) {
   svg.classList.toggle("hidden", !placed.length);
   qs("constellation-focus-card").hidden = !placed.length;
   const nodeMap = new Map(placed.map((n) => [n.id, n]));
+  const light = document.body.classList.contains("theme-glacier");
   const pal = {
-    direct: "#0066d6", relay: "#526e90", unlinked: "#7a94b2",
-    online: "#007aff", idle: "#507399", offline: "#8295ab",
-    labelBg: "#fff", labelText: "#173e69",
+    direct: "#0066D6", relay: light ? "#0284C7" : "#7dd3fc",
+    unlinked: light ? "rgba(11,27,51,0.35)" : "rgba(255,255,255,0.35)",
+    online: light ? "#10B981" : "#4ade80",
+    idle: light ? "#a65a00" : "#fbbf24",
+    offline: light ? "#64748B" : "#9ca3af",
+    labelBg: light ? "rgba(255,255,255,0.92)" : "rgba(15,35,65,0.94)",
+    labelText: light ? "#0B1B33" : "#fff",
   };
 
   let linesSvg = "";
@@ -964,7 +969,7 @@ function renderTopology(data) {
     const route = routeLink(a, b, placed, bounds);
     linkRoutes.set(link, route);
     linesSvg +=
-      '<path class="const-link" data-link-from="' + escapeHtml(link.from) + '" data-link-to="' + escapeHtml(link.to) +
+      '<path class="const-link" mask="url(#const-label-mask)" data-link-from="' + escapeHtml(link.from) + '" data-link-to="' + escapeHtml(link.to) +
       '" d="' + route.d + '" fill="none" stroke="' + stroke + '" stroke-opacity="0.55" stroke-width="2"' +
       (isDirect ? "" : ' stroke-dasharray="6 4"') + "/>";
   }
@@ -972,7 +977,7 @@ function renderTopology(data) {
   const alienLinked = alien && links.some((l) => l.to === alien.id || l.from === alien.id);
   if (hub && alien && alien !== hub && !alienLinked) {
     const alienRoute = routeLink(hub, alien, placed, bounds);
-    linesSvg += '<path class="const-link const-link-unlinked" data-link-from="' + escapeHtml(hub.id) +
+    linesSvg += '<path class="const-link const-link-unlinked" mask="url(#const-label-mask)" data-link-from="' + escapeHtml(hub.id) +
       '" data-link-to="' + escapeHtml(alien.id) + '" d="' + alienRoute.d + '" fill="none" stroke="' +
       pal.unlinked + '" stroke-dasharray="4 6" stroke-width="1.5"/>';
   }
@@ -980,7 +985,8 @@ function renderTopology(data) {
   let defs = "<defs>";
   let nodesSvg = "";
   placed.forEach((n, i) => {
-    const dotColor = n.status === "online" ? pal.online : n.status === "idle" ? pal.idle : pal.offline;
+    const dotColor = n.status === "online" ? pal.online
+      : ["idle", "degraded", "stalled", "warning"].includes(n.status) ? pal.idle : pal.offline;
     const r = n.r;
     const clipId = "const-clip-" + i;
     const inner = (r - 3) * 1.5; // square that fits inside the clipped circle with padding
@@ -1000,6 +1006,21 @@ function renderTopology(data) {
   svg.innerHTML = defs + linesSvg + nodesSvg;
 
   const obstacles = drawMapLabels(svg, nodeMap, state.mapOverlay, width);
+  // Hide connector segments underneath device names and addresses.
+  const mask = document.createElementNS("http://www.w3.org/2000/svg", "mask");
+  for (const [k, v] of Object.entries({
+    id: "const-label-mask", maskUnits: "userSpaceOnUse", x: 0, y: 0, width, height,
+  })) mask.setAttribute(k, String(v));
+  const maskRect = (x, y, w, h, fill) => {
+    const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+    for (const [k, v] of Object.entries({ x, y, width: w, height: h, rx: 4, fill })) {
+      rect.setAttribute(k, String(v));
+    }
+    mask.append(rect);
+  };
+  maskRect(0, 0, width, height, "white");
+  for (const o of obstacles) maskRect(o.x, o.y, o.w, o.h, "black");
+  svg.querySelector("defs").append(mask);
   placed.forEach((n) => obstacles.push({ kind: "circle", x: n.x, y: n.y, r: n.r + 6 }));
   const placedPills = [];
   const svgNS = "http://www.w3.org/2000/svg";
@@ -1016,7 +1037,7 @@ function renderTopology(data) {
     }
     return placedPills.some((p) => constRectsOverlap(p, rc, 6));
   };
-  for (const link of state.mapOverlay === "host" ? links : []) {
+  for (const link of links) {
     const route = linkRoutes.get(link);
     const isDirect = link.transport === "DIRECT";
     const stroke = isDirect ? pal.direct : pal.relay;
@@ -1043,6 +1064,19 @@ function renderTopology(data) {
       for (let k = 0; k < 30 && !best; k++) {
         const rc = { x: anchor.x - w / 2, y: anchor.y - h / 2 - k * 8, w, h };
         if (!hits(rc)) best = { rc, cxp: anchor.x, cyp: anchor.y - k * 8, t: 0.5, off: 0, anchor };
+      }
+      // Search the remaining map before giving up on a crowded connection label.
+      if (!best) {
+        let distance = Infinity;
+        for (let y = 4; y + h <= height - 4; y += 8) {
+          for (let x = 4; x + w <= width - 4; x += 8) {
+            const rc = { x, y, w, h };
+            const d = Math.hypot(x + w / 2 - anchor.x, y + h / 2 - anchor.y);
+            if (d >= distance || hits(rc)) continue;
+            distance = d;
+            best = { rc, cxp: x + w / 2, cyp: y + h / 2, t: 0.5, off: Math.max(d, 21), anchor };
+          }
+        }
       }
       if (!best) continue;
     }

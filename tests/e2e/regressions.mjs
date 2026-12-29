@@ -428,9 +428,10 @@ export async function verifyMapOverlayHardening(browser, baseUrl, checkWidth) {
   assert.equal(await page.textContent("#focus-node-title"), "IPv6 Box");
   const radio = name => page.getByRole("radiogroup", { name: "Map labels" }).getByRole("radio", { name, exact: true });
   await radio("IP").check();
-  assert.deepEqual(await page.locator("#constellation-svg .const-node-title").allTextContents(), ["100.64.x.1"]);
+  assert.deepEqual(await page.locator("#constellation-svg .map-label-value").allTextContents(), ["100.64.x.1"]);
+  assert.deepEqual(await page.locator("#constellation-svg .const-node-title").allTextContents(), ["Host", "IPv6 Box"]);
   await radio("Latency").check();
-  assert.deepEqual(await page.locator("#constellation-svg .const-node-title").allTextContents(), ["17 ms"]);
+  assert.deepEqual(await page.locator("#constellation-svg .map-label-value").allTextContents(), ["17 ms"]);
 
   // Return to Connections (which does not auto-poll /api/fleet) and advance 31 seconds -> latency expires to "—".
   await Promise.all([
@@ -446,7 +447,8 @@ export async function verifyMapOverlayHardening(browser, baseUrl, checkWidth) {
     page.waitForResponse(res => new URL(res.url()).pathname === "/api/fleet/topology" && res.status() === 500),
     page.click("#tab-btn-constellation"),
   ]);
-  assert.equal(await page.locator("#constellation-svg .const-node-title").count(), 0);
+  assert.equal(await page.locator("#constellation-svg .map-label-value").count(), 0);
+  assert.deepEqual(await page.locator("#constellation-svg .const-node-title").allTextContents(), ["Host", "IPv6 Box"]);
   assert.match(await page.textContent("#constellation-links-list"), /Ping expired/);
 
   // Trigger topoCall 3 (slow 200) and then topoCall 4 (401); 401 must clear both caches, sidebar, and reject late 200 & its error clear.

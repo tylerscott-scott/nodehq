@@ -151,7 +151,8 @@ def test_demo_overlay_payload_is_masked_even_in_footers(settings, monkeypatch, m
         assert devices["gaming-pc"]["ip"] is None
         for d in devices.values():
             assert d["latency_ms"] is d["wifi_rssi_dbm"] is None
-        assert all(link["latency_ms"] is None for link in payload.get("links", []))
+        assert all(link["latency_ms"] > 0 for link in payload.get("links", []))
+        assert all(link["latency_updated_at"] is not None for link in payload.get("links", []))
 
 
 def test_live_routes_share_fields_and_only_fresh_matching_pings(client, monkeypatch):

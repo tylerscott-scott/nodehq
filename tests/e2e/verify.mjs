@@ -84,33 +84,85 @@ async function assertNoHorizontalOverflow(page, label) {
 async function verifyMapOverlays(page) {
   const group = page.getByRole("radiogroup", { name: "Map labels" });
   const radio = name => group.getByRole("radio", { name, exact: true });
-  const labels = page.locator("#constellation-svg .const-node-title");
+  const values = page.locator("#constellation-svg .map-label-value");
+  const names = ["Mac Studio", "Workstation PC", "iPhone 17 Pro", "iPad", "Linux Mini PC", "Alienware PC"];
+  const subtitles = ["Local Tailscale Host", "Windows 11", "iOS · Mobile", "Desk Display", "Linux Build Server", "Not joined"];
+
+  async function checkMap(mode) {
+    await page.waitForFunction(() => document.querySelectorAll("#constellation-svg .const-node").length === 6);
+    const result = await page.evaluate(() => {
+      const svg = document.getElementById("constellation-svg");
+      const vb = svg.viewBox.baseVal;
+      const rect = e => {
+        const b = e.getBBox();
+        return { x: b.x, y: b.y, w: b.width, h: b.height };
+      };
+      const boxes = [];
+      const nodes = [...svg.querySelectorAll(".const-node")].map(g => {
+        const lines = [...g.querySelectorAll(".const-node-title, .const-node-sub, .map-label-value")];
+        for (const line of lines) boxes.push(rect(line));
+        return {
+          name: g.querySelector(".const-node-title")?.textContent,
+          sub: g.querySelector(".const-node-sub")?.textContent,
+          value: g.querySelector(".map-label-value")?.textContent ?? null,
+          sizes: lines.map(line => parseFloat(getComputedStyle(line).fontSize)),
+          ys: lines.map(line => Number(line.getAttribute("y"))),
+          dot: g.querySelector(".const-node-dot").getAttribute("fill"),
+        };
+      });
+      for (const pill of svg.querySelectorAll(".const-pill")) {
+        boxes.push(rect(pill.querySelector(".const-pill-bg")));
+      }
+      const good = boxes.every((a, i) => a.x >= 0 && a.y >= 0 &&
+        a.x + a.w <= vb.width && a.y + a.h <= vb.height &&
+        boxes.slice(i + 1).every(b =>
+          Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x) <= 0.5 ||
+          Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y) <= 0.5));
+      return { nodes, good, pills: [...svg.querySelectorAll(".const-pill-text")].map(e => e.textContent) };
+    });
+    assert.deepEqual(result.nodes.map(n => n.name), names, mode);
+    assert.deepEqual(result.nodes.map(n => n.sub), subtitles, mode);
+    assert.ok(result.good, "Overlapping or clipped map labels in " + mode);
+    assert.equal(result.pills.length, 4, mode);
+    assert.ok(result.pills.every(p => /^(Direct|Relay) · \d+ms$/.test(p)), mode);
+    assert.equal(result.nodes[0].dot, "#10B981");
+    assert.equal(result.nodes[5].dot, "#64748B");
+    for (const n of result.nodes) {
+      if (["Host", "Wi-Fi", "Latency"].includes(mode)) assert.equal(n.value, null, mode);
+      if (n.value !== null) {
+        assert.ok(n.sizes.at(-1) < n.sizes[0]);
+        assert.ok(n.ys.at(-1) > n.ys[1] && n.ys[1] > n.ys[0]);
+      }
+    }
+    await assertNoHorizontalOverflow(page, "map-" + mode + "-" + page.viewportSize().width);
+  }
+
   assert.ok(await radio("Host").isChecked());
-  assert.ok((await labels.allTextContents()).includes("mac-studio"));
+  await checkMap("Host");
+  assert.equal(await page.locator('.hw-card[data-device-id="windows-pc"] .status-dot').first().evaluate(
+    el => getComputedStyle(el).backgroundColor), "rgb(16, 185, 129)");
   await radio("Host").press("ArrowRight");
   assert.ok(await radio("IP").isChecked());
-  assert.equal(await labels.count(), 5);
-  assert.ok((await labels.allTextContents()).every(value => /^100\.64\.x\.\d+$/.test(value)));
+  assert.equal(await values.count(), 5);
+  assert.ok((await values.allTextContents()).every(value => /^100\.64\.x\.\d+$/.test(value)));
+  await checkMap("IP");
   assert.equal(await page.evaluate(() => localStorage.getItem("nodehq.mapOverlay")), "ip");
   assert.ok(await group.evaluate(bar =>
     bar.getBoundingClientRect().bottom <= document.getElementById("constellation-svg").getBoundingClientRect().top));
-  assert.ok(await labels.evaluateAll(texts => {
-    const boxes = texts.map(t => t.previousElementSibling.getBBox());
-    const width = texts[0].ownerSVGElement.viewBox.baseVal.width;
-    return boxes.every((b, i) => b.x >= 0 && b.x + b.width <= width && boxes.slice(i + 1).every(c =>
-      b.x + b.width <= c.x || c.x + c.width <= b.x || b.y + b.height <= c.y || c.y + c.height <= b.y));
-  }));
   const { width, height } = page.viewportSize();
-  await assertNoHorizontalOverflow(page, "map-ip-" + width);
-  await screenshot(page, `map-ip-${width}x${height}.png`);
+  await screenshot(page, "map-ip-" + width + "x" + height + ".png");
   for (const name of ["Wi-Fi", "Latency"]) {
     await radio(name).check();
-    assert.equal(await labels.count(), 0);
+    assert.equal(await values.count(), 0);
     assert.equal(await page.locator(".const-node").count(), 6);
+    await checkMap(name);
   }
   await radio("MAC").check();
-  assert.deepEqual(await labels.allTextContents(), ["xx:xx:xx:xx:xx:47"]);
+  assert.deepEqual(await values.allTextContents(), ["xx:xx:xx:xx:xx:47"]);
+  await checkMap("MAC");
   await radio("Host").check();
+  assert.equal(await values.count(), 0);
+  await checkMap("Host");
 }
 
 async function verifyQR(page, theme) {

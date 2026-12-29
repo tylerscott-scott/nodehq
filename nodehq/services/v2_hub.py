@@ -343,17 +343,38 @@ class NodeHQV2Manager:
         if not (demo or self.settings.demo_mode or self.settings.hosted_demo):
             return self._live_topology()
         fleet = _demo_fleet()
+        t = time.time()
+
+        def _spark(base: float) -> list[float]:
+            return [round(max(0.4, base + 0.5 * math.sin((t - (19 - i) * 1.2) / 3.0)), 1)
+                    for i in range(20)]
+
         positions = {
             "workstation": (400, 205), "windows-pc": (670, 130), "iphone": (135, 125),
             "ipad": (140, 300), "mini-pc": (665, 300), "gaming-pc": (400, 365),
         }
-        nodes = [self._map_node(d, *positions[d["id"]]) for d in fleet["devices"]]
+        subtitles = {
+            "workstation": "Local Tailscale Host", "windows-pc": "Windows 11",
+            "iphone": "iOS · Mobile", "ipad": "Desk Display",
+            "mini-pc": "Linux Build Server", "gaming-pc": "Not joined",
+        }
+        demo_latency = {
+            "windows-pc": round(2.4 + 0.4 * abs(math.sin(t / 4.0)), 1),
+            "iphone": round(17.8 + 2.1 * abs(math.cos(t / 5.0)), 1),
+            "ipad": round(23.5 + 1.6 * abs(math.sin(t / 6.0)), 1),
+            "mini-pc": round(31.2 + 3.4 * abs(math.cos(t / 4.5)), 1),
+        }
+        nodes = [
+            {**self._map_node(d, *positions[d["id"]]), "sub": subtitles[d["id"]]}
+            for d in fleet["devices"]
+        ]
         links = [
             {
                 "from": "workstation", "to": peer,
                 "transport": transport,
                 "relay": relay,
-                "latency_ms": None, "latency_updated_at": None, "sparkline": [],
+                "latency_ms": demo_latency[peer], "latency_updated_at": t,
+                "sparkline": _spark(demo_latency[peer]),
             }
             for peer, (transport, relay) in DEMO_PEER_TRANSPORTS.items()
         ]

@@ -148,17 +148,17 @@ Edit the wizard’s `devices.local.json`, or copy `devices.local.example.json` f
 
 ### Network map labels
 
-Open **Map** (Tailnet Constellation) and choose a label above the devices. **Host** shows the short hostname by default. Use Tab and the arrow keys to switch labels. The browser remembers just the selection when local storage is available. Devices without a reading keep their icon. Select a device to see its friendly name and status.
+Open **Map** (Tailnet Constellation) and choose a label above the devices. Every device always shows its name and subtitle. **Host** shows only those. Choosing IP, Wi-Fi, Latency or MAC adds a smaller line beneath each device's name and subtitle. Use Tab and the arrow keys to switch labels. The browser remembers just the selection when local storage is available. Devices without a reading keep their name and subtitle. Connection lines show whether each link is Direct or Relay, with its latency when available. Select a device to see its details.
 
 | Label | Source |
 | --- | --- |
-| Host | Short MagicDNS name or device hostname |
+| Host | Device name and subtitle only |
 | IP | Tailscale IPv4 address. A LAN-only device has no Tailscale IP. |
 | Wi-Fi | Signal in dBm for the NodeHQ host’s default interface on Linux or macOS. Ethernet, remote devices and unavailable readings stay blank. |
 | Latency | Online peer RTT from status or the map’s background Tailscale pings, valid for up to 30 seconds. Bright blue is below 25 ms, slate blue is 25–80 ms, and deep navy blue is above 80 ms. |
 | MAC | The matching `lan_devices` entry’s `mac`, or the host’s default interface address when readable |
 
-The live `/api/fleet` devices and `/api/fleet/topology` nodes include `hostname`, `ip`, `wifi_rssi_dbm`, `latency_ms` and `mac_address`. Missing values are `null`. Anyone with dashboard access can read these addresses. Interface checks run without sudo, use a 30-second cache and may take a refresh to appear. Demo uses masked sample addresses such as `100.64.x.12` and `xx:xx:xx:xx:xx:47`. It skips host checks and leaves Wi-Fi and latency blank.
+The live `/api/fleet` devices and `/api/fleet/topology` nodes include `hostname`, `ip`, `wifi_rssi_dbm`, `latency_ms` and `mac_address`. Missing values are `null`. Anyone with dashboard access can read these addresses. Interface checks run without sudo, use a 30-second cache and may take a refresh to appear. Demo uses masked sample addresses such as `100.64.x.12` and `xx:xx:xx:xx:xx:47`. It skips host checks and leaves the device Wi-Fi and latency overlays blank. Demo connection lines show simulated latency.
 
 ### Host and model telemetry
 
