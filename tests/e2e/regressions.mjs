@@ -291,10 +291,22 @@ async function verifyOpaqueLiveCards(page) {
     for (const card of await cards.all()) {
       const styles = await card.evaluate(el => {
         const css = getComputedStyle(el);
-        return [css.backgroundColor, css.backgroundImage, css.backdropFilter];
+        return [css.backgroundColor, css.backgroundImage, css.backdropFilter,
+          css.getPropertyValue("-webkit-backdrop-filter") || "none"];
       });
-      assert.deepEqual(styles, ["rgb(248, 251, 255)", "none", "none"]);
+      assert.deepEqual(styles, ["rgb(248, 251, 255)", "none", "none", "none"]);
     }
+    // Unpaired Library host cards containing sparklines must also stay opaque.
+    await page.click('.view-switch-btn[data-view="library"]');
+    await page.waitForSelector(".hw-card:not(.hw-live)");
+    const sparkCards = page.locator(".hw-card:has(.card-sparklines:not(:empty))");
+    assert.equal(await sparkCards.count(), 1);
+    const libStyles = await sparkCards.first().evaluate(el => {
+      const css = getComputedStyle(el);
+      return [css.backgroundColor, css.backgroundImage, css.backdropFilter,
+        css.getPropertyValue("-webkit-backdrop-filter") || "none"];
+    });
+    assert.deepEqual(libStyles, ["rgb(248, 251, 255)", "none", "none", "none"]);
   } finally {
     await session.send("Emulation.setEmulatedMedia", {features: []});
     await session.detach();

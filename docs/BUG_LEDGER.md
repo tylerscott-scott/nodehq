@@ -1,5 +1,23 @@
 # Bug ledger
 
+## 2026-12-28 · CC-390 · Card mini-sparklines review
+
+Local fixes on `cc390-card-mini-sparklines` after replaying onto `cc390-stats-history-charts` (`965ce35`). No pull request merged.
+
+| Symptom | Cause and fix | Regression |
+| --- | --- | --- |
+| Sparklines branched off the older HTTPX helper transport and conflicted with connected-socket checks | Replay the sparkline commit onto `cc390-stats-history-charts`, preserve `HelperStats._request()` h11 route verification and add `X-NodeHQ-Network: 1` to the verified request. | `tests/test_card_mini_sparklines.py::test_dashboard_requests_rates_but_accepts_old_helpers`, `tests/test_remote_helper.py::test_connected_route_must_match_self_and_peer` |
+| Demo Windows telemetry returned the configured hostname in `hostname` and `source_host` | Supply the fixed generic `DEFAULT_HOSTNAME` whenever demo mode is active in both `main.py` and `windows_telemetry.py`. | `tests/test_hosted_demo.py::test_demo_windows_telemetry_never_exposes_configured_hostname` |
+| Invalid or missing host identities kept stale history associations and could render sparklines | Preserve `history_available` checks, detach missing host IDs and omit sparklines when `history_available` is false or history is suspended. | `tests/test_card_mini_sparklines.py::test_invalid_host_identity_and_suspension_omit_sparklines`, `tests/test_stats_history.py::test_fleet_identity_loss_detaches_live_host` |
+| Appending every host sample shortened six-hour retention and arrival-order eviction dropped newer points | Preserve timestamp-ordered five-second host buckets with per-metric timestamps extended for `net_rx_bps` and `net_tx_bps`. | `tests/test_card_mini_sparklines.py::test_host_buckets_preserve_six_hours_with_network_fields`, `tests/test_card_mini_sparklines.py::test_fleet_batches_host_and_helper_without_repolling` |
+| Entirely unavailable samples were discarded so sparklines showed the preceding reading as current | Track the latest unavailable measurement timestamp per series and suppress sparklines on both server and client until a newer valid reading arrives. | `tests/test_card_mini_sparklines.py::test_entirely_unavailable_sample_suppresses_sparkline`, `tests/helper-stats.test.mjs::sparklineNormalizedTimestamps` |
+| Configuration timeouts erased paired helper history | Retain suspended-polling behavior and forget readings only on confirmed removal, replacement or role change. | `tests/test_stats_history.py::test_config_uncertainty_suspends_polling_without_forgetting` |
+| Future-skewed helper timestamps caused browser duplicates and rejected post-correction readings | Normalize helper timestamps once on the server for both `/api/fleet` and `/api/fleet/helpers`, deduplicating repeated raw timestamps and accepting corrected readings. | `tests/test_card_mini_sparklines.py::test_future_helper_timestamp_is_server_normalized_and_recovers_after_clock_fix`, `tests/helper-stats.test.mjs::sparklineNormalizedTimestamps` |
+| Replacing a pairing under the same device ID appended new readings to the old browser sparkline series | Track the nonsecret pairing-generation `series` identifier per sparkline buffer and clear cached points whenever it changes. | `tests/test_card_mini_sparklines.py::test_pairing_replacement_rotates_series_and_clears_sparklines`, `tests/helper-stats.test.mjs::sparklinePairingReset` |
+| Post-parse freshness keyed by object identity let delayed or repeated responses revive expired charts | Retain request-start monotonic/wall timing and earliest-expiry tracking across Library and Live sparkline cards. | `tests/helper-stats.test.mjs::sparklineExpiryNoRevive`, `tests/e2e/regressions.mjs::verifyHelperCards` |
+| Pen hover could leave chart tooltips open and memory traces used non-blue teal | Preserve non-touch `pointerleave` handling, stylus test, Apple blue `#0369a1` memory trace and blue status dots. | `tests/e2e/history.mjs::verifyHistoryRefresh`, `tests/test_assets_and_routes.py::test_dashboard_palette_only_blues_and_neutrals` |
+| Reduced transparency kept Library and unpaired host sparkline cards translucent | Apply `background: var(--sheet-bg)` and disable both `backdrop-filter` and `-webkit-backdrop-filter` on cards containing sparklines. | `tests/test_card_mini_sparklines.py::test_reduced_transparency_covers_sparkline_cards`, `tests/e2e/verify.mjs::verifyCardSparklines`, `tests/e2e/regressions.mjs::verifyOpaqueLiveCards` |
+
 ## 2026-12-28 · CC-390 · History chart review round 3
 
 Local fixes on `cc390-stats-history-charts` rebased onto `f6254d9`.

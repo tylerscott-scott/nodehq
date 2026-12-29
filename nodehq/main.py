@@ -43,7 +43,7 @@ from nodehq.services.transfers import TransferError, TransferStore
 from nodehq.services.token_store import TokenUsageStore
 from nodehq.services.v2_hub import ScreenRateLimitError, SpeedtestBusyError, SpeedtestUnavailableError, NodeHQV2Manager
 from nodehq.services.v2_services import NodeHQError, UnknownDeviceError
-from nodehq.services.windows_telemetry import get_windows_telemetry
+from nodehq.services.windows_telemetry import DEFAULT_HOSTNAME, get_windows_telemetry
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 CLIPBOARD_SWEEP_SECONDS = 60
@@ -410,7 +410,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         fleet = await asyncio.to_thread(
             get_fleet_status,
             demo=simulated,
-            windows_hostname=app.state.settings.windows_agent_hostname,
+            windows_hostname=DEFAULT_HOSTNAME if simulated else app.state.settings.windows_agent_hostname,
             wol_allowlist=cfg.wol_allowlist,
         )
         if simulated:
@@ -490,7 +490,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         simulated = _is_demo(demo)
         snapshot = get_windows_telemetry(
             demo=simulated,
-            hostname=app.state.settings.windows_agent_hostname,
+            hostname=DEFAULT_HOSTNAME if simulated else app.state.settings.windows_agent_hostname,
         )
         if not simulated:
             history.record_host(snapshot)

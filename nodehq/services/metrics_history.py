@@ -48,9 +48,10 @@ def _capacity(value: Any) -> float | None:
     return None
 
 
-def counter_point(sample: dict[str, Any]) -> Point:
+def counter_point(sample: dict[str, Any], *, now: float | None = None) -> Point:
     """Map the shared native counter format used by the host and paired helpers."""
-    return Point(min(time.time(), sample["timestamp"]), _percent(sample.get("cpu_pct")),
+    limit = time.time() if now is None else now
+    return Point(min(limit, sample["timestamp"]), _percent(sample.get("cpu_pct")),
                  _capacity(sample.get("ram")), _capacity(sample.get("disk")),
                  _percent(sample.get("gpu_pct")), rate(sample.get("net_rx_bps")),
                  rate(sample.get("net_tx_bps")))
@@ -109,6 +110,9 @@ class _Series:
 
     def __init__(self, host: bool) -> None:
         self.points: list[Point] = []
+        # Track the newest entirely unavailable measurement so sparklines do
+        # not present an older reading as current after counters fail.
+        self.latest_unavailable: float = 0.0
         # Only host buckets combine sources. Track each metric independently
         # so a late partial result cannot overwrite a newer value.
         self._times: dict[float, list[float]] | None = {} if host else None
@@ -176,14 +180,20 @@ class MetricsHistory:
     def record(self, device_id: str | None, point: Point) -> None:
         if device_id is not None and not valid_id(device_id):
             return
-        if not 0 < point.ts < 2**53 or all(value is None for value in point[1:]):
+        if not 0 < point.ts < 2**53:
             return
+        unavailable = all(value is None for value in point[1:])
         with self._lock:
             if self._suspended:
                 return
             key = self._host_id if device_id is None else device_id
             if key is None and not self._awaiting_fleet:
                 # Never transfer readings from an unidentified host to a later fleet.
+                return
+            if unavailable:
+                series = self._rings.get(key)
+                if series is not None:
+                    series.latest_unavailable = max(series.latest_unavailable, point.ts)
                 return
             if key not in self._rings:
                 if len(self._rings) >= self._max_devices:
@@ -216,6 +226,7 @@ class MetricsHistory:
                 continue
             if demo:
                 tail = _demo(device_id, (points - 1) * 60, self.demo_end)
+                failed_at = 0.0
             else:
                 helper = device.get("helper")
                 available = device.get("history_available", True) and (
@@ -226,8 +237,9 @@ class MetricsHistory:
                 with self._lock:
                     series_obj = None if self._suspended else self._rings.get(device_id)
                     tail = list(series_obj.points[-points:]) if series_obj else []
+                    failed_at = series_obj.latest_unavailable if series_obj else 0.0
                 tail = [p for p in tail if end - WINDOWS["15m"] <= p.ts <= end]
-            if not tail or end - tail[-1].ts >= 30:
+            if not tail or end - tail[-1].ts >= 30 or failed_at > tail[-1].ts:
                 continue
             series: dict[str, list[float | None]] = {"ts": [p.ts for p in tail]}
             for key in SPARK_FIELDS:

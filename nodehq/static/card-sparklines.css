@@ -60,15 +60,22 @@
   .card-spark:not(.spark-net) b { width: 100%; text-align: center; }
 }
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  body .hw-card:has(.card-sparklines:not(:empty)) {
+    transition-property: border-color, transform;
+    background: var(--sheet-bg);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
   .card-sparklines {
     --spark-blue: #0055b8;
     --spark-slate: #294966;
     background: white;
     color: #173958;
     box-shadow: none;
+    border: 1px solid rgb(23 57 88 / 28%);
   }
   .spark-fill { fill: none; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .hw-card:has(.card-sparklines:not(:empty)) { transition: none; transform: none; }
+  body .hw-card:has(.card-sparklines:not(:empty)) { transition: none; transform: none; }
 }

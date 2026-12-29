@@ -167,7 +167,10 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
     for (const device of devices.values()) {
       const incoming = device.helper;
       remember(device, started);
-      if (device.helper !== incoming) restored.add(device.id);
+      if (device.helper !== incoming) {
+        restored.add(device.id);
+        if (device.helper?.series !== incoming?.series) delete device.sparklines;
+      }
     }
   }
   if (grid.dataset.view === "compact") return;

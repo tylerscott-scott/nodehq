@@ -1,8 +1,10 @@
 """The dashboard gets bounded, private card trends with its existing fleet request."""
 
+import asyncio
 from dataclasses import replace
 import json
 import math
+from pathlib import Path
 import secrets
 import sys
 import time
@@ -10,13 +12,14 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 from fastapi.testclient import TestClient
-import httpx
 import pytest
 
 from nodehq.helper import metrics
 from nodehq.main import create_app
 from nodehq.services import remote_helper, telemetry
-from nodehq.services.metrics_history import MAX_SPARK_POINTS, MetricsHistory, Point, counter_point
+from nodehq.services.metrics_history import (
+    HOST_INTERVAL, MAX_POINTS, MAX_SPARK_POINTS, MetricsHistory, Point, counter_point,
+)
 
 
 def counters(rx, tx):
@@ -96,35 +99,101 @@ def test_host_and_helper_collect_only_rates_when_requested(monkeypatch):
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("extra", [{}, {"net_rx_bps": 42.5, "net_tx_bps": None}])
-async def test_dashboard_requests_rates_but_accepts_old_helpers(extra):
-    class Body(httpx.AsyncByteStream):
-        async def __aiter__(self):
-            yield json.dumps(payload(**extra)).encode()
+async def test_dashboard_requests_rates_but_accepts_old_helpers(monkeypatch, tmp_path, extra):
+    path = tmp_path / "devices.local.json"
+    token = secrets.token_urlsafe(32)
+    path.write_text(json.dumps({"helpers": {"peer": {"url": "http://127.0.0.1:8841", "token": token}}}))
+    monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(path))
+    captured = []
 
-    async def respond(request):
-        assert request.headers["X-NodeHQ-Network"] == "1"
-        assert request.url.path == "/metrics" and not request.url.query
-        return httpx.Response(200, headers={"Content-Type": "application/json"}, stream=Body())
+    async def connect(host, port, **kwargs):
+        assert host == "127.0.0.1" and port == 8841
+        reader = asyncio.StreamReader()
+        writer = Mock()
+        writer.write.side_effect = captured.append
 
-    pair = remote_helper.pairing({"url": "http://127.0.0.1:8841", "token": secrets.token_urlsafe(32)})
-    async with httpx.MockTransport(respond) as transport:
-        point = counter_point(await remote_helper.read_snapshot(transport, pair))
-    assert point.net_rx_bps == extra.get("net_rx_bps")
-    assert point.net_tx_bps is None and point.memory_percent == 25
+        async def drain():
+            raw = writer.write.call_args.args[0]
+            lines = raw.split(b"\r\n")
+            assert lines[0] == b"GET /metrics HTTP/1.1"
+            assert b"X-NodeHQ-Network: 1" in lines
+            assert f"Authorization: Bearer {token}".encode() in lines
+            body = json.dumps(payload(**extra)).encode()
+            reader.feed_data(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n" + body)
+            reader.feed_eof()
+
+        writer.drain = drain
+        return reader, writer
+
+    monkeypatch.setattr(asyncio, "open_connection", connect)
+    history = MetricsHistory()
+    stats = remote_helper.HelperStats(history=history)
+    await stats.attach([{"id": "peer", "hostname": "box"}])
+    result = await stats.poll()
+    assert len(captured) == 1
+    assert result["peer"]["state"] == "live"
+    points = history.read("peer")["points"]
+    assert len(points) == 1
+    assert points[0]["net_rx_bps"] == extra.get("net_rx_bps")
+    assert points[0]["net_tx_bps"] is None and points[0]["memory_percent"] == 25
 
 
-def test_ring_keeps_network_only_samples_and_drops_invalid_values():
+def test_ring_keeps_network_only_samples_and_drops_invalid_values(monkeypatch):
+    times = iter([100.0, 105.0, 110.0, 115.0])
+    monkeypatch.setattr("nodehq.services.metrics_history.time.time", lambda: next(times))
     history = MetricsHistory(max_points=2)
     history.record_host({"net_rx_bps": float("inf"), "net_tx_bps": -2})
-    assert not history.read("host")["points"]
+    assert not history.read("host", now=115.0)["points"]
     history.record_host({"cpu_percent": 10})
     history.record_host({"net_rx_bps": 0, "net_tx_bps": 15})
     history.record_host({"net_rx_bps": 11.5, "net_tx_bps": None, "interface": "private"})
     history.set_host_id("local")
-    data = history.read("local")
+    data = history.read("local", now=115.0)
     assert [(p["net_rx_bps"], p["net_tx_bps"]) for p in data["points"]] == [(0, 15), (11.5, None)]
     assert data["summary"]["cpu"]["avg"] is None
     assert "private" not in json.dumps(data, allow_nan=False)
+
+
+def test_host_buckets_preserve_six_hours_with_network_fields():
+    history = MetricsHistory()
+    history.set_host_id("box")
+    end = 200_000.0
+    start = end - MAX_POINTS * HOST_INTERVAL
+    for step in range(MAX_POINTS):
+        base = start + step * HOST_INTERVAL
+        history.record(None, Point(base + 1, 20, 40, None, None, 100.0 + step, 50.0))
+        history.record(None, Point(base + 3, None, None, 60, None, 200.0 + step, None))
+        # A late partial reading in the same bucket must not overwrite newer rates.
+        history.record(None, Point(base + 2, 10, None, None, None, 1.0, 75.0))
+    points = history.read("box", "6h", now=end)["points"]
+    assert len(points) == MAX_POINTS == 4320
+    assert points[0] == Point(start + 3, 10, 40, 60, None, 200.0, 75.0)._asdict()
+    assert points[-1]["net_rx_bps"] == 200.0 + MAX_POINTS - 1
+    assert points[-1]["net_tx_bps"] == 75.0
+
+
+def test_entirely_unavailable_sample_suppresses_sparkline():
+    history = MetricsHistory()
+    history.set_host_id("local")
+    now = time.time()
+    host = {"id": "local", "is_self": True, "status": "online"}
+    peer = {"id": "peer", "status": "online", "helper": {"state": "live"}}
+    for device, key in ((host, None), (peer, "peer")):
+        history.record(key, Point(now - 10, 30, 50, None, None, 1000, 200))
+        history.attach_sparklines([device], 24, demo=False)
+        assert device["sparklines"]["cpu_percent"] == [30]
+        # An entirely unavailable sample must suppress the preceding reading.
+        history.record(key, Point(now - 5, None, None, None, None, None, None))
+        history.attach_sparklines([device], 24, demo=False)
+        assert "sparklines" not in device
+        # An older late valid sample cannot clear a newer unavailable measurement.
+        history.record(key, Point(now - 8, 32, 51, None, None, 1100, 210))
+        history.attach_sparklines([device], 24, demo=False)
+        assert "sparklines" not in device
+        # A newer valid reading restores the sparkline.
+        history.record(key, Point(now - 1, 35, 52, None, None, 1200, 220))
+        history.attach_sparklines([device], 24, demo=False)
+        assert device["sparklines"]["cpu_percent"][-1] == 35
 
 
 def test_cards_skip_stale_missing_offline_and_unpaired_samples():
@@ -168,12 +237,16 @@ def test_fleet_batches_host_and_helper_without_repolling(client, monkeypatch, tm
         "Peer": {"p": {"ID": "peer", "HostName": "sample-peer", "Online": True},
                  "q": {"ID": "other", "HostName": "other", "Online": True}},
     })
-    now = time.time()
-    host = Mock(side_effect=[Point(now - i, 20 + i, None, 75, 0, rx, None)
-                             for i, rx in [(3, 9), (2, None), (1, 0)]])
+    base = (int(time.time()) // HOST_INTERVAL) * HOST_INTERVAL - 15
+    ts1, ts2, ts3 = base + 1, base + 6, base + 11
+    host = Mock(side_effect=[
+        Point(ts1, 23, None, 75, 0, 9, None),
+        Point(ts2, 22, None, 75, 0, None, None),
+        Point(ts3, 21, None, 75, 0, 0, None),
+    ])
     monkeypatch.setattr("nodehq.main.collect_host_stats", host)
     peer = AsyncMock(return_value=remote_helper.validate(payload(net_rx_bps=1_200_000, net_tx_bps=400)))
-    monkeypatch.setattr(remote_helper, "read_snapshot", peer)
+    monkeypatch.setattr(remote_helper.HelperStats, "_request", peer)
     assert all("sparklines" not in d for d in client.get("/api/fleet").json()["devices"])
     for _ in range(3):
         assert client.get("/api/telemetry/host").is_success
@@ -182,7 +255,7 @@ def test_fleet_batches_host_and_helper_without_repolling(client, monkeypatch, tm
     assert response.headers["cache-control"] == "no-store"
     assert token not in response.text and url not in response.text
     local, paired, other = response.json()["devices"]
-    assert local["sparklines"] == {"ts": [now - 2, now - 1], "cpu_percent": [22, 21], "net_rx_bps": [None, 0]}
+    assert local["sparklines"] == {"ts": [ts2, ts3], "cpu_percent": [22, 21], "net_rx_bps": [None, 0]}
     assert "sparklines" not in other
     assert paired["sparklines"]["memory_percent"] == [25]
     assert paired["sparklines"]["net_rx_bps"] == [1_200_000]
@@ -192,6 +265,120 @@ def test_fleet_batches_host_and_helper_without_repolling(client, monkeypatch, tm
     assert "sparklines" not in client.get("/api/fleet").json()["devices"][1]
     assert host.call_count == 3
     peer.assert_awaited_once()
+
+
+def test_future_helper_timestamp_is_server_normalized_and_recovers_after_clock_fix(client, monkeypatch, tmp_path):
+    path = tmp_path / "devices.local.json"
+    token = secrets.token_urlsafe(32)
+    path.write_text(json.dumps({"helpers": {"peer": {"url": "http://127.0.0.1:8841", "token": token}}}))
+    monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(path))
+    monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: {
+        "Self": {"ID": "local", "HostName": "sample"},
+        "Peer": {"p": {"ID": "peer", "HostName": "sample-peer", "Online": True}},
+    })
+    clock = SimpleNamespace(wall=10_000.0, mono=100.0)
+    fake_time = SimpleNamespace(time=lambda: clock.wall, monotonic=lambda: clock.mono)
+    monkeypatch.setattr(remote_helper, "time", fake_time)
+    monkeypatch.setattr("nodehq.services.metrics_history.time", fake_time)
+    samples = iter([
+        remote_helper.validate(payload(timestamp=10_010.0, cpu_pct=15)),
+        remote_helper.validate(payload(timestamp=10_010.0, cpu_pct=15)),
+        remote_helper.validate(payload(timestamp=10_006.0, cpu_pct=42)),
+    ])
+    monkeypatch.setattr(remote_helper.HelperStats, "_request", AsyncMock(side_effect=lambda *a: next(samples)))
+
+    assert client.get("/api/fleet").is_success
+    first = client.get("/api/fleet/helpers").json()["peer"]
+    assert first["state"] == "live" and first["timestamp"] == 10_000.0
+    fleet_first = client.get("/api/fleet").json()["devices"][1]
+    assert fleet_first["helper"]["timestamp"] == 10_000.0
+    assert fleet_first["sparklines"]["ts"] == [10_000.0]
+
+    # Repeating the same future-skewed helper sample does not duplicate history.
+    clock.wall, clock.mono = 10_003.0, 103.0
+    repeat = client.get("/api/fleet/helpers").json()["peer"]
+    assert repeat["timestamp"] == 10_000.0
+    assert client.get("/api/fleet").json()["devices"][1]["sparklines"]["ts"] == [10_000.0]
+
+    # Once the helper clock is corrected back to real time, fresh readings are accepted.
+    clock.wall, clock.mono = 10_006.0, 106.0
+    fixed = client.get("/api/fleet/helpers").json()["peer"]
+    assert fixed["timestamp"] == 10_006.0 and fixed["cpu_pct"] == 42
+    fleet_fixed = client.get("/api/fleet").json()["devices"][1]
+    assert fleet_fixed["helper"]["timestamp"] == 10_006.0
+    assert fleet_fixed["sparklines"]["ts"] == [10_000.0, 10_006.0]
+    assert fleet_fixed["sparklines"]["cpu_percent"] == [15, 42]
+
+
+def test_pairing_replacement_rotates_series_and_clears_sparklines(client, monkeypatch, tmp_path):
+    path = tmp_path / "devices.local.json"
+    token_a = secrets.token_urlsafe(32)
+    token_b = secrets.token_urlsafe(32)
+    url = "http://127.0.0.1:8841"
+    path.write_text(json.dumps({"helpers": {"peer": {"url": url, "token": token_a}}}))
+    monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(path))
+    monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: {
+        "Self": {"ID": "local", "HostName": "sample"},
+        "Peer": {"p": {"ID": "peer", "HostName": "sample-peer", "Online": True}},
+    })
+    now = time.time()
+    samples = iter([
+        remote_helper.validate(payload(timestamp=now - 2, cpu_pct=19)),
+        remote_helper.validate(payload(timestamp=now - 1, cpu_pct=77)),
+    ])
+    monkeypatch.setattr(remote_helper.HelperStats, "_request", AsyncMock(side_effect=lambda *a: next(samples)))
+
+    assert client.get("/api/fleet").is_success
+    first = client.get("/api/fleet/helpers").json()["peer"]
+    series_a = first["series"]
+    assert series_a and token_a not in series_a and url not in series_a
+    assert client.get("/api/fleet").json()["devices"][1]["sparklines"]["cpu_percent"] == [19]
+
+    path.write_text(json.dumps({"helpers": {"peer": {"url": url, "token": token_b}}}))
+    before_poll = client.get("/api/fleet").json()["devices"][1]
+    assert before_poll["helper"] == {"state": "pending"}
+    assert "sparklines" not in before_poll
+    second = client.get("/api/fleet/helpers").json()["peer"]
+    assert second["series"] and second["series"] != series_a and token_b not in second["series"]
+    after_poll = client.get("/api/fleet").json()["devices"][1]
+    assert after_poll["sparklines"]["cpu_percent"] == [77]
+
+
+def test_invalid_host_identity_and_suspension_omit_sparklines(client, monkeypatch, tmp_path):
+    monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(tmp_path / "absent.json"))
+    status = {"Self": {"ID": "local", "HostName": "sample"}}
+    monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: status)
+    now = time.time()
+    monkeypatch.setattr("nodehq.main.collect_host_stats", Mock(return_value=Point(now - 1, 30, 45, 50, None)))
+    assert client.get("/api/fleet").is_success
+    assert client.get("/api/telemetry/host").is_success
+    assert client.get("/api/fleet").json()["devices"][0]["sparklines"]["cpu_percent"] == [30]
+
+    # Losing the stable ID detaches host history and omits sparklines.
+    status = {"Self": {"HostName": "sample"}}
+    fallback = client.get("/api/fleet").json()["devices"][0]
+    assert fallback["history_available"] is False
+    assert "sparklines" not in fallback
+
+    # Suspended history also hides sparklines during a fleet outage.
+    history = MetricsHistory()
+    history.set_host_id("local")
+    history.record(None, Point(now - 1, 30, 45, 50, None))
+    history.suspend()
+    device = {"id": "local", "is_self": True, "status": "online"}
+    history.attach_sparklines([device], 24, demo=False)
+    assert "sparklines" not in device
+
+
+def test_reduced_transparency_covers_sparkline_cards():
+    css = Path("nodehq/static/card-sparklines.css").read_text(encoding="utf-8")
+    media = "@media (prefers-reduced-transparency: reduce), (prefers-contrast: more)"
+    assert media in css
+    block = css.split(media, 1)[1]
+    assert "body .hw-card:has(.card-sparklines:not(:empty))" in block
+    assert "background: var(--sheet-bg);" in block
+    assert "-webkit-backdrop-filter: none;" in block
+    assert "backdrop-filter: none;" in block
 
 
 @pytest.mark.parametrize("points", ["", "invalid", "2.5", 0, -1, MAX_SPARK_POINTS + 1])
@@ -214,7 +401,7 @@ def test_demo_cards_are_repeatable_and_isolated(monkeypatch, settings, mode):
         pytest.fail("A demo card reached a live adapter")
 
     for target in ("nodehq.services.fleet.read_status", "nodehq.services.remote_helper.read_devices",
-                   "nodehq.services.remote_helper.read_snapshot", "nodehq.main.collect_host_stats",
+                   "nodehq.services.remote_helper.HelperStats._request", "nodehq.main.collect_host_stats",
                    "nodehq.helper.metrics.collect_network"):
         monkeypatch.setattr(target, forbidden)
     cfg = replace(settings, demo_mode=mode != "query", hosted_demo=mode == "hosted")

@@ -199,6 +199,27 @@ async function verifyCardSparklines(page) {
       el.closest(".hw-card").getBoundingClientRect().bottom))));
   assert.equal(await page.evaluate(() => performance.getEntriesByType("resource")
     .filter(entry => /\/api\/fleet\/[^/]+\/history/.test(entry.name)).length), 0);
+  // Reduced transparency must keep sparkline cards opaque in both Library and Live.
+  const session = await page.context().newCDPSession(page);
+  try {
+    await session.send("Emulation.setEmulatedMedia", {
+      features: [{name: "prefers-reduced-transparency", value: "reduce"}],
+    });
+    await page.waitForFunction(() => matchMedia("(prefers-reduced-transparency: reduce)").matches);
+    const opaqueCards = page.locator(".hw-card:has(.card-sparklines:not(:empty))");
+    assert.equal(await opaqueCards.count(), 5);
+    for (const card of await opaqueCards.all()) {
+      const styles = await card.evaluate(el => {
+        const css = getComputedStyle(el);
+        return [css.backgroundColor, css.backgroundImage, css.backdropFilter,
+          css.getPropertyValue("-webkit-backdrop-filter") || "none"];
+      });
+      assert.deepEqual(styles, ["rgb(248, 251, 255)", "none", "none", "none"]);
+    }
+  } finally {
+    await session.send("Emulation.setEmulatedMedia", {features: []});
+    await session.detach();
+  }
 }
 
 async function verifyDemo(BASE_URL) {

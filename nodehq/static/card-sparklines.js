@@ -4,6 +4,14 @@ const keys = ["cpu_percent", "memory_percent", "net_rx_bps", "net_tx_bps"];
 const labels = ["CPU", "RAM", "Rx", "Tx"];
 const units = ["B/s", "KB/s", "MB/s", "GB/s", "TB/s", "PB/s"];
 const limit = 24;
+const generations = new WeakMap();
+
+function hasReading(point) {
+  const ram = point.ram && point.ram.total > 0 ? 100 * point.ram.used / point.ram.total : point.memory_percent;
+  const disk = point.disk && point.disk.total > 0 ? 100 * point.disk.used / point.disk.total : point.disk_percent;
+  return [point.cpu_percent ?? point.cpu_pct, ram, disk, point.gpu_percent ?? point.gpu_pct,
+    point.net_rx_bps, point.net_tx_bps].some(Number.isFinite);
+}
 
 function format(value, index) {
   if (!Number.isFinite(value)) return "—";
@@ -78,9 +86,19 @@ function plot(series, indices, maxGap) {
 
 export function renderSparklines(card, device, demo, point) {
   const target = card.querySelector(".card-sparklines");
-  const available = device.helper ? device.helper.state === "live" : device.is_self;
-  if (!demo && (!available || point === null)) {
+  if (!target) return;
+  const available = device.history_available !== false && (device.helper ? device.helper.state === "live" : device.is_self);
+  if (!demo && (!available || point === null || (point && !hasReading(point)))) {
     delete device.sparklines;
+  } else if (!demo && device.helper) {
+    const generation = device.helper.series ?? null;
+    if (point) {
+      if (device.sparklines && generations.get(device.sparklines) !== generation) {
+        delete device.sparklines;
+      }
+      append(device, point);
+    }
+    if (device.sparklines) generations.set(device.sparklines, generation);
   } else if (!demo && point) {
     append(device, point);
   }

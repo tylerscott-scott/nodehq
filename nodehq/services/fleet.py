@@ -216,7 +216,7 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
     t = now if now is not None else time.time()
     wave = math.sin(t / 7.0)
     wave2 = math.cos(t / 11.0)
-    win_tel = get_windows_telemetry(demo=True, hostname=windows_hostname)
+    win_tel = get_windows_telemetry(demo=True)
     gen_tps = round(40.2 + 1.4 * wave, 1)
     # The sample meters and the final point on each chart share one source.
     host_cpu, host_ram = demo_usage("workstation")

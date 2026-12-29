@@ -212,6 +212,7 @@ class HelperStats:
         self._offline_samples: dict[str, dict[str, Any]] = {}
         self.samples: dict[str, dict[str, Any]] = {}
         self.discovery_available = True
+        self._raw_timestamps: dict[str, float] = {}
         self._config_lock = asyncio.Lock()
         self._reading: asyncio.Task[tuple[dict[str, Pair | None], Generation | None]] | None = None
         self._batch: asyncio.Task[None] | None = None
@@ -419,6 +420,7 @@ class HelperStats:
     def _forget(self, key: str) -> None:
         self._pair_generations.pop(key, None)
         self.samples.pop(key, None)
+        self._raw_timestamps.pop(key, None)
         if self.history is not None:
             self.history.forget(key)
 
@@ -521,31 +523,45 @@ class HelperStats:
                 if self._pair_generations.get(key) is not generation:
                     return
                 previous = self.samples[key]
+                raw_ts: float | None = None
+                now = 0.0
                 try:
                     if pair is None or (not self.discovery_available and not pair.ip.is_loopback):
                         raise ValueError
-                    sample = await self._request(key, pair, verify)
+                    fetched = await self._request(key, pair, verify)
                     now = time.time()
+                    raw_ts = fetched["timestamp"]
                     last = previous.get("timestamp", 0)
                     clock_rollback = last > now + MAX_AGE
-                    if abs(now - sample["timestamp"]) >= MAX_AGE:
+                    if abs(now - raw_ts) >= MAX_AGE:
                         sample = {**previous, "state": "stale"}
-                    elif sample["timestamp"] < last and not clock_rollback:
-                        return
                     else:
-                        sample["state"] = "live"
+                        if not clock_rollback and raw_ts == self._raw_timestamps.get(key) and "timestamp" in previous:
+                            normalized_ts = previous["timestamp"]
+                        else:
+                            normalized_ts = min(now, raw_ts)
+                        if normalized_ts < last and not clock_rollback:
+                            return
                         # A clock rollback invalidates the old ordering only
                         # once we have a current reading to replace it.
-                        sample["series"] = uuid4().hex if clock_rollback else previous["series"]
+                        sample = {
+                            **fetched,
+                            "timestamp": normalized_ts,
+                            "state": "live",
+                            "series": uuid4().hex if clock_rollback else previous["series"],
+                        }
                 except (h11.ProtocolError, OSError, TimeoutError, ValueError, RecursionError):
                     sample = {**previous, "state": "offline"}
                 if self._pair_generations.get(key) is generation and self.samples.get(key) is previous:
                     self.samples[key] = sample
-                    if (self.history is not None and key in self._identities
-                            and sample["state"] == "live" and sample["timestamp"] != previous.get("timestamp")):
-                        if sample["series"] != previous["series"]:
-                            self.history.forget(key)
-                        self.history.record(key, counter_point(sample))
+                    if sample["state"] == "live" and raw_ts is not None:
+                        self._raw_timestamps[key] = raw_ts
+                        if (self.history is not None and key in self._identities
+                                and (sample["timestamp"] != previous.get("timestamp")
+                                     or sample["series"] != previous["series"])):
+                            if sample["series"] != previous["series"]:
+                                self.history.forget(key)
+                            self.history.record(key, counter_point(sample, now=now))
 
         initial = self.targets
         async with asyncio.TaskGroup() as group:

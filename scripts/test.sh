@@ -17,7 +17,11 @@ fi
 "$python" -m pytest -q
 
 node --check nodehq/static/app.js
+node --check nodehq/static/card-sparklines.js
 node --check nodehq/static/clipboard.js
+node --check nodehq/static/helper-stats.js
+node --check nodehq/static/history-charts.js
+node --check nodehq/static/stats-request.js
 node --check nodehq/static/transfers.js
 node --check nodehq/static/sha256.js
 node --check nodehq/static/qr.js
