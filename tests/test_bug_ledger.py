@@ -115,6 +115,174 @@ def browser_guards(path: Path) -> set[str]:
     return reached & local
 
 
+def node_guards(path: Path) -> set[str]:
+    """Find enabled Node tests registered at module level or in nonempty array loops."""
+    root = path.parents[1]
+    runner = root / "scripts/test.sh"
+    relative = path.relative_to(root).as_posix()
+    if not runner.is_file() or f"node --test {relative}" not in runner.read_text(encoding="utf-8").splitlines():
+        return set()
+    source = path.read_text(encoding="utf-8")
+    if not re.search(r"""^import\s+test\s+from\s+["']node:test["'];?[ \t]*$""", source, re.M):
+        return set()
+
+    # Keep offsets so the original loop arrays can still be inspected.
+    chars = list(source)
+    i = 0
+    while i < len(source):
+        start = i
+        c = source[i]
+        if source.startswith("//", i):
+            end = source.find("\n", i)
+            i = len(source) if end < 0 else end
+        elif source.startswith("/*", i):
+            end = source.find("*/", i + 2)
+            i = len(source) if end < 0 else end + 2
+        elif c in "\"'`":
+            i += 1
+            while i < len(source):
+                if source[i] == "\\":
+                    i += 2
+                elif source[i] == c:
+                    i += 1
+                    break
+                else:
+                    i += 1
+        elif c == "/":
+            previous = "".join(chars[max(0, i - 80):i]).rstrip()
+            if not previous or previous[-1] in "=(:,[!&|?{};" or re.search(r"\breturn$", previous):
+                i += 1
+                in_class = False
+                while i < len(source) and source[i] != "\n":
+                    if source[i] == "\\":
+                        i += 2
+                        continue
+                    if source[i] == "[":
+                        in_class = True
+                    elif source[i] == "]":
+                        in_class = False
+                    elif source[i] == "/" and not in_class:
+                        i += 1
+                        break
+                    i += 1
+            else:
+                i += 1
+                continue
+        else:
+            i += 1
+            continue
+        i = min(i, len(source))
+        for j in range(start, i):
+            if chars[j] != "\n":
+                chars[j] = " "
+    code = "".join(chars)
+
+    pairs: dict[int, int] = {}
+    stack: list[int] = []
+    for i, c in enumerate(code):
+        if c in "([{":
+            stack.append(i)
+        elif c in ")]}" and stack:
+            pairs[stack.pop()] = i
+
+    registered: dict[str, bool] = {}
+
+    def skip_space(pos: int, end: int) -> int:
+        while pos < end and code[pos].isspace():
+            pos += 1
+        return pos
+
+    def skip_statement(pos: int, end: int) -> int:
+        control = re.match(r"(?:if|for|while|with)\b", code[pos:end])
+        if control:
+            opening = skip_space(pos + control.end(), end)
+            while opening < end and code[opening] not in "({" and code[opening] != "\n":
+                opening += 1
+            if opening < end and code[opening] == "(" and opening in pairs:
+                body = skip_space(pairs[opening] + 1, end)
+                if body >= end:
+                    return end
+                after = skip_statement(body, end)
+                following = skip_space(after, end)
+                if re.match(r"else\b", code[following:end]):
+                    after = skip_statement(skip_space(following + 4, end), end)
+                return max(after, pos + 1)
+        j = pos
+        while j < end:
+            c = code[j]
+            if c in "([{":
+                if j not in pairs:
+                    return end
+                j = pairs[j] + 1
+                continue
+            if c in ";\n":
+                return j + 1
+            j += 1
+        return end
+
+    def walk(start: int, end: int) -> None:
+        pos = start
+        while pos < end:
+            pos = skip_space(pos, end)
+            if pos >= end:
+                break
+            if code[pos] == ";":
+                pos += 1
+                continue
+            call = re.match(r"test(?:\.(skip|todo))?\s*\(", code[pos:end])
+            if call:
+                opening = pos + call.end() - 1
+                closing = pairs.get(opening)
+                if closing is None or closing >= end:
+                    return
+                cuts = [opening]
+                j = opening + 1
+                while j < closing:
+                    if code[j] in "([{" and j in pairs:
+                        j = pairs[j] + 1
+                        continue
+                    if code[j] == ",":
+                        cuts.append(j)
+                    j += 1
+                cuts.append(closing)
+                args = [code[a + 1:b].strip() for a, b in zip(cuts, cuts[1:])]
+                body = code[opening + 1:closing]
+                for a, b in zip(cuts, cuts[1:]):
+                    callback = re.match(r"\s*(?:async\s+)?function\s+(\w+)\s*\(", code[a + 1:b])
+                    if callback:
+                        name = callback.group(1)
+                        disabled = bool(call.group(1))
+                        disabled |= any(re.search(r"\b(?:skip|todo)\b", arg) or not arg.startswith("{")
+                                        for arg in args[1:-1] if arg and not re.match(r"(?:async\s+)?function\b", arg))
+                        disabled |= bool(re.search(r"\.\s*(?:skip|todo)\s*\(", body))
+                        registered[name] = registered.get(name, True) and not disabled
+                pos = closing + 1
+                continue
+            loop = re.match(r"for\s*\(\s*(?:const|let)\s+\w+\s+of\s+(\[[^\[\]]*\])\s*\)\s*\{", code[pos:end])
+            if loop:
+                opening = pos + loop.end() - 1
+                closing = pairs.get(opening)
+                if closing is None or closing >= end:
+                    return
+                array_start = pos + loop.start(1)
+                array_end = pos + loop.end(1)
+                original = source[array_start:array_end]
+                without_comments = re.sub(r"/\*.*?\*/|//[^\n]*", "", original, flags=re.S)
+                if any(c.strip() and c != "," for c in without_comments[1:-1]):
+                    before_return = code[opening + 1:closing]
+                    # A loop that exits early cannot guarantee that every registration runs.
+                    if not re.match(r"\s*(?:continue|break|return)\b", before_return):
+                        walk(opening + 1, closing)
+                pos = closing + 1
+                continue
+            if re.match(r"(?:return|throw)\b", code[pos:end]):
+                return
+            pos = max(skip_statement(pos, end), pos + 1)
+
+    walk(0, len(code))
+    return {name for name, enabled in registered.items() if name and enabled}
+
+
 def declared_tests(path: Path) -> set[str]:
     source = path.read_text(encoding="utf-8")
     if path.suffix == ".py":
@@ -129,6 +297,8 @@ def declared_tests(path: Path) -> set[str]:
                 and not any(isinstance(call, ast.Call) and ast.unparse(call.func) in {"pytest.skip", "pytest.xfail"}
                             for call in ast.walk(node))}
     if path.suffix == ".mjs":
+        if path.name.endswith(".test.mjs") and path.parent.name == "tests":
+            return node_guards(path)
         return browser_guards(path)
     code = masked(source)
     # SwiftPM lists disabled tests too. Check the traits in the source as well.
@@ -169,7 +339,7 @@ def check_ledger(text: str, root: Path, swift_tests: set[str] | None = None) -> 
         assert valid and len(prs) == len(set(prs)), f"{bug}: invalid PR {fix}"
         for ref in references.split(", "):
             match = re.fullmatch(
-                r"`(scripts/smoke-wheel\.py|tests/test_\w+\.py|tests/e2e/\w+\.mjs|"
+                r"`(scripts/smoke-wheel\.py|tests/test_\w+\.py|tests/e2e/\w+\.mjs|tests/[\w-]+\.test\.mjs|"
                 r"companion/macos-notch/Tests/\w+/\w+\.swift)::(\w+)`", ref,
             )
             assert match, f"{bug}: invalid test reference {ref}"
@@ -382,6 +552,42 @@ async function verifyClipboard(page) {
         scenarios.write_text(source.replace(call, replacement))
         with pytest.raises(AssertionError, match="missing test"):
             check_ledger(ref, tmp_path)
+
+
+def test_node_ledger_guards_require_enabled_registered_tests(tmp_path: Path) -> None:
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "scripts").mkdir()
+    file = "tests/helper-example.test.mjs"
+    path = tmp_path / file
+    runner = tmp_path / "scripts/test.sh"
+    runner.write_text(f"node --test {file}\n")
+    header = 'import test from "node:test";\n'
+    active = 'test("save", async function save(t) {});\n'
+    ledger = sample(f"`{file}::save`")
+    path.write_text(header + active)
+    check_ledger(ledger, tmp_path)
+    path.write_text(header + "for (const item of [1, 2]) {\n" + active + "}\n")
+    check_ledger(ledger, tmp_path)
+
+    disabled = [
+        header + "/*\n" + active + "*/\n",
+        header + "function unused() {\n" + active + "}\n",
+        header + active.replace("function save", "function saveOld"),
+        header + active.replace("async function", "{skip: true}, async function"),
+        header + active.replace("async function", "{todo: true}, async function"),
+        header + active.replace("test(", "test.skip("),
+        header + active.replace("(t) {}", "(t) { t.skip(); }"),
+        header + "if (false) {\n" + active + "}\n",
+        header + active + active.replace("async function", "{skip: true}, async function"),
+    ]
+    for source in disabled:
+        path.write_text(source)
+        with pytest.raises(AssertionError, match="missing test"):
+            check_ledger(ledger, tmp_path)
+    path.write_text(header + active)
+    runner.write_text(f"# node --test {file}\n")
+    with pytest.raises(AssertionError, match="missing test"):
+        check_ledger(ledger, tmp_path)
 
 
 def test_rejects_disabled_or_undiscovered_swift_tests(tmp_path: Path) -> None:
@@ -632,7 +838,24 @@ def test_readme_serve_ports_match() -> None:
     examples = re.findall(r"tailscale serve --bg [^`\n]+", (ROOT / "README.md").read_text())
     assert len(examples) >= 2
     for command in examples:
-        assert re.search(r"--https=(\d+) http://[^ ]+:\1$", command)
+        assert _serve_ports_match(command), command
+    # The helper uses raw TCP because the dashboard connects to numeric Tailscale addresses.
+    assert any(command.startswith("tailscale serve --bg --tcp=") for command in examples)
+    assert _serve_ports_match("tailscale serve --bg --tcp=8841 tcp://127.0.0.1:8841")
+    assert not _serve_ports_match("tailscale serve --bg --tcp=8841 tcp://127.0.0.1:8842")
+    assert not _serve_ports_match("tailscale serve --bg --https=8840 http://127.0.0.1:8842")
+    assert not _serve_ports_match("tailscale serve --bg --tcp=8841 http://127.0.0.1:8841")
+
+
+def _serve_ports_match(command: str) -> bool:
+    match = re.fullmatch(
+        r"tailscale serve --bg --(https|tcp)=(\d+) (https?|tcp)://[^ ]+:(\d+)", command
+    )
+    if not match:
+        return False
+    listener, port, target, target_port = match.groups()
+    expected = "http" if listener == "https" else "tcp"
+    return target == expected and port == target_port
 
 
 def test_local_demo_documentation() -> None:

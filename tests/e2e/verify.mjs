@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { createServer } from "node:net";
 import { once } from "node:events";
 import path from "node:path";
-import { verifyLive, verifyReadOnly, verifyFeedback, verifyIdle } from "./regressions.mjs";
+import { verifyHelperCards, verifyLive, verifyReadOnly, verifyFeedback, verifyIdle } from "./regressions.mjs";
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const PROOF_DIR = path.resolve(process.env.NODEHQ_PROOF_DIR || path.join(ROOT, "proof"));
@@ -171,11 +171,16 @@ echo '{"BackendState":"Running","Self":{"HostName":"lab","OS":"linux","Online":t
 
 const browser = await chromium.launch(launchOptions);
 try {
-  await withServer("live", url => verifyLive(browser, url, screenshot, assertNoHorizontalOverflow));
+  await withServer("live", verifyLiveWithHelpers);
   await withServer("hosted", url => verifyReadOnly(browser, url));
   await withServer("demo", verifyDemo);
 } finally {
   await browser.close();
+}
+
+async function verifyLiveWithHelpers(url) {
+  await verifyLive(browser, url, screenshot, assertNoHorizontalOverflow);
+  await verifyHelperCards(browser, url, screenshot, assertNoHorizontalOverflow);
 }
 
 async function verifyDemo(BASE_URL) {

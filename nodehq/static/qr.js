@@ -319,7 +319,7 @@ async function copyLink(dialog, url) {
   }
 }
 
-export function showDeviceQR(device, state) {
+export function showDeviceQR(device, state, restoreFocus) {
   const demo = state.demo || state.serverDemo || state.readOnly;
   const url = shareUrlForDevice(device, { demo, origin: location.origin });
   const dialog = document.createElement("dialog");
@@ -371,6 +371,9 @@ export function showDeviceQR(device, state) {
   dialog.addEventListener("close", () => {
     clearTimeout(timer);
     dialog.remove();
+    // Native restoration handles an intact trigger. A fleet redraw can have
+    // detached it, leaving focus on the document instead.
+    if (document.activeElement === document.body) restoreFocus?.();
   });
   document.body.append(dialog);
   dialog.showModal();

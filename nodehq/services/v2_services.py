@@ -438,7 +438,7 @@ def sanitize_filename(filename: str) -> str:
         raise InvalidFilenameError(
             f"filename must contain a real name: {filename!r}"
         )
-    if is_denied_path_segment(stripped):
+    if is_denied_path_segment(filename) or (stripped != filename and is_denied_path_segment(stripped)):
         raise InvalidFilenameError("Restricted upload filename")
     return stripped
 
@@ -676,7 +676,10 @@ class ChunkedUploadManager:
 
     def init_upload(self, filename: str, total_size: int, sha256: Optional[str] = None,
                     *, chunk_size: int | None = None) -> str:
+        from nodehq.security import check_upload_destination
+
         safe_name = sanitize_filename(filename)
+        check_upload_destination(Path(self.root), Path(self.root) / safe_name)
         size = self.chunk_size if chunk_size is None else chunk_size
         if type(size) is not int or not 1 <= size <= MAX_CHUNK_SIZE:
             raise ValueError(f"chunk_size must be an integer between 1 and {MAX_CHUNK_SIZE}")
@@ -773,6 +776,8 @@ class ChunkedUploadManager:
             return self._complete(upload_id, sha256)
 
     def _complete(self, upload_id, sha256):
+        from nodehq.security import check_upload_destination
+
         meta = self._load_meta(upload_id)
         expected = _normalize_sha256(sha256)
         upload_dir = self._upload_dir(upload_id)
@@ -810,6 +815,7 @@ class ChunkedUploadManager:
             name = sanitize_filename(meta["filename"])
             while True:
                 destination = _unique_destination(self.root, name)
+                check_upload_destination(Path(self.root), Path(destination))
                 try:
                     _publish_upload(assembled, destination)
                 except FileExistsError:

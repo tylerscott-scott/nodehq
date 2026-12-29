@@ -5,32 +5,36 @@ import html
 import os
 import json
 import logging
+import secrets
 import socket
 import threading
 import time
 from collections import deque
-from contextlib import asynccontextmanager, contextmanager, suppress
+from collections.abc import Iterator
+from contextlib import ExitStack, asynccontextmanager, contextmanager, suppress
 from urllib.parse import quote
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.exceptions import RequestValidationError
 from fastapi.exception_handlers import request_validation_exception_handler
 from pydantic import BaseModel, Field, StrictBool, StrictInt, StrictStr
 from starlette.background import BackgroundTask
 from starlette.requests import HTTPConnection
-from fastapi.staticfiles import StaticFiles
+from starlette.staticfiles import NotModifiedResponse, StaticFiles
+from starlette.types import Receive, Scope, Send
 
 from nodehq import __version__
 from nodehq.audit import configure_audit, record
 from nodehq.config import Settings, enabled, load_settings, validate_bind
 from nodehq.security import PathTraversalError, is_denied_path_segment, verify_host, verify_mutating_origin, verify_request_access, verify_ws_access
 from nodehq.services.clipboard import ClipNotFound, Kind
-from nodehq.services.files import list_directory, preview_file, open_shared_file
+from nodehq.services.files import list_directory, open_asset, open_shared_file, preview_file
 from nodehq.services.fleet import get_fleet_status
 from nodehq.services.local_ai import LocalAITelemetryService
+from nodehq.services.remote_helper import HelperStats
 from nodehq.services.screen import capture_live_screen, get_screen_info, render_demo_snapshot_png
 from nodehq.services.terminal import TerminalManager
 from nodehq.services.transfers import TransferError, TransferStore
@@ -96,18 +100,79 @@ def _parse_range(header: str, size: int) -> tuple[int, int] | None:
     first, last = first.strip(), last.strip()
     if not first and not last:
         return None
+    if any(len(part) > 20 or not part.isascii() or not part.isdecimal()
+           for part in (first, last) if part):
+        return None
     if not first:
-        if not last.isdigit() or int(last) == 0:
+        if int(last) == 0:
             return None
         length = min(int(last), size)
         return size - length, size - 1
-    if not first.isdigit() or (last and not last.isdigit()):
-        return None
     start = int(first)
     end = min(int(last), size - 1) if last else size - 1
     if start >= size or end < start:
         return None
     return start, end
+
+
+def _asset_ranges(header: str, size: int) -> list[tuple[int, int]]:
+    """Bound work and merge overlaps so a response reads at most the asset size."""
+    unit, _, value = header.partition("=")
+    if unit.strip().lower() != "bytes" or value.count(",") >= 100:
+        return []
+    spans = sorted(span for part in value.split(",")
+                   if (span := _parse_range("bytes=" + part, size)) is not None)
+    merged: list[tuple[int, int]] = []
+    for start, end in spans:
+        if merged and start <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+class _AssetStream(StreamingResponse):
+    """Own the verified descriptor throughout ASGI delivery, including cancellation."""
+
+    def __init__(self, handle: BinaryIO, spans: list[tuple[int, int]], size: int,
+                 headers: dict[str, str], status: int) -> None:
+        self.handle = handle
+        prefixes: list[bytes] = []
+        closing = b""
+        if len(spans) > 1:
+            boundary = secrets.token_hex(16)
+            closing = f"--{boundary}--\r\n".encode("ascii")
+            length = len(closing)
+            for start, end in spans:
+                prefix = (f"--{boundary}\r\nContent-Type: {headers['content-type']}\r\n"
+                          f"Content-Range: bytes {start}-{end}/{size}\r\n\r\n").encode("ascii")
+                prefixes.append(prefix)
+                length += len(prefix) + (end - start + 1) + 2
+            headers["content-length"] = str(length)
+            headers["content-type"] = f"multipart/byteranges; boundary={boundary}"
+
+        def chunks() -> Iterator[bytes]:
+            for index, (start, end) in enumerate(spans):
+                if prefixes:
+                    yield prefixes[index]
+                handle.seek(start)
+                remaining = end - start + 1
+                while remaining:
+                    data = handle.read(min(remaining, 65536))
+                    if not data:
+                        return
+                    remaining -= len(data)
+                    yield data
+                if prefixes:
+                    yield b"\r\n"
+            if prefixes:
+                yield closing
+
+        super().__init__(chunks(), status_code=status, headers=headers)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        with self.handle:
+            await super().__call__(scope, receive, send)
 
 
 SECURITY_HEADERS = {
@@ -222,6 +287,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             yield
         finally:
+            await helpers.close()
             for task in (sweep, transfer_sweep):
                 task.cancel()
                 with suppress(asyncio.CancelledError):
@@ -328,13 +394,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "read_only": cfg.hosted_demo}
 
     # --- Fleet & Constellation & WoL ---
+    helpers = HelperStats(cfg.file_browser_root, STATIC_DIR)
+
     @app.get("/api/fleet")
-    def api_fleet(demo: bool | None = Query(default=None)) -> dict[str, Any]:
-        return get_fleet_status(
-            demo=_is_demo(demo),
-            windows_hostname=app.state.settings.windows_agent_hostname,
-            wol_allowlist=cfg.wol_allowlist,
-        )
+    async def api_fleet(demo: bool | None = Query(default=None)) -> dict[str, Any]:
+        simulated = _is_demo(demo)
+        discovery = None if simulated else helpers.begin_discovery()
+        try:
+            # Leave time for the client to handle a failure before its 12s deadline.
+            async with asyncio.timeout(10):
+                fleet, snapshot = await helpers.config_call(
+                    get_fleet_status,
+                    demo=simulated,
+                    windows_hostname=app.state.settings.windows_agent_hostname,
+                    wol_allowlist=cfg.wol_allowlist,
+                )
+        except TimeoutError:
+            raise HTTPException(status_code=503, detail="Fleet data unavailable") from None
+        if discovery is not None and snapshot is not None:
+            fleet.update(await helpers.attach(
+                fleet["devices"], discovery_available=fleet.get("tailnet") != "unavailable",
+                discovery=discovery, snapshot=snapshot,
+            ))
+        return fleet
+
+    @app.get("/api/fleet/helpers")
+    async def api_helpers(demo: bool | None = Query(default=None)) -> dict[str, Any]:
+        return {} if _is_demo(demo) else await helpers.poll()
 
     @app.get("/api/fleet/topology")
     def api_fleet_topology(demo: bool | None = Query(default=None)) -> dict[str, Any]:
@@ -524,6 +610,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         manager = app.state.v2.uploads(_is_demo(demo))
         try:
             uid = manager.init_upload(payload.filename, payload.total_size, chunk_size=payload.chunk_size)
+        except PathTraversalError:
+            raise
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         return {"upload_id": uid, "filename": payload.filename.strip(), "chunk_size": payload.chunk_size}
@@ -551,6 +639,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         manager = app.state.v2.uploads(_is_demo(demo))
         try:
             return manager.complete(payload.upload_id, payload.sha256)
+        except PathTraversalError:
+            raise
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
@@ -865,33 +955,57 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         record(request, "screen.input", "simulated" if _is_demo(demo) else "posted" if result["applied"] else "unavailable")
         return result
 
-    if STATIC_DIR.exists():
-        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+    # Use the same descriptor checks for every public asset URL. FileResponse
+    # supplies metadata only: opening the pathname again could serve a swap.
+    static = StaticFiles(directory=STATIC_DIR, check_dir=False)
+
+    @app.api_route("/static/{path:path}", methods=["GET", "HEAD"], name="static", include_in_schema=False)
+    def asset(request: Request, path: str) -> Response:
+        try:
+            handle = open_asset(STATIC_DIR, path)
+        except (OSError, ValueError):
+            raise HTTPException(404, "Asset unavailable") from None
+        with ExitStack() as stack:
+            stack.callback(handle.close)
+            info = os.fstat(handle.fileno())
+            headers = FileResponse(path, stat_result=info).headers
+            if static.is_not_modified(headers, request.headers):
+                return NotModifiedResponse(headers)
+            spans, status = [(0, info.st_size - 1)], 200
+            requested = request.headers.get("range")
+            validator = request.headers.get("if-range")
+            if requested and validator in (None, headers["etag"], headers["last-modified"]):
+                spans = _asset_ranges(requested, info.st_size)
+                if not spans:
+                    return Response(status_code=416, headers={"Content-Range": f"bytes */{info.st_size}"})
+                status = 206
+                if len(spans) == 1:
+                    start, end = spans[0]
+                    headers["Content-Range"] = f"bytes {start}-{end}/{info.st_size}"
+                    headers["Content-Length"] = str(end - start + 1)
+            stream = _AssetStream(handle, spans, info.st_size, dict(headers), status)
+            if request.method == "HEAD":
+                return Response(status_code=status, headers=stream.headers)
+            stack.pop_all()  # The stream now owns the handle.
+            return stream
 
     @app.get("/og.jpg", include_in_schema=False)
-    async def open_graph_image() -> Response:
-        og_path = STATIC_DIR / "og.jpg"
-        if not og_path.is_file():
-            raise HTTPException(404, "Preview image unavailable")
-        return Response(content=og_path.read_bytes(), media_type="image/jpeg",
-                        headers={"Cache-Control": "public, max-age=86400"})
+    def open_graph_image(request: Request) -> Response:
+        response = asset(request, "og.jpg")
+        response.headers["Cache-Control"] = "public, max-age=86400"
+        return response
 
     @app.get("/favicon.ico", include_in_schema=False)
-    async def favicon() -> Response:
-        icon_path = STATIC_DIR / "icon-192.png"
-        if icon_path.exists():
-            return Response(content=icon_path.read_bytes(), media_type="image/png",
-                            headers={"Cache-Control": "public, max-age=86400"})
-        return Response(status_code=404)
+    def favicon(request: Request) -> Response:
+        response = asset(request, "icon-192.png")
+        response.headers["Cache-Control"] = "public, max-age=86400"
+        return response
 
     @app.get("/", response_class=HTMLResponse)
-    async def index(request: Request) -> HTMLResponse:
+    def index(request: Request) -> Response:
         if _direct_loopback_live_browser(request, cfg):
-            return HTMLResponse(await asyncio.to_thread(_serve_setup_page, cfg))
-        index_path = STATIC_DIR / "index.html"
-        if not index_path.exists():
-            return HTMLResponse("<h1>NodeHQ</h1><p>Frontend not built.</p>")
-        return HTMLResponse(index_path.read_text(encoding="utf-8"))
+            return HTMLResponse(_serve_setup_page(cfg))
+        return asset(request, "index.html")
 
     return app
 

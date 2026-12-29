@@ -1,0 +1,233 @@
+// Live cards update in place so a poll never replaces focused actions or open menus.
+const notes = {pending: "Checking helper…", stale: "Stale", offline: "Helper offline", simulated: "Simulated"};
+
+function reading(label, value, capacity = false) {
+  const kind = capacity ? "capacity" : "percent";
+  if (value == null) {
+    return `<div class="${kind}"><span>${label}</span><strong>—<span class="sr-only"> unavailable</span></strong></div>`;
+  }
+  const percent = capacity ? 100 * value.used / value.total : value;
+  let text = Math.round(percent) + "%";
+  if (capacity) {
+    const unit = value.total >= 1024 ** 4 ? 4 : value.total >= 1024 ** 3 ? 3 : 2;
+    const size = bytes => Number((bytes / 1024 ** unit).toFixed(unit === 4 ? 2 : 1));
+    text = `${size(value.used)} / ${size(value.total)} ${["MiB", "GiB", "TiB"][unit - 2]}`;
+  }
+  return `<div class="${kind}">
+    <span aria-hidden="true">${label}</span><strong aria-hidden="true">${text}</strong>
+    <meter min="0" max="100" value="${percent}" aria-label="${label} usage" aria-valuetext="${text.replace(" / ", " of ")} used"></meter>
+  </div>`;
+}
+
+function rows(sample = {}) {
+  return reading("CPU", sample.cpu_pct) + reading("GPU", sample.gpu_pct)
+    + reading("RAM", sample.ram, true) + reading("Disk", sample.disk, true);
+}
+
+export function helperStats(sample) {
+  return `<div class="helper-stats" role="group" aria-label="Device stats">
+    <div class="helper-values">${rows(sample)}</div>
+    <div class="helper-note" aria-hidden="true">${notes[sample.state] || ""}</div>
+    <span class="sr-only" role="status" aria-atomic="true">${notes[sample.state] || ""}</span>
+  </div>`;
+}
+
+// Inventory and sample polling share the same access boundary. A 401 or
+// 403 is conclusive even if the error body never arrives.
+export async function readFleetResponse(response, signal, onDenied) {
+  if (response.ok) return response.json();
+  const missingAccess = response.status === 503 &&
+    (await response.json().catch(() => null))?.detail === "No authentication credentials configured";
+  if (!signal.aborted && (missingAccess || response.status === 401 || response.status === 403)) {
+    onDenied?.(response.status);
+  }
+}
+
+// Grid stretch normally equalizes cards within each row. Measure those rows
+// with their original metrics so only paired cards grow to fit the new panel.
+function preserveLiveRows(grid, signal) {
+  const plain = [...grid.querySelectorAll(".hw-live")].filter(card => !card.querySelector(".helper-stats"));
+  if (!plain.length) return;
+  function measure() {
+    grid.classList.add("measure-live");
+    for (const card of plain) card.style.removeProperty("height");
+    const heights = plain.map(card => card.getBoundingClientRect().height);
+    grid.classList.remove("measure-live");
+    plain.forEach((card, i) => {
+      if (heights[i]) card.style.height = heights[i] + "px";
+    });
+  }
+  // Observe intrinsic content, not the heights we set. This also handles
+  // images loading, wrapping buttons and expanding Other Tailnet Nodes.
+  const resize = new ResizeObserver(measure);
+  for (const child of grid.querySelectorAll(".hw-live > :not(.hw-metrics)")) resize.observe(child);
+  signal.addEventListener("abort", () => resize.disconnect(), {once: true});
+  measure();
+}
+
+let sequence = 0;
+export function startStatsRequest() {
+  return {order: ++sequence, mono: performance.now(), wall: Date.now()};
+}
+
+// Both endpoints carry the same cached observations. Compare timestamps only
+// within one pairing, and count time in transit against both local clocks.
+const observations = new Map();
+function remember(device, started) {
+  const {id, helper} = device;
+  const previous = observations.get(id);
+  if (!helper || helper.state === "simulated") {
+    observations.delete(id);
+    return;
+  }
+  if (previous?.helper === helper) return; // Local redraw.
+  const sameSeries = previous && previous.helper.series === helper.series;
+  // The server assigns generations when it observes a replacement. Neither
+  // the browser's request order nor the two devices' clocks can order them.
+  const [epoch, generation = 0] = (helper.series || "").split(":");
+  const retired = previous?.retired ?? new Set();
+  if (retired.has(epoch) || (previous?.epoch === epoch && Number(generation) < previous.generation)) {
+    device.helper = previous.helper;
+    return;
+  }
+  if (previous?.epoch && previous.epoch !== epoch) retired.add(previous.epoch);
+  const repeat = sameSeries && previous.helper.timestamp === helper.timestamp;
+  // A pending response may have been captured before the first successful poll.
+  const newer = sameSeries && helper.timestamp > (previous.helper.timestamp ?? 0);
+  const older = sameSeries && (helper.timestamp ?? 0) < previous.helper.timestamp;
+  if (older || (sameSeries && !newer && previous.order > started.order)) {
+    device.helper = previous.helper;
+    if (!repeat) return;
+  }
+  const ms = helper.state === "live" ? helper.fresh_ms ?? 0 : Infinity;
+  observations.set(id, {
+    helper: device.helper, epoch, generation: Number(generation), retired,
+    order: sameSeries ? Math.max(started.order, previous.order) : started.order,
+    mono: Math.min(started.mono + ms, repeat ? previous.mono : Infinity),
+    wall: Math.min(started.wall + ms, repeat ? previous.wall : Infinity),
+  });
+}
+
+let activePoll;
+export function pauseHelpers(fleet) {
+  fleet.helpers_pending = true;
+  for (const device of fleet.devices) {
+    if (device.helper) device.helper.state = "offline";
+  }
+  activePoll?.abort();
+}
+
+export function watchHelpers(grid, fleet, reloadFleet, started = startStatsRequest(), onDenied) {
+  activePoll?.abort();
+  const devices = new Map((fleet.devices || []).map(d => [d.id, d]));
+  for (const id of observations.keys()) if (!devices.has(id)) observations.delete(id);
+  const restored = new Set();
+  for (const device of devices.values()) {
+    const incoming = device.helper;
+    remember(device, started);
+    if (device.helper && (fleet.helpers_pending || device.retained)) device.helper.state = "offline";
+    if (device.helper !== incoming) restored.add(device.id);
+  }
+  if (!grid.querySelector(".helper-stats")) return;
+  activePoll = new AbortController();
+  const {signal} = activePoll;
+  preserveLiveRows(grid, signal);
+  if (fleet.mode !== "live") return;
+
+  const cards = [...grid.querySelectorAll(".helper-stats")].map(block => {
+    const device = devices.get(block.closest("[data-device-id]").dataset.deviceId);
+    if (restored.has(device.id)) block.querySelector(".helper-values").innerHTML = rows(device.helper);
+    return {block, device};
+  });
+
+  // Expire the label independently of network activity, including a hidden tab.
+  function showStatus(card) {
+    clearTimeout(card.expiry);
+    const {block, device} = card;
+    if (device.helper?.state === "live") {
+      const deadline = observations.get(device.id);
+      const ms = Math.min(deadline.mono - performance.now(), deadline.wall - Date.now());
+      if (ms > 0) {
+        card.expiry = setTimeout(() => showStatus(card), Math.ceil(ms));
+      } else {
+        deadline.mono = 0; // A clock correction cannot revive this sample.
+        device.helper.state = "stale";
+      }
+    }
+    const state = device.helper?.state ?? "offline";
+    if (state === card.state) return;
+    block.querySelector(".helper-note").textContent = notes[state] || "";
+    const message = state === "live" ? "Helper live" : notes[state];
+    const status = block.querySelector('[role="status"]');
+    status.textContent = `${device.name || device.hostname || device.id}. ${message}`;
+    card.state = state;
+  }
+
+  let timer;
+  let request;
+  signal.addEventListener("abort", () => {
+    clearTimeout(timer);
+    for (const card of cards) {
+      clearTimeout(card.expiry);
+      if (fleet.helpers_pending) showStatus(card);
+    }
+    request?.abort();
+  }, {once: true});
+
+  async function update() {
+    const changes = new Map();
+    try {
+      if (document.hidden || !grid.getClientRects().length) return;
+      request = new AbortController();
+      const started = startStatsRequest();
+      const deadline = setTimeout(() => request.abort(), 9000);
+      let samples;
+      try {
+        const cancelled = new Promise(resolve => {
+          request.signal.addEventListener("abort", () => resolve(null), {once: true});
+        });
+        const pollSignal = request.signal;
+        const response = fetch("/api/fleet/helpers", {signal: pollSignal})
+          .then(res => readFleetResponse(res, pollSignal, onDenied));
+        samples = await Promise.race([response, cancelled]);
+      } catch {
+        // Keep the last reading and mark it offline until a poll succeeds.
+      } finally {
+        clearTimeout(deadline);
+      }
+      if (signal.aborted) return;
+      for (const card of cards) {
+        const {block, device} = card;
+        const previous = device.helper.series;
+        if (samples && !Object.prototype.hasOwnProperty.call(samples, device.id)) {
+          observations.delete(device.id);
+          delete device.helper;
+          changes.set(device.id, null);
+        } else {
+          const sample = samples?.[device.id];
+          // A retained card can lose its pairing, but cannot show new metrics
+          // until inventory confirms the device again.
+          if (device.retained && (!sample || sample.series === previous)) continue;
+          device.helper = device.retained ? {state: "offline", series: sample.series}
+            : sample ?? {...device.helper, state: "offline"};
+          remember(device, started);
+          if (device.helper.series !== previous) changes.set(device.id, device.helper.series);
+        }
+        block.querySelector(".helper-values").innerHTML = rows(device.helper);
+        showStatus(card);
+      }
+      // A previously unpaired device has no metric block to update in place.
+      for (const [id, sample] of Object.entries(samples || {})) {
+        if (devices.has(id) && !devices.get(id).helper) changes.set(id, sample.series);
+      }
+      if (changes.size && reloadFleet) await reloadFleet(changes);
+    } finally {
+      if (!signal.aborted && !(changes.size && reloadFleet)) timer = setTimeout(update, 5000);
+    }
+  }
+  const refreshStatus = () => cards.forEach(showStatus);
+  document.addEventListener("visibilitychange", refreshStatus, {signal});
+  window.addEventListener("pageshow", refreshStatus, {signal});
+  refreshStatus();
+  if (!fleet.helpers_pending && cards.some(({device}) => !device.retained)) update();
+}
