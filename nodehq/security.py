@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import fnmatch
+from contextlib import contextmanager
+from contextvars import ContextVar
 import hmac
 import ipaddress
 import os
@@ -38,6 +40,41 @@ class ConfigInspectionError(PathTraversalError):
     """The config identity is unknown, so only verified package bytes are safe."""
 
 
+
+_listing_config: ContextVar[tuple[Path, os.stat_result | None] | None] = ContextVar(
+    "listing_config", default=None)
+
+
+def _config_identity() -> tuple[Path, os.stat_result | None]:
+    config = devices_path()
+    try:
+        return config, config.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return config, None
+
+
+@contextmanager
+def cached_config_checks():
+    """Reuse one configuration identity for every file in a directory listing."""
+    token = _listing_config.set(_config_identity())
+    try:
+        yield
+    finally:
+        _listing_config.reset(token)
+
+
+def config_identity_changed() -> bool:
+    cached = _listing_config.get()
+    if cached is None:
+        return False
+    config, info = _config_identity()
+    if config != cached[0]:
+        return True
+    if (info is None) != (cached[1] is None):
+        return True
+    return info is not None and cached[1] is not None and not os.path.samestat(info, cached[1])
+
+
 def is_denied_path_segment(name: str) -> bool:
     """Block dotfiles/dotdirs and sensitive secret/database filenames."""
     if not name:
@@ -50,7 +87,8 @@ def is_denied_path_segment(name: str) -> bool:
 
 def check_device_config(target: Path, info: os.stat_result | None = None) -> None:
     """Protect config symlink targets and aliases, including Windows short names."""
-    config = devices_path()
+    cached = _listing_config.get()
+    config = cached[0] if cached is not None else devices_path()
     try:
         actual, private = target.resolve(), config.resolve()
         # Also reserve a not-yet-created upload destination, including a
@@ -58,7 +96,10 @@ def check_device_config(target: Path, info: os.stat_result | None = None) -> Non
         if (actual == private or (sys.platform == "darwin"
                                   and str(actual).casefold() == str(private).casefold())):
             raise PathTraversalError("Device configuration is private")
-        if os.path.samestat(config.stat(), info if info is not None else target.stat()):
+        config_info = cached[1] if cached is not None else config.stat()
+        if config_info is None:
+            return
+        if os.path.samestat(config_info, info if info is not None else target.stat()):
             raise PathTraversalError("Device configuration is private")
     except (FileNotFoundError, NotADirectoryError):
         return  # No existing identity to compare.

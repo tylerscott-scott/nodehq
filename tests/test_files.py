@@ -498,3 +498,31 @@ def test_transfer_rechecks_manifest_before_windows_publication(client, monkeypat
     monkeypatch.setattr(winfiles, "WINDOWS", True)
     digest = hashlib.sha256(b"").hexdigest()
     assert client.post(f"/api/transfers/{tid}/complete", json={"sha256": digest}).status_code == 400
+
+
+def test_directory_listing_reads_config_identity_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from nodehq.services.files import list_directory
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    for i in range(30):
+        (shared / f"note-{i}.txt").write_text("ok")
+    config = tmp_path / "devices.local.json"
+    config.write_text("{}")
+    os.link(config, shared / "alias.txt")
+    monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(config))
+    calls = 0
+    original = Path.stat
+
+    def counted(self: Path, *args: object, **kwargs: object) -> os.stat_result:
+        nonlocal calls
+        if self == config:
+            calls += 1
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", counted)
+    listing = list_directory(shared)
+    names = [entry["name"] for entry in listing["entries"]]
+    assert "alias.txt" not in names
+    assert "note-0.txt" in names
+    assert calls <= 3

@@ -1,5 +1,15 @@
 # Bug ledger
 
+## 2026-12-29 · CC-382 · Live stats final review
+
+Fixes for draft PR #30 on `cc7-nodehq-live-stats-helper`.
+
+| Symptom | Cause and fix | Regression |
+| --- | --- | --- |
+| Repeated stalled configuration reads could block uploads and terminal work | Timed-out reads kept running on the shared default executor. Run configuration reads on a small dedicated pool and refuse new reads while both slots are still occupied. | `tests/test_remote_helper.py::test_repeated_config_stalls_do_not_block_other_dashboard_work` |
+| An automatic refresh could move the Options selection onto Wake | The menu kept its numeric index when the action list changed. Keep the previously selected action, and select nothing if that action disappeared. | `tests/helper-stats.test.mjs::menuSelection` |
+| Listing a folder rechecked the private config identity for every file | Each path check stated the config again. Reuse one config identity for the listing and repeat the listing if that identity changed before it returned. | `tests/test_files.py::test_directory_listing_reads_config_identity_once` |
+
 ## 2026-12-29 · CC-382 · Live stats review round 10
 
 Local fixes for draft PR #30 on `cc7-nodehq-live-stats-helper`.
@@ -155,3 +165,5 @@ Local fixes on `cc7-nodehq-live-stats-helper`. No pull request opened.
 - Test every route to a private file, including aliases and collision names.
 - Compare mixed rows with different action counts against the original unpaired layout.
 - Bound the operation holding a slot as well as the socket using it.
+- Keep blocking configuration reads off the shared executor, and bound how many stalled reads can be outstanding.
+- When a menu is rebuilt, keep the selected action by identity, not by position.

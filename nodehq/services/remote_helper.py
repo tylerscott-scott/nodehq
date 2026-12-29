@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import functools
+from concurrent.futures import ThreadPoolExecutor
 import json
 import socket
 import time
@@ -176,6 +178,9 @@ async def read_snapshot(reader: asyncio.StreamReader, protocol: h11.Connection) 
             raise ValueError
 
 
+CONFIG_WORKERS = 2
+
+
 class HelperStats:
     """One cache per app. Fleet requests only look up state, never wait for I/O to a peer."""
 
@@ -190,10 +195,26 @@ class HelperStats:
         self._discovery = object()
         self._next_discovery = 0.0
         self._config_lock = asyncio.Lock()
+        # Config reads run on their own small pool. A stalled filesystem call
+        # keeps its slot until it really finishes, so repeated stalls cannot
+        # occupy the default executor that uploads and the terminal use.
+        self._config_pool = ThreadPoolExecutor(max_workers=CONFIG_WORKERS, thread_name_prefix="nodehq-config")
+        self._config_jobs: set[asyncio.Future[Any]] = set()
         self._reading: asyncio.Task[tuple[dict[str, Pair | None], Generation | None]] | None = None
         self._validation: asyncio.Task[Generation] | None = None
         self._batch: asyncio.Task[None] | None = None
         self.next_poll = 0.0
+
+
+    async def config_call(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """Run a blocking configuration read on the bounded config pool."""
+        self._config_jobs = {job for job in self._config_jobs if not job.done()}
+        if len(self._config_jobs) >= CONFIG_WORKERS:
+            raise TimeoutError("configuration reader busy")
+        job = asyncio.get_running_loop().run_in_executor(
+            self._config_pool, functools.partial(fn, *args, **kwargs))
+        self._config_jobs.add(job)
+        return await job
 
     def begin_discovery(self) -> object:
         """Reserve the inventory update before starting the blocking status lookup."""
@@ -210,7 +231,7 @@ class HelperStats:
         discovery = self._discovery
         try:
             async with asyncio.timeout(POLL_DEADLINE):
-                inventory, snapshot = await asyncio.to_thread(fleet.get_fleet_status, wol_allowlist=())
+                inventory, snapshot = await self.config_call(fleet.get_fleet_status, wol_allowlist=())
         except TimeoutError:
             return
         if inventory["tailnet"] != "unavailable" and snapshot is not None:
@@ -239,7 +260,7 @@ class HelperStats:
                 observed = snapshot.generation if snapshot else None
                 if observed is None and self._validation is not None and self._validation.done():
                     try:
-                        observed = await asyncio.to_thread(_generation)
+                        observed = await self.config_call(_generation)
                     except (OSError, RuntimeError):
                         return {"helpers_pending": True}
                 entries, generation = await self._read(snapshot=snapshot)
@@ -266,7 +287,7 @@ class HelperStats:
             if generation is not None:
                 if self._validation is None or self._validation.cancelled():
                     self._validation = asyncio.create_task(
-                        asyncio.wait_for(asyncio.to_thread(_generation), AUTH_TIMEOUT)
+                        asyncio.wait_for(self.config_call(_generation), AUTH_TIMEOUT)
                     )
                 try:
                     current = await asyncio.shield(self._validation)
@@ -284,7 +305,7 @@ class HelperStats:
     async def _display_read(self, snapshot: DeviceSnapshot | None) -> tuple[dict[str, Pair | None], Generation | None]:
         try:
             async with asyncio.timeout(AUTH_TIMEOUT):
-                return await asyncio.to_thread(self._load, snapshot)
+                return await self.config_call(self._load, snapshot)
         except TimeoutError:
             return {}, None
 
@@ -381,7 +402,7 @@ class HelperStats:
             async with asyncio.timeout(AUTH_TIMEOUT), self._config_lock:
                 # Always read independently before a dispatch. A display
                 # result can neither authorize it nor reverse a newer change.
-                entries, generation = await asyncio.to_thread(self._load)
+                entries, generation = await self.config_call(self._load)
                 if generation is None:
                     return None
                 pending = self._reading
@@ -411,7 +432,7 @@ class HelperStats:
                 return None, None, None
             async with asyncio.timeout(AUTH_TIMEOUT):
                 ownership = await asyncio.to_thread(_current_addresses)
-                if generation != await asyncio.to_thread(_generation):
+                if generation != await self.config_call(_generation):
                     return None, None, None
         except (TimeoutError, OSError, RuntimeError):
             return None, None, None
@@ -569,6 +590,10 @@ class HelperStats:
         if self._batch and not self._batch.done():
             self._batch.cancel()
             await asyncio.gather(self._batch, return_exceptions=True)
+        self._config_pool.shutdown(wait=False, cancel_futures=True)
+        pending = [job for job in self._config_jobs if not job.done()]
+        if pending:
+            await asyncio.wait(pending, timeout=AUTH_TIMEOUT)
         for task in (self._reading, self._validation):
             if task:
                 task.cancel()

@@ -1887,7 +1887,13 @@ function refreshOpenMenu() {
     setDeviceMenuHeader(device);
   }
   const focused = qs("cmd-list").contains(document.activeElement);
+  const previous = cmdState.filtered[cmdState.selectedIdx];
   renderCmdList();
+  // Keep the same action selected. If it disappeared, select nothing so
+  // Enter cannot run a different action, such as Wake.
+  const index = previous ? cmdState.filtered.findIndex(a => a.title === previous.title && a.category === previous.category) : -1;
+  cmdState.selectedIdx = index;
+  qs("cmd-list").querySelectorAll(".cmd-item").forEach((b) => b.classList.toggle("selected", Number(b.dataset.cmdIdx) === index));
   if (focused) qs("cmd-filter-input").focus();
 }
 

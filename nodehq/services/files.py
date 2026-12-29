@@ -14,7 +14,8 @@ from typing import Any, BinaryIO
 
 from nodehq import winfiles
 from nodehq.security import (
-    ConfigInspectionError, PathTraversalError, check_device_config, is_denied_path_segment, resolve_safe_path,
+    ConfigInspectionError, PathTraversalError, cached_config_checks, check_device_config,
+    config_identity_changed, is_denied_path_segment, resolve_safe_path,
 )
 
 MAX_PREVIEW_BYTES = 128 * 1024
@@ -28,7 +29,16 @@ def _format_rel(root: Path, target: Path) -> str:
     return "" if str(rel) == "." else rel.as_posix()
 
 
-def list_directory(root: Path, rel_path: str = "") -> dict[str, Any]:
+def list_directory(root: Path, rel_path: str = "", *, _retry: bool = True) -> dict[str, Any]:
+    with cached_config_checks():
+        result = _list_directory(root, rel_path)
+        changed = config_identity_changed()
+    if changed and _retry:
+        return list_directory(root, rel_path, _retry=False)
+    return result
+
+
+def _list_directory(root: Path, rel_path: str = "") -> dict[str, Any]:
     target = resolve_safe_path(root, rel_path)
     if not target.exists():
         raise FileNotFoundError("Directory not found")

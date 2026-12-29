@@ -947,3 +947,25 @@ for (const retained of [false, true]) {
     assert.equal(document.activeElement, retained ? card() : card().qr);
   });
 }
+
+test("refresh keeps the selected Options action when Wake appears", async function menuSelection(t) {
+  const {fetchFleet, requests, cmdState, openDeviceMenu} = dashboard(t);
+  const peer = {id: "peer", name: "Build", status_label: "Direct", ip: "192.0.2.1",
+    wol_eligible: false, helper: live(51, 1)};
+  async function show(fleet) {
+    const request = fetchFleet();
+    requests.shift().resolve(Response.json({mode: "live", ...fleet}));
+    await request;
+  }
+  await show({devices: [peer]});
+  openDeviceMenu("peer");
+  assert.equal(cmdState.selectedIdx, 0);
+  assert.equal(cmdState.filtered[0].title, "View on Tailnet Constellation");
+  await show({devices: [{...peer, wol_eligible: true}]});
+  assert.equal(cmdState.open, true);
+  assert.match(cmdState.filtered[0].title, /Wake/);
+  assert.equal(cmdState.filtered[cmdState.selectedIdx].title, "View on Tailnet Constellation");
+  await show({devices: [{...peer, wol_eligible: true, name: "Build"}]});
+  const chosen = cmdState.filtered[cmdState.selectedIdx];
+  assert.ok(!chosen || !/Wake/.test(chosen.title));
+});

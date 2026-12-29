@@ -403,7 +403,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             # Leave time for the client to handle a failure before its 12s deadline.
             async with asyncio.timeout(10):
-                fleet, snapshot = await asyncio.to_thread(
+                fleet, snapshot = await helpers.config_call(
                     get_fleet_status,
                     demo=simulated,
                     windows_hostname=app.state.settings.windows_agent_hostname,

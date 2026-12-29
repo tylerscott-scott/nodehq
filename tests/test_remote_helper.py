@@ -1610,3 +1610,31 @@ async def test_chunked_response_size_limit(monkeypatch, padding):
     stats = remote.HelperStats()
     await stats.attach([{"id": "peer", "hostname": "box"}])
     assert (await stats.poll())["peer"]["state"] == ("offline" if padding else "live")
+
+
+@pytest.mark.anyio
+async def test_repeated_config_stalls_do_not_block_other_dashboard_work(monkeypatch):
+    import asyncio
+    from threading import Event
+
+    _config(monkeypatch, ["peer"])
+    stats = remote.HelperStats()
+    release = Event()
+    original = stats._load
+
+    def stalled(*args, **kwargs):
+        release.wait(5)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(stats, "_load", stalled)
+    monkeypatch.setattr(remote, "AUTH_TIMEOUT", 0.05)
+    loop = asyncio.get_running_loop()
+    try:
+        for _ in range(6):
+            assert await stats._refresh() is None
+        # Unrelated work uses the default executor and must still finish.
+        assert await asyncio.wait_for(loop.run_in_executor(None, lambda: "ok"), 1) == "ok"
+        assert len([job for job in stats._config_jobs if not job.done()]) <= remote.CONFIG_WORKERS
+    finally:
+        release.set()
+        await stats.close()
