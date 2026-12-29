@@ -1,4 +1,5 @@
-import Foundation
+import AppKit
+import SwiftUI
 import Testing
 import NodeHQNotchCore
 @testable import nodehq_notch
@@ -23,6 +24,65 @@ struct SettingsTests {
             }
             throw URLError(.cannotConnectToHost)
         }
+    }
+
+    @Test
+    func settingsShowsCleartextWarning() throws {
+        _ = NSApplication.shared
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let launch = try #require(URL(string: "http://launch.invalid"))
+        let config = NotchConfig(nodehqURL: launch, apiToken: "sample")
+        let store = TelemetryStore(config: config, aggregator: TelemetryAggregator(http: Recorder()))
+        func height() -> CGFloat {
+            NSHostingView(rootView: SettingsPopoverView(store: store)).fittingSize.height
+        }
+        #expect(store.tokenOverCleartextRemote)
+        let warned = height()
+        for address in ["https://launch.invalid", launch.absoluteString] {
+            let error = store.applySettings(nodehqURLString: address, llmURLString: "https://runtime.invalid",
+                                            pollInterval: 5, defaults: defaults)
+            store.stopPolling()
+            try #require(error == nil)
+            let cleartext = address == launch.absoluteString
+            #expect(store.tokenOverCleartextRemote == cleartext)
+            #expect(cleartext ? height() == warned : height() < warned)
+        }
+    }
+
+    @Test
+    func hostedWidthsFollowScreenLayout() {
+        _ = NSApplication.shared
+        let store = TelemetryStore(config: NotchConfig())
+        let narrow = ScreenMetrics(frame: CGRect(x: 0, y: 0, width: 260, height: 700))
+        store.updateScreenLayout(metrics: narrow)
+        for expanded in [false, true] {
+            store.setExpanded(expanded)
+            let view = NotchHostingView(store: store, layoutSpec: .default)
+            let window = NotchGeometry.windowFrame(for: narrow, expanded: expanded)
+            #expect(view.fittingSize.width == window.width)
+        }
+    }
+
+    @Test
+    func panelFollowsPreferredScreenOnExpansion() throws {
+        let app = NSApplication.shared
+        let store = TelemetryStore(config: NotchConfig())
+        let controller = NotchPanelController(store: store)
+        defer { controller.close() }
+        let panel = try #require(app.windows.compactMap { $0 as? NotchPanel }.first)
+        let screens = NSScreen.screens
+        let selected = screens.first { $0.safeAreaInsets.top > 0 } ?? screens.first
+        let metrics = NotchPanelController.activeScreenMetrics()
+        if let selected {
+            #expect(metrics.frame == selected.frame)
+            #expect(metrics.safeAreaTop == selected.safeAreaInsets.top)
+        }
+        #expect(panel.contentView is NotchHostingView)
+        #expect(panel.frame == NotchGeometry.windowFrame(for: metrics, expanded: false))
+        store.setExpanded(true)
+        #expect(panel.frame == NotchGeometry.windowFrame(for: metrics, expanded: true))
     }
 
     @Test

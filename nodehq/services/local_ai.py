@@ -700,18 +700,17 @@ class LocalAITelemetryService:
                 prev = self._last_measured or {}
                 same_model = prev.get("model") in (None, self._last_model_name)
                 merged = dict(prev) if same_model else {}
-                merged.update({
-                    "gen_tps": perf.get("gen_tps"),
-                    "ts": snap.get("updated_at"),
-                    "source": "live",
-                    "model": self._last_model_name,
-                })
-                # Keep earlier measured prefill, draft acceptance and peak when this poll did not measure them.
-                for key in ("prompt_tps", "draft_accept_pct"):
-                    if perf.get(key) is not None or key not in merged:
-                        merged[key] = perf.get(key)
-                peaks = [v for v in (merged.get("peak_tps"), perf.get("gen_tps")) if v is not None]
-                merged["peak_tps"] = max(peaks) if peaks else None
+                merged.update(ts=snap.get("updated_at"), model=self._last_model_name)
+                # A partial poll replaces only the readings it actually measured.
+                sources = dict(merged.get("sources", {}))
+                for key in ("gen_tps", "prompt_tps", "draft_accept_pct"):
+                    if perf.get(key) is not None:
+                        merged[key] = perf[key]
+                        sources[key] = "last_run"
+                if merged.get("peak_tps") is None or perf["gen_tps"] > merged["peak_tps"]:
+                    merged["peak_tps"] = perf["gen_tps"]
+                    sources["peak_tps"] = "last_run"
+                merged["sources"] = sources
                 self._last_measured = merged
             return snap
         last = self._last_measured
@@ -727,10 +726,15 @@ class LocalAITelemetryService:
                 filled.append(key)
         if filled:
             perf["metrics_filled"] = filled
+        cached = list(filled)
         if last.get("peak_tps") is not None:
             perf["peak_tps"] = last["peak_tps"]
-        if filled:
-            perf["metrics_source"] = "speedtest" if last.get("source") == "speedtest" else "last_run"
+            cached.append("peak_tps")
+        if cached:
+            sources = {key: last["sources"][key] for key in cached}
+            perf["metrics_sources"] = sources
+            unique = set(sources.values())
+            perf["metrics_source"] = unique.pop() if len(unique) == 1 else "mixed"
             perf["measured_at"] = last.get("ts")
         return snap
 
@@ -791,7 +795,7 @@ class LocalAITelemetryService:
                 "prompt_tps": prompt_tps,
                 "draft_accept_pct": result.get("draft_accept_pct"),
                 "ts": round(t, 2),
-                "source": "speedtest",
+                "sources": {key: "speedtest" for key in ("gen_tps", "prompt_tps", "draft_accept_pct", "peak_tps")},
                 "model": (str(result.get("model") or "").strip() if str(result.get("model") or "").strip() not in _PLACEHOLDER_MODEL_NAMES else "") or self._last_model_name,
             }
         # llama.cpp exposes cumulative /metrics counters, which already include

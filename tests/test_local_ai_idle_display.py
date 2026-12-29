@@ -52,6 +52,33 @@ def test_live_generation_takes_precedence_over_last_speedtest():
     assert snap["performance"].get("metrics_source") is None
 
 
+def test_idle_retains_each_measurement_source():
+    svc = LocalAITelemetryService("http://example.invalid")
+    svc.record_speedtest({"model": "one", "avg_tps": 4, "peak_tps": 10,
+                          "prompt_tps": 75, "draft_accept_pct": 25})
+
+    def poll(speed=None):
+        slots = [{"is_processing": speed is not None}]
+        metrics = "" if speed is None else f"llamacpp:predicted_tokens_seconds {speed}"
+        return svc.build_live_snapshot({}, {"model_path": "one"}, slots, metrics, host_telemetry={})["performance"]
+
+    assert poll()["metrics_source"] == "speedtest"
+    live = poll(8)
+    assert live["gen_tps"] == 8 and live["draft_accept_pct"] is None and live["prompt_tps"] is None
+    assert "metrics_sources" not in live
+    idle = poll()
+    assert (idle["gen_tps"], idle["prompt_tps"], idle["draft_accept_pct"], idle["peak_tps"]) == (8, 75, 25, 10)
+    assert idle["metrics_source"] == "mixed"
+    assert idle["metrics_sources"] == {
+        "gen_tps": "last_run", "prompt_tps": "speedtest",
+        "draft_accept_pct": "speedtest", "peak_tps": "speedtest",
+    }
+    poll(12)
+    updated = poll()
+    assert updated["peak_tps"] == 12
+    assert updated["metrics_sources"] == {**idle["metrics_sources"], "peak_tps": "last_run"}
+
+
 def test_idle_without_any_measurement_stays_blank():
     svc = LocalAITelemetryService("http://localhost:8080")
     snap = svc.build_live_snapshot({"status": "ok"}, {"model_path": "/models/m.gguf"}, IDLE_SLOTS, "", host_telemetry={})

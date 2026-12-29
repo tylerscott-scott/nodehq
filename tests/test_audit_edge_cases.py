@@ -104,6 +104,33 @@ def test_read_status_falls_back_to_mac_app_when_path_cli_daemon_is_down(monkeypa
     assert calls == ["/opt/homebrew/bin/tailscale", tailscale.MAC_APP_CLI]
 
 
+def test_tmux_operations_use_resolved_executable(monkeypatch, tmp_path):
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    executable = tmp_path / "tmux"
+    executable.touch(mode=0o700)
+    monkeypatch.setattr(terminal, "TMUX_FALLBACKS", (str(executable),))
+    calls = []
+
+    def record(argv, **kwargs):
+        calls.append(argv)
+        output = "sample|1|0" if argv[1] == "list-sessions" else "ready"
+        return subprocess.CompletedProcess(argv, 0, stdout=output)
+
+    monkeypatch.setattr(subprocess, "run", record)
+    manager = terminal.TerminalManager(mode="tmux", allowlist_configured=True)
+    assert manager.list_sessions()[0]["name"] == "sample"
+    assert manager.create_session("sample")["mode"] == "tmux"
+    manager.send_key("sample", "Tab")
+    assert manager.execute_command("sample", "echo ready", demo=False) == ["ready"]
+    assert manager.capture_pane("sample") == ["ready"]
+    assert [args[1] for args in calls[:5]] == [
+        "list-sessions", "new-session", "send-keys", "send-keys", "send-keys",
+    ]
+    assert [args[-1] for args in calls[2:5]] == ["Tab", "echo ready", "C-m"]
+    assert calls[5:] and all(args[1] == "capture-pane" for args in calls[5:])
+    assert all(args[0] == str(executable) for args in calls)
+
+
 def test_tmux_bin_falls_back_when_not_on_path(monkeypatch):
     monkeypatch.setattr(terminal.shutil, "which", lambda _: None)
     monkeypatch.setattr(terminal.os.path, "isfile", lambda path: path == "/opt/homebrew/bin/tmux")

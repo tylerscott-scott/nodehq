@@ -25,7 +25,7 @@ Read [the bug ledger](docs/BUG_LEDGER.md) first. Reviewers must check its lesson
 
 Every bug fix needs a new regression test and a new or updated ledger row. Reuse the row for the same bug. For a distinct bug, add one to the highest ID and keep at least three digits after `BUG-`. Copy the table format and include the date in America/Denver (`YYYY-MM-DD`), the visible symptom, the root cause, the fixing PR and an exact `path/to/file::test_name` in backticks. Use the function name without parameters. Open the PR to get its number, then replace the draft placeholder with `#` and the number before merging. Use the fix date until the merge date is known.
 
-Run both checks with `tmux` on PATH. Without it, pytest skips the terminal regression and the ledger check fails.
+Run both checks. Put `tmux` on PATH to exercise the real terminal session. Without it, pytest still collects the regression and checks the ledger, then skips the session at setup. The Ubuntu Python 3.12 CI job installs tmux and fails if it is missing.
 
 1. `pytest -q tests/test_bug_ledger.py tests/test_no_private_data.py`
 2. `REQUIRE_E2E=1 ./scripts/test.sh`

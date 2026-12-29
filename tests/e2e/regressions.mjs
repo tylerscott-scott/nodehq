@@ -88,6 +88,25 @@ export async function verifyFeedback(page) {
   await visibleText(page, "#service-toast", "Action failed (HTTP 502)");
   assert.ok(await health.isEnabled());
   console.log("Model rollback, throughput running/failure, wake and service feedback passed.");
+  await page.click("#tab-btn-files");
+  await verifyUploadErrors(page);
+}
+
+async function verifyUploadErrors(page) {
+  await page.setInputFiles("#nodehq-file-input", {name: "empty.txt", mimeType: "text/plain", buffer: Buffer.alloc(0)});
+  const init = "**/api/files/upload/init?*";
+  const unavailable = route => route.fulfill({status: 502, contentType: "text/plain", body: "Unavailable"});
+  async function checkFailure(message) {
+    await page.click("#nodehq-upload-btn");
+    await visibleText(page, "#upload-feedback", message);
+    assert.equal(await page.textContent("#upload-status-badge"), "Failed");
+    assert.ok(await page.isEnabled("#nodehq-upload-btn"));
+  }
+  await page.route(init, unavailable, {times: 1});
+  await checkFailure("Upload init failed");
+  await page.route(init, route => route.fulfill({json: {upload_id: "sample"}}), {times: 1});
+  await page.route("**/api/files/upload/complete?*", unavailable, {times: 1});
+  await checkFailure("Completion failed");
 }
 
 export async function verifyIdle(page) {
@@ -110,18 +129,34 @@ export async function verifyIdle(page) {
   assert.equal(await subtitle.textContent(), "Lab model");
   assert.equal(await subtitle.getAttribute("title"), "");
 
-  async function checkReading(fields, text, cached) {
+  async function checkReading(fields, text, fromTest, fromRun = []) {
     Object.assign(performance, fields);
     await page.click("#tab-btn-local-ai");
     await page.waitForFunction(value => document.querySelector("#side-prompt-tps").textContent === value, text);
     for (const field of ["gen-tps", "prompt-tps", "draft-pct"]) {
       const title = await page.getAttribute("#side-" + field, "title");
-      assert.equal(title, cached.includes(field) ? "From the latest throughput test" : "", field);
+      const expected = fromTest.includes(field) ? "From the latest throughput test"
+        : fromRun.includes(field) ? "From the last generation" : "";
+      assert.equal(title, expected, field);
     }
   }
   await checkReading({peak_tps: 9}, "Peak 9.0 tok/s", ["gen-tps", "prompt-tps", "draft-pct"]);
   await checkReading({prompt_tps: 123}, "123 t/s prefill", ["gen-tps", "draft-pct"]);
   await checkReading({prompt_tps: 75, metrics_filled: ["prompt_tps"]}, "75 t/s prefill", ["prompt-tps"]);
+
+  // A generation-only poll leaves the test's prefill, draft and higher peak intact.
+  await checkReading({prompt_tps: 80, metrics_filled: ["gen_tps", "prompt_tps", "draft_accept_pct"]},
+    "80 t/s prefill", ["gen-tps", "prompt-tps", "draft-pct"]);
+  await checkReading({gen_tps: 8, prompt_tps: null, draft_accept_pct: null, peak_tps: null,
+    metrics_filled: [], metrics_source: null}, "Lab model", []);
+  await checkReading({prompt_tps: 80, draft_accept_pct: 23.3, peak_tps: 9, metrics_source: "mixed",
+    metrics_filled: ["gen_tps", "prompt_tps", "draft_accept_pct"],
+    metrics_sources: {gen_tps: "last_run", prompt_tps: "speedtest", draft_accept_pct: "speedtest", peak_tps: "speedtest"}},
+    "80 t/s prefill", ["prompt-tps", "draft-pct"], ["gen-tps"]);
+  assert.equal(await page.textContent("#side-gen-tps"), "8.0 tok/s");
+  assert.equal(await page.textContent("#side-draft-pct"), "23.3%");
+  await checkReading({prompt_tps: null, metrics_filled: ["gen_tps", "draft_accept_pct"]},
+    "Peak 9.0 tok/s", ["prompt-tps", "draft-pct"], ["gen-tps"]);
 }
 
 export async function verifyReadOnly(browser, url) {
@@ -173,6 +208,19 @@ async function verifyClipboard(page) {
   await toast(page, "Copied");
   await page.evaluate(() => delete navigator.clipboard);
   assert.equal(await page.evaluate(() => navigator.clipboard.readText()), body);
+
+  // Let the scheduled GET fail and recover without Pull or another write.
+  await page.fill(input, "new draft");
+  await page.route(api, route => route.fulfill({status: 400, json: {detail: "Unavailable"}}));
+  await visibleText(page, "#clipboard-history > .clip-status[role=status]", "Clipboard unavailable");
+  assert.equal(await page.textContent(".clip-latest .clip-preview"), body);
+  assert.equal(await page.inputValue(input), "new draft");
+  await page.unroute(api);
+  const recovered = await page.waitForResponse(api, {timeout: 5000});
+  assert.ok(recovered.ok());
+  await page.locator(".clip-status").waitFor({state: "detached", timeout: 5000});
+  assert.equal(await page.textContent(".clip-latest .clip-preview"), body);
+  assert.equal(await page.inputValue(input), "new draft");
 }
 
 async function verifyTransfers(page) {

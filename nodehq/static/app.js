@@ -619,7 +619,6 @@ function renderLocalAI(data) {
     qs("side-gen-tps").textContent = formatMetric(perf.gen_tps, 1, " tok/s");
     if (qs("job-local-ai-text")) qs("job-local-ai-text").textContent = formatMetric(perf.gen_tps, 1, " tok/s");
     qs("side-draft-pct").textContent = perf.draft_accept_pct != null ? Number(perf.draft_accept_pct).toFixed(1) + "%" : "N/A";
-    const fromLast = perf.metrics_source === "speedtest" ? " · last test" : perf.metrics_source === "last_run" ? " · last run" : "";
     if (Number.isFinite(perf.prompt_tps)) {
       qs("side-prompt-tps").textContent = formatMetric(perf.prompt_tps, 0, " t/s prefill");
     } else if (Number.isFinite(perf.peak_tps)) {
@@ -629,13 +628,16 @@ function renderLocalAI(data) {
     } else {
       qs("side-prompt-tps").textContent = "—";
     }
-    const genTitle = fromLast ? "From the " + (perf.metrics_source === "speedtest" ? "latest throughput test" : "last generation") : "";
     const filled = new Set(perf.metrics_filled || []);
-    // The subtitle shows prompt speed first, then a cached peak, then the model name.
-    const cachedSubtitle = Number.isFinite(perf.prompt_tps) ? filled.has("prompt_tps") : Number.isFinite(perf.peak_tps);
-    qs("side-prompt-tps").title = cachedSubtitle ? genTitle : "";
-    qs("side-gen-tps").title = filled.has("gen_tps") ? genTitle : "";
-    qs("side-draft-pct").title = filled.has("draft_accept_pct") ? genTitle : "";
+    const measurementTitle = key => {
+      if (!filled.has(key) && !(key === "peak_tps" && Number.isFinite(perf.peak_tps))) return "";
+      const source = perf.metrics_sources?.[key] ?? perf.metrics_source;
+      if (source === "speedtest") return "From the latest throughput test";
+      return source === "last_run" ? "From the last generation" : "";
+    };
+    qs("side-prompt-tps").title = measurementTitle(Number.isFinite(perf.prompt_tps) ? "prompt_tps" : "peak_tps");
+    qs("side-gen-tps").title = measurementTitle("gen_tps");
+    qs("side-draft-pct").title = measurementTitle("draft_accept_pct");
     qs("side-local-ai-mode").textContent = isDemo ? "Demo" : "Live";
     qs("side-saved-usd").textContent = tok.cloud_saved_usd_24h == null ? "—" : "$" + formatMetric(tok.cloud_saved_usd_24h, 2);
     qs("side-tokens-24h").textContent = tok.total_tokens_24h?.toLocaleString() ?? "—";

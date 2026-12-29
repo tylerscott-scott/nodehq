@@ -254,6 +254,16 @@ test_hidden.__test__ = False
             check_ledger(sample(f"`tests/test_sample.py::test_{name}`"), tmp_path)
 
 
+def test_tmux_guard_collects_without_binary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Import a fresh copy so a developer with tmux still exercises the macOS CI case.
+    file = "tests/test_terminal_and_screen.py"
+    path = tmp_path / file
+    path.parent.mkdir()
+    path.write_text((ROOT / file).read_text())
+    monkeypatch.setenv("PATH", str(tmp_path))
+    check_ledger(sample(f"`{file}::test_real_tmux_immediate_and_delayed_output`"), tmp_path)
+
+
 def test_rejects_uninvoked_scenario(tmp_path: Path) -> None:
     folder = tmp_path / "tests/e2e"
     folder.mkdir(parents=True)
@@ -284,6 +294,23 @@ async function verifyClipboard(page) {
 # Focused guards for historical gaps on main.
 STATIC = ROOT / "nodehq/static"
 COMPANION = ROOT / "companion/macos-notch/Sources/nodehq-notch"
+
+
+def test_favicon_documentation_matches_response(client: TestClient) -> None:
+    favicon = client.get("/favicon.ico")
+    assert favicon.headers["content-type"] == "image/png"
+    assert favicon.content == (STATIC / "icon-192.png").read_bytes()
+    artwork = (ROOT / "ASSETS.md").read_text()
+    description, = (line for line in artwork.splitlines() if "favicon" in line.lower())
+    assert re.search(r"favicon\b.*icon-192\.png.*\bPNG\b", description)
+    assert not re.search(r"favicon\b.*\bSVG\b", description)
+
+
+def test_logo_decode_precedes_dimension_check() -> None:
+    runner = masked((ROOT / "tests/e2e/verify.mjs").read_text())
+    demo = runner.split("async function verifyDemo(", 1)[1].split("\n}", 1)[0]
+    before_width, width, _ = demo.partition("img.naturalWidth")
+    assert width and "await logo.evaluate(img => img.decode())" in before_width
 
 
 def test_upload_handles_non_json_errors() -> None:
@@ -347,6 +374,36 @@ def test_busy_slot_blocks_fallback(measured: LocalAITelemetryService) -> None:
     slots = [{"is_processing": True}, {}]
     snap = measured.build_live_snapshot({}, {"model_path": "one"}, slots, "", host_telemetry={})
     assert snap["performance"]["gen_tps"] is None
+
+
+def test_settings_warning_binding() -> None:
+    settings = (COMPANION / "SettingsPopoverView.swift").read_text()
+    assert re.search(r'if store\.tokenOverCleartextRemote\s*\{\s*Text\("[^"]*unencrypted', settings)
+
+
+def test_panel_screen_binding() -> None:
+    controller = masked((COMPANION / "NotchPanelController.swift").read_text())
+    selection = controller.split("static func activeScreenMetrics()", 1)[1]
+    assert "NSScreen.main" not in selection
+    assert "let flags = screens.map { $0.safeAreaInsets.top > 0 }" in selection
+    assert re.search(r"if let index = NotchGeometry\.preferredScreenIndex\(notchFlags: flags\)[^{]*"
+                     r"\{\s*screen = screens\[index\]", selection)
+    assert "frame: screen.frame" in selection
+
+
+def test_panel_mouse_passthrough_binding() -> None:
+    controller = masked((COMPANION / "NotchPanelController.swift").read_text())
+    show = controller.split("func show()", 1)[1].split("\n    }", 1)[0]
+    assert "installMousePassthroughMonitors()" in show
+    monitors, update = controller.split("private func updateMousePassthrough()", 1)
+    for scope in ("Global", "Local"):
+        assert re.search(rf"NSEvent.add{scope}MonitorForEvents\b[^}}]*self\?\.updateMousePassthrough\(\)", monitors)
+    update = update.split("\n    }", 1)[0]
+    assert "panel.frame.contains(mouse)" in update
+    assert "let shell = NotchGeometry.visibleShellRect(" in update
+    assert "let inside = NotchGeometry.shellContains(local, shell: shell," in update
+    assert re.search(r"if panel\.ignoresMouseEvents == inside\s*\{\s*panel\.ignoresMouseEvents = !inside", update)
+    assert "panel.ignoresMouseEvents = false" in update
 
 
 def test_companion_reserves_status_width() -> None:
