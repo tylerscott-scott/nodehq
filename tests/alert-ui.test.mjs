@@ -71,3 +71,67 @@ test("a slow poll completes before scheduling another, and a hung request aborts
   assert.match(elements.get("activity-error").textContent, /Retrying/);
   assert.deepEqual([...timers.values()], [15000]);
 });
+
+test("dashboard and worker agree on every demo parameter, including mixed values", async () => {
+  const app = { window: { addEventListener() {} } };
+  runInNewContext(script("app.js").replace(/^import .*$/gm, "").replace(/^init\(\);$/m, ""), app);
+  for (const [query, demo] of [
+    ["", false], ["demo=0", false], ["demo=false&demo=off", false],
+    ["demo=true", true], ["demo=0&demo=1", true], ["demo=YES&demo=0", true],
+    ["demo=On", true], ["demo=t", true], ["demo=y", true], ["demo=unknown", true],
+  ]) {
+    assert.equal(app.demoRequested(new URLSearchParams(query)), demo, query);
+    let click;
+    const self = {
+      addEventListener(_, fn) { click = fn; },
+      clients: {
+        matchAll: async () => [{ url: "https://dashboard.invalid/?" + query, focus: () => "focused" }],
+        openWindow: () => "opened",
+      },
+    };
+    runInNewContext(script("alert-worker.js"), { self, URL });
+    let completion;
+    click({ notification: { close() {} }, waitUntil(promise) { completion = promise; } });
+    assert.equal(await completion, demo ? "opened" : "focused", query);
+  }
+});
+
+test("notifications wait for the preceding alert and keep observation order across polls", async () => {
+  const Notification = { permission: "granted" };
+  const seen = [];
+  let release, poll;
+  const first = new Promise(resolve => { release = resolve; });
+  const alerts = [{ id: "existing" }];
+  const registration = {
+    active: true,
+    async showNotification(_, options) {
+      seen.push(options.body);
+      if (seen.length === 1) await first;
+    },
+  };
+  const sandbox = {
+    window: { Notification, isSecureContext: true, addEventListener() {} }, Notification,
+    document: { getElementById: () => ({ addEventListener() {}, setAttribute() {} }) },
+    navigator: { serviceWorker: { register: async () => registration } },
+    localStorage: { getItem: () => "on" }, AbortController,
+    setTimeout(fn, ms) { if (ms === 15000) poll = fn; }, clearTimeout() {},
+    fetch: async () => ({ ok: true, json: async () => ({ alerts, mode: "live", config: {} }) }),
+  };
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  runInNewContext(script("alerts-timeline.js").replace("export function", "function"), sandbox);
+  sandbox.initActivity({ apiUrl: path => path, demo: false, fleetDevices: () => [] });
+  await flush();
+  assert.deepEqual(seen, []);
+  alerts.unshift({ id: "up", message: "Device back online", time: 1 },
+    { id: "read", acked: true }, { id: "down", message: "Device offline", time: 1 });
+  await poll();
+  await flush();
+  assert.deepEqual(seen, ["Device offline"]);
+  alerts.unshift({ id: "disk", message: "Disk nearly full", time: 2 });
+  await poll();
+  await flush();
+  assert.deepEqual(seen, ["Device offline"]);
+  release();
+  await flush();
+  assert.deepEqual(seen, ["Device offline", "Device back online", "Disk nearly full"]);
+});

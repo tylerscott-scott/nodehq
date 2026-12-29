@@ -52,18 +52,24 @@ class TokenUsageStore:
             )
             self._conn.commit()
 
+    def _prune_demo(self, now: float) -> None:
+        self._conn.execute(
+            "DELETE FROM token_events WHERE mode = 'demo' AND ts < ?", (now - WINDOW_24H_SECONDS,),
+        )
+
     def record_delta(self, mode: str, prompt_delta: int, gen_delta: int, ts: float | None = None) -> None:
         p = max(0, int(prompt_delta))
         g = max(0, int(gen_delta))
         if p == 0 and g == 0:
             return
         now = ts if ts is not None else time.time()
-        with self._lock:
+        with self._lock, self._conn:
+            if mode == "demo":
+                self._prune_demo(now)
             self._conn.execute(
                 "INSERT INTO token_events (mode, ts, prompt_delta, gen_delta) VALUES (?, ?, ?, ?)",
                 (mode, now, p, g),
             )
-            self._conn.commit()
 
     def record_benchmark(
         self, mode: str, prompt: int, generated: int, ts: float, cumulative_source: str | None,
@@ -72,6 +78,8 @@ class TokenUsageStore:
         if prompt <= 0 and generated <= 0:
             return
         with self._lock, self._conn:
+            if mode == "demo":
+                self._prune_demo(ts)
             self._conn.execute(
                 """
                 INSERT INTO token_events (mode, ts, prompt_delta, gen_delta)
@@ -95,6 +103,8 @@ class TokenUsageStore:
         with self._lock, self._conn:
             # Make the read/update/event atomic across workers as well as threads.
             self._conn.execute("BEGIN IMMEDIATE")
+            if mode == "demo":
+                self._prune_demo(now)
             for counter, value in (("prompt", prompt_total), ("gen", gen_total)):
                 if value is None or value < 0:
                     continue
@@ -126,11 +136,9 @@ class TokenUsageStore:
     def ensure_demo_seed(self, now: float | None = None) -> None:
         """Seed realistic 24h demo token usage strictly under mode='demo'."""
         t = now if now is not None else time.time()
-        with self._lock:
-            count = self._conn.execute(
-                "SELECT COUNT(*) FROM token_events WHERE mode = 'demo'"
-            ).fetchone()[0]
-            if count > 0:
+        with self._lock, self._conn:
+            self._prune_demo(t)
+            if self._conn.execute("SELECT 1 FROM token_events WHERE mode = 'demo' LIMIT 1").fetchone():
                 return
             # 12 realistic coding/review sessions over the past 20 hours (~1.42M prompt, ~368k gen)
             samples = [
@@ -152,7 +160,6 @@ class TokenUsageStore:
                     "INSERT INTO token_events (mode, ts, prompt_delta, gen_delta) VALUES ('demo', ?, ?, ?)",
                     (t - hours_ago * 3600.0, p_tok, g_tok),
                 )
-            self._conn.commit()
 
     def get_24h_summary(
         self,

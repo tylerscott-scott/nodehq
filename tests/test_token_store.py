@@ -104,3 +104,22 @@ def test_llama_speedtest_before_first_scrape_is_not_double_counted():
 
     assert scrape(100) == 0
     assert scrape(110) == 10
+
+
+def test_demo_ingestion_prunes_expired_rows_and_reseeds_after_inactivity():
+    store = TokenUsageStore(":memory:")
+    store.record_delta("live", 1, 1, ts=0)
+    store.record_delta("demo", 2, 2, ts=0)
+    store.record_delta("demo", 3, 3, ts=1)
+    store.record_delta("demo", 4, 4, ts=86401)
+    assert store._conn.execute("SELECT mode, ts FROM token_events ORDER BY id").fetchall() == [
+        ("live", 0), ("demo", 1), ("demo", 86401),
+    ]
+    store.ensure_demo_seed(now=86401)
+    assert store.get_24h_summary("demo", now=86401)["samples_24h"] == 2
+    store.ensure_demo_seed(now=200000)
+    seeded = store.get_24h_summary("demo", now=200000)
+    assert seeded["total_tokens_24h"] > 1_000_000
+    assert store._conn.execute("SELECT COUNT(*) FROM token_events WHERE mode='demo'").fetchone() == (
+        seeded["samples_24h"],
+    )

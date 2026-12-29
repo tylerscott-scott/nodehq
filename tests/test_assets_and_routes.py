@@ -1,12 +1,16 @@
 """Check both directions of the dashboard asset graph and the bytes served."""
 
 from html.parser import HTMLParser
+from io import BytesIO
 import json
 import re
 from urllib.parse import unquote, urljoin, urlsplit
 
+from PIL import Image
+
 from nodehq.main import STATIC_DIR
 from nodehq.services.fleet import ICON_FILES
+from nodehq.services.screen import render_demo_snapshot_png
 
 ROOT = STATIC_DIR.parents[1]
 
@@ -72,6 +76,14 @@ def test_readme_targets():
         assert file.is_file() and file.stat().st_size, target
 
 
+def test_bug_ledger_references_existing_checks():
+    ledger = (ROOT / "docs/BUG_LEDGER.md").read_text()
+    checks = re.findall(r"`(tests/[^:`]+)::([^`]+)`", ledger)
+    assert checks
+    for path, check in checks:
+        assert check in (ROOT / path).read_text(), (path, check)
+
+
 def test_assets_and_routes(client):
     paths = asset_paths()
     assert {"/static/app.js", "/static/qr.js"} <= paths
@@ -103,16 +115,31 @@ def test_assets_and_routes(client):
         assert response.content == file.read_bytes(), path
 
 
-def test_dashboard_palette_excludes_orange_and_purple():
+def assert_blue_or_neutral(source, colors):
     import colorsys
 
-    for filename in ("styles.css", "alerts-timeline.css", "app.js"):
-        source = (STATIC_DIR / filename).read_text()
-        colors = [tuple(bytes.fromhex(value)) for value in re.findall(r"#([a-fA-F0-9]{6})(?:[a-fA-F0-9]{2})?\b", source)]
-        colors.extend(tuple(map(int, rgb)) for rgb in re.findall(
+    assert colors, source
+    for color in colors:
+        hue, saturation, _ = colorsys.rgb_to_hsv(*(value / 255 for value in color))
+        if saturation > 0.08:
+            assert 190 <= hue * 360 <= 235, (source, color)
+
+
+def test_dashboard_palette_excludes_orange_and_purple():
+    paths = [STATIC_DIR / name for name in ("styles.css", "alerts-timeline.css", "app.js")]
+    for path in [*paths, *STATIC_DIR.rglob("*.svg")]:
+        source = path.read_text()
+        colors = set()
+        for value in re.findall(r"#([a-fA-F0-9]{3,4}|[a-fA-F0-9]{6}|[a-fA-F0-9]{8})\b", source):
+            if len(value) <= 4:
+                value = "".join(ch * 2 for ch in value)
+            colors.add(tuple(bytes.fromhex(value[:6])))
+        colors.update(tuple(map(int, rgb)) for rgb in re.findall(
             r"rgba?\(\s*(\d+),\s*(\d+),\s*(\d+)", source))
-        assert colors
-        for color in colors:
-            hue, saturation, _ = colorsys.rgb_to_hsv(*(value / 255 for value in color))
-            if saturation > 0.08:
-                assert not (15 <= hue * 360 <= 55 or 245 <= hue * 360 <= 320), (filename, color)
+        assert_blue_or_neutral(path.name, colors)
+
+
+def test_generated_preview_uses_dashboard_palette():
+    with Image.open(BytesIO(render_demo_snapshot_png())) as preview:
+        colors = preview.convert("RGB").getcolors(maxcolors=preview.width * preview.height)
+        assert_blue_or_neutral("demo snapshot", {color for _, color in colors})

@@ -249,6 +249,18 @@ async function verifyDeepAlertFocus(page, width, screenshot) {
 export async function verifyLive(browser, url, screenshot, checkWidth) {
   const setup = await fetch(url);
   assert.ok(setup.ok && (await setup.text()).includes("serve --bg --https=" + new URL(url).port));
+  const preview = await browser.newPage({extraHTTPHeaders: {"Tailscale-User-Login": "operator@example.test"}});
+  for (const query of ["demo=true", "demo=0&demo=1", "demo=1&demo=0"]) {
+    const activity = endpoint => preview.waitForResponse(res => new URL(res.url()).pathname === "/api/" + endpoint);
+    const [alerts] = await Promise.all([activity("alerts"), preview.goto(url + "/?" + query)]);
+    const [timeline] = await Promise.all([activity("timeline"), preview.click("#activity-open")]);
+    for (const response of [alerts, timeline]) {
+      assert.deepEqual(new URL(response.url()).searchParams.getAll("demo"), ["1"], query);
+      assert.equal((await response.json()).mode, "demo", query);
+    }
+    assert.ok(await preview.isDisabled("#activity-test"));
+  }
+  await preview.close();
   for (const width of [1440, 390]) {
     const mobile = width === 390;
     const page = await browser.newPage({

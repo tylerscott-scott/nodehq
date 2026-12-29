@@ -21,6 +21,7 @@
   line-height: 20px;
 }
 #activity-sheet {
+  --focus-color: #0057c2;
   --ink: #07162e;
   --secondary: #475d76;
   --action: #0057c2;
@@ -112,7 +113,6 @@
 #activity-sheet #activity-test { background: var(--action); color: white; margin-top: 12px; padding: 0 18px; }
 #activity-sheet #activity-test:hover:enabled { background: #004aad; }
 #activity-sheet button:disabled, #activity-sheet #activity-test:disabled { color: var(--secondary); background: #eef3f9; }
-#activity-sheet :focus-visible, #activity-open:focus-visible { outline: 3px solid #0066d6; outline-offset: 2px; }
 .activity-filters { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 #activity-sheet select {
   min-width: 0;

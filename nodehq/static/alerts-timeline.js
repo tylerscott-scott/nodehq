@@ -18,6 +18,7 @@ export function initActivity({ apiUrl, demo, fleetDevices }) {
   const list = byId("list");
   const supported = window.isSecureContext && "Notification" in window;
   let previous = null;
+  let notifications = Promise.resolve();
   let events = [];
   let unread = new Set();
   let timer;
@@ -174,8 +175,13 @@ export function initActivity({ apiUrl, demo, fleetDevices }) {
       byId("channels").textContent = "ntfy " + status(data.config.ntfy) + "  ·  Webhook " + status(data.config.webhook);
       test.disabled = demo || data.mode === "demo" || sending;
       if (!demo && data.mode === "live" && previous && toggle.checked && optedIn()) {
-        for (const alert of data.alerts) {
-          if (!alert.acked && !previous.has(alert.id)) void notify(alert);
+        // The feed is newest first, even when timestamps tie. Serialize across
+        // polls without blocking timeline updates on service worker activation.
+        for (const alert of data.alerts.slice().reverse()) {
+          if (alert.acked || previous.has(alert.id)) continue;
+          notifications = notifications.then(() => {
+            if (toggle.checked && optedIn() && unread.has(alert.id)) return notify(alert);
+          });
         }
       }
       previous = new Set(data.alerts.map(a => a.id));

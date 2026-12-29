@@ -126,18 +126,29 @@ class Activity:
         full, stalled, cooldowns = state["full"], state["stalled"], state["cooldowns"]
         if not isinstance(full, list) or not all(DEVICE_ID.fullmatch(device) for device in full):
             return
-        if stalled is not None:
-            done, last = stalled
+        completed = state.get("completed")
+        render_id = state.get("render_id")
+        if render_id is not None and not re.fullmatch("[0-9a-f]{64}", render_id):
+            return
+        if stalled is not None and completed is not None:
+            return
+        watermark = completed if completed is not None else stalled
+        if watermark is not None:
+            done, last = watermark
             if type(done) is not int or done <= 0 or type(last) not in (int, float) or not 0 <= last < 1e12:
                 return
-            stalled = (done, last)
+            if completed is not None:
+                completed = (done, last)
+            else:
+                stalled = (done, last)
         restored = []
         for code, device, when in cooldowns:
             if (code not in ("alert.disk", "alert.stalled", "alert.online", "alert.offline")
                     or not DEVICE_ID.fullmatch(device) or type(when) not in (int, float) or not 0 <= when < 1e12):
                 return
             restored.append((code, device, when))
-        self._checkpoint = {"full": full, "stalled": stalled, "cooldowns": restored}
+        self._checkpoint = {"full": full, "stalled": stalled, "completed": completed,
+                            "render_id": render_id, "cooldowns": restored}
 
     @property
     def checkpoint(self) -> dict[str, Any]:

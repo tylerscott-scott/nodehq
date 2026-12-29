@@ -352,7 +352,15 @@ body.theme-slate .wallpaper-layer {
   font-size: 12.5px;
   font-weight: 500;
   color: var(--text-soft);
+  overflow-wrap: anywhere;
 }
+
+/* Filled circle for online, pause bars for idle and a square for offline. */
+:is(.hw-card, .hw-row) .dot-amber {
+  border-radius: 0;
+  clip-path: polygon(0 0, 36% 0, 36% 100%, 64% 100%, 64% 0, 100% 0, 100% 100%, 0 100%);
+}
+:is(.hw-card, .hw-row) .dot-gray { border-radius: 1px; }
 
 .hw-dots-btn {
   border: none;
@@ -735,7 +743,7 @@ body.theme-slate .wallpaper-layer {
 }
 .mod-bar {
   display: flex; gap: 6px; padding: 8px 12px; overflow-x: auto;
-  background: rgba(18, 14, 30, 0.72); border-top: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(11, 27, 51, 0.72); border-top: 1px solid rgba(255, 255, 255, 0.14);
 }
 .mod-btn {
   min-width: 44px; min-height: 44px; border-radius: 12px;
@@ -819,7 +827,7 @@ body.theme-slate .wallpaper-layer {
 }
 .cmd-sheet {
   width: 100%; max-width: 540px; border-radius: 24px;
-  background: rgba(28, 20, 42, 0.92); border: 1px solid rgba(255, 255, 255, 0.24);
+  background: rgba(19, 41, 64, 0.92); border: 1px solid rgba(255, 255, 255, 0.24);
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5); overflow: hidden; display: flex; flex-direction: column;
 }
 .cmd-sheet-handle { display: none; width: 38px; height: 4px; border-radius: 999px; background: rgba(255,255,255,0.35); margin: 10px auto 2px; }
@@ -875,7 +883,9 @@ body.theme-slate .wallpaper-layer {
   .hw-name { font-size: 14px; }
   .hw-spec { font-size: 10px; letter-spacing: -0.025em; }
   .hw-footer { display: none; }
-  .hw-status-pill span:last-child { display: none; }
+  .hw-card-top { flex-wrap: wrap; row-gap: 0; }
+  .hw-card-top .hw-top-actions { margin-inline-start: auto; }
+  .hw-status-detail { display: none; }
 
   /* Bottom Action Sheet on Mobile */
   .cmd-backdrop { align-items: flex-end; padding: 0; }
@@ -1877,14 +1887,14 @@ body.theme-glacier #clipboard-sheet {
   --tx-track: rgba(255, 255, 255, 0.18);
   --tx-well: rgba(255, 255, 255, 0.05);
   --tx-row: rgba(255, 255, 255, 0.07);
-  --tx-danger: #ff9f9a;
+  --tx-danger: #b4e6ff;
 }
 body.theme-glacier #transfers-card {
   --tx-accent: #007aff;
   --tx-track: #d6e6f7;
   --tx-well: rgba(255, 255, 255, 0.55);
   --tx-row: rgba(255, 255, 255, 0.62);
-  --tx-danger: #c4322b;
+  --tx-danger: #0057c2;
 }
 #transfers-card .card-head-row { margin-bottom: 12px; }
 .tx-dropzone {

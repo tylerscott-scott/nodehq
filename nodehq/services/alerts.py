@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -12,6 +13,7 @@ import threading
 import time
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, AsyncIterator, Iterator
 from urllib.parse import urlsplit
 
@@ -110,6 +112,7 @@ class Deliveries:
     def __init__(self, config: AlertConfig):
         self.config = config
         self.queues: dict[str, asyncio.Queue[Delivery]] = {}
+        self._loop: asyncio.AbstractEventLoop | None = None
 
     @asynccontextmanager
     async def running(self) -> AsyncIterator[None]:
@@ -120,8 +123,11 @@ class Deliveries:
                     queue: asyncio.Queue[Delivery] = asyncio.Queue(DELIVERY_LIMIT)
                     self.queues[channel] = queue
                     workers.append(asyncio.create_task(self._worker(channel, queue)))
+            if workers:
+                self._loop = asyncio.get_running_loop()
             yield
         finally:
+            self._loop = None
             for worker in workers:
                 worker.cancel()
             await asyncio.gather(*workers, return_exceptions=True)
@@ -132,6 +138,13 @@ class Deliveries:
                         result.set_result(False)
                     queue.task_done()
             self.queues.clear()
+
+    def submit(self, events: list[Event]) -> None:
+        """Register in producer order. Only the owning loop touches queues and futures."""
+        loop = self._loop
+        if loop is not None:
+            for event in events:
+                loop.call_soon_threadsafe(self.enqueue, event)
 
     def enqueue(self, event: Event) -> dict[str, asyncio.Future[bool]]:
         loop = asyncio.get_running_loop()
@@ -181,8 +194,10 @@ class Alerts:
         self._reported: dict[str, bool] = {}
         state = activity.checkpoint
         self._full = set(state.get("full", ()))
-        self._render: tuple[int, float] | None = state.get("stalled")
-        self._stalled = self._render is not None
+        self._render_id: str | None = state.get("render_id")
+        self._completed = state.get("completed") is not None
+        self._stalled = state.get("stalled") is not None
+        self._render: tuple[int, float] | None = state.get("stalled") or state.get("completed")
         if state:
             self._last = {(code, device): when for code, device, when in state["cooldowns"]}
         else:
@@ -197,8 +212,10 @@ class Alerts:
             try:
                 yield
             finally:
-                if state or self._full or self._stalled or self._last:
-                    state.update(full=sorted(self._full), stalled=self._render if self._stalled else None,
+                if state or self._full or self._stalled or self._completed or self._last:
+                    state.update(full=sorted(self._full), render_id=self._render_id,
+                                 stalled=self._render if self._stalled else None,
+                                 completed=self._render if self._completed else None,
                                  cooldowns=[(*key, t) for key, t in self._last.items()])
 
     def _expire_devices(self, now: float) -> None:
@@ -216,15 +233,26 @@ class Alerts:
                 self._full.discard(device)
         self._links = {alias: device for alias, device in self._links.items() if device in self._seen}
 
+    @staticmethod
+    def _wake_key(device: str) -> str:
+        # A wake can precede the first fleet read. Keep non-history aliases
+        # linkable without persisting their original text.
+        if DEVICE_ID.fullmatch(device):
+            return device
+        return "wol-" + hashlib.sha256(device.encode()).hexdigest()
+
     def wake_id(self, device: str) -> str:
+        key = self._wake_key(device)
         with self._lock:
-            return self._links.get(device, device)
+            return self._links.get(key, key)
 
     def timeline(self, limit: int, kind: str | None, device_id: str | None) -> list[Event]:
         # A wake may predate the first linked fleet sample. Resolve its original
         # LAN ID before applying filters and limits, without rewriting history.
         with self._lock:
             links = self._links.copy()
+        if device_id:
+            device_id = self._wake_key(device_id)
         if not links:
             return self.activity.recent(limit, kind, device_id)
         selected = links.get(device_id, device_id) if device_id else device_id
@@ -278,9 +306,13 @@ class Alerts:
                 if not isinstance(device, str) or not DEVICE_ID.fullmatch(device):
                     continue
                 self._seen[device] = now
-                for alias in (row.get("lan_id"), row.get("wol_id")):
-                    if alias != device and isinstance(alias, str) and DEVICE_ID.fullmatch(alias):
-                        self._links[alias] = device
+                # The fleet adapter supplies wol_id only for allowlisted devices.
+                wol = row.get("wol_id")
+                if isinstance(wol, str) and wol and wol != device:
+                    self._links[self._wake_key(wol)] = device
+                lan = row.get("lan_id")
+                if isinstance(lan, str) and lan != device and DEVICE_ID.fullmatch(lan):
+                    self._links[lan] = device
                 self._disk(device, row.get("disk_percent"), now, out)
                 if row.get("status") not in ("online", "offline"):
                     continue
@@ -305,20 +337,34 @@ class Alerts:
                 del self._pending[device]
         return out
 
-    def observe_render(self, progress: dict[str, Any], *, now: float | None = None) -> list[Event]:
+    def observe_render(self, progress: dict[str, Any], *, directory: Path | None = None,
+                       now: float | None = None) -> list[Event]:
         now = time.time() if now is None else now
         out: list[Event] = []
         done, total = progress["frames_done"], progress["frames_total"]
         last = progress.get("last_frame_mtime")
+        root = str(directory.resolve()) if directory else ""
+        render_id = hashlib.sha256(json.dumps([root, total]).encode()).hexdigest()
         with self._observation(now):
-            if done >= total:
-                if self._render:
-                    self.activity.add("job.complete", now=now)
+            if self._render_id != render_id:
+                self._render_id = render_id
                 self._render = None
-                self._stalled = False
-                return out
+                self._completed = self._stalled = False
+                self._last.pop(("alert.stalled", "host"), None)
             if not done or last is None:
                 return out
+            if done >= total:
+                if self._render and not self._completed:
+                    self.activity.add("job.complete", now=now)
+                self._render = (done, max(last, self._render[1]) if self._render else last)
+                self._completed = True
+                self._stalled = False
+                return out
+            if self._completed and self._render:
+                if last <= self._render[1]:
+                    return out
+                self._completed = False
+                self._render = None
             # Deleting frames can lower both counters. Keep the last real
             # progress watermark until a new frame or a newer write appears.
             if self._render is None or done > self._render[0] or last > self._render[1]:
@@ -337,10 +383,14 @@ class Alerts:
         with self._collection_lock:
             try:
                 snapshot = get_fleet_status(wol_allowlist=settings.wol_allowlist)
-                return snapshot, self.observe_fleet(snapshot)
+                events = self.observe_fleet(snapshot)
             except Exception:
                 self.observe_fleet({"devices": []})
                 raise
+            # Both browser and monitor reads hand off here, before the next
+            # snapshot can observe a recovery or a slow render scan can start.
+            self.deliveries.submit(events)
+            return snapshot, events
 
     def sample(self, settings: Settings) -> list[Event]:
         out: list[Event] = []
@@ -352,6 +402,7 @@ class Alerts:
                 now = time.time()
                 with self._observation(now):
                     self._disk("host", 100 * (disk.total - disk.free) / disk.total, now, out)
+                self.deliveries.submit(out)
         except OSError:
             pass
         try:
@@ -362,7 +413,9 @@ class Alerts:
         if settings.blender_render_dir:
             try:
                 progress = inspect_render_progress(str(settings.blender_render_dir), settings.blender_total_frames)
-                out.extend(self.observe_render(progress))
+                events = self.observe_render(progress, directory=settings.blender_render_dir)
+                self.deliveries.submit(events)
+                out.extend(events)
             except (OSError, ValueError, TypeError, KeyError):
                 logger.warning("Render sample unavailable")
         return out
@@ -371,8 +424,7 @@ class Alerts:
         while not (settings.demo_mode or settings.hosted_demo):
             await asyncio.sleep(POLL_SECONDS)
             try:
-                for event in await asyncio.to_thread(self.sample, settings):
-                    self.deliveries.enqueue(event)
+                await asyncio.to_thread(self.sample, settings)
             except Exception:
                 # A broken adapter must not terminate monitoring or expose its details.
                 logger.warning("Alert sampling interrupted")

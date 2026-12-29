@@ -355,8 +355,12 @@ class TransferStore:
             return {"ok": True, "delivered": "queued", "id": transfer_id, "path": destination.name,
                     "size": size, "sha256": server_sha}
 
-    def cancel(self, transfer_id: str) -> dict[str, Any]:
+    def cancel(self, transfer_id: str, *, on_cancel: Callable[[], None] | None = None) -> dict[str, Any]:
         with self._lock:
             directory = self._dir(transfer_id)
+            if self._read_manifest(directory).get("state") == "complete":
+                return {"ok": True}
             shutil.rmtree(directory)
+            if on_cancel:
+                on_cancel()
         return {"ok": True}

@@ -5,7 +5,7 @@ self.addEventListener("notificationclick", event => {
     const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
     const dashboard = windows.find(client => {
       const url = new URL(client.url);
-      return url.pathname === "/" && url.searchParams.getAll("demo").every(value => value === "0");
+      return url.pathname === "/" && url.searchParams.getAll("demo").every(value => /^(0|false|no|off|f|n)$/i.test(value));
     });
     if (dashboard) return dashboard.focus();
     return self.clients.openWindow("/");

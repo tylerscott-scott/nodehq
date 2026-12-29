@@ -336,14 +336,12 @@ async def test_delivery_is_bounded_and_independent_of_monitor_cycles(settings, m
     loop = asyncio.get_running_loop()
     samples = 0
 
-    def sample(cfg):
+    def disk_usage(path):
         nonlocal samples
         samples += 1
-        if samples == 1:
-            return [event]
         if started.is_set():
             loop.call_soon_threadsafe(second_sample.set)
-        return []
+        return SimpleNamespace(total=100, free=5)
 
     async def post(transport, url, body, headers):
         posted.append(url)
@@ -352,7 +350,8 @@ async def test_delivery_is_bounded_and_independent_of_monitor_cycles(settings, m
             await asyncio.Event().wait()
         return True
 
-    monkeypatch.setattr(feed, "sample", sample)
+    monkeypatch.setattr(alerts.shutil, "disk_usage", disk_usage)
+    monkeypatch.setattr(alerts, "get_fleet_status", lambda **kwargs: snapshot())
     monkeypatch.setattr(alerts, "_post", post)
     monkeypatch.setattr(alerts, "POLL_SECONDS", 0.005)
     monkeypatch.setattr(alerts, "DELIVERY_LIMIT", 1)
@@ -488,6 +487,8 @@ def test_restore_secures_existing_history_before_first_write(tmp_path):
 @pytest.mark.parametrize("mode", ["request", "server", "hosted"])
 def test_synthetic_windows_and_memory_only_tokens(settings, mode):
     cfg = replace(settings, windows_agent_hostname="configured-machine.invalid",
+                  screen_vnc_label="custom display", cloud_input_usd_per_1m=72.5,
+                  cloud_output_usd_per_1m=86.25, local_llm_configured=False,
                   demo_mode=mode != "request", hosted_demo=mode == "hosted")
     with authenticated(cfg) as client:
         client.params = {"demo": int(mode == "request")}
@@ -495,7 +496,17 @@ def test_synthetic_windows_and_memory_only_tokens(settings, mode):
         assert windows["source_host"] == windows["hostname"] == "Windows-PC"
         assert cfg.windows_agent_hostname not in json.dumps(windows) + client.get("/api/fleet").text
         summary = client.get("/api/local-ai/tokens-24h").json()
-        usage = client.get("/api/local-ai").json()["token_usage_24h"]
+        telemetry = client.get("/api/local-ai").json()
+        usage = telemetry["token_usage_24h"]
+        for totals in (summary, usage):
+            assert (totals["input_usd_per_1m"], totals["output_usd_per_1m"]) == (3.0, 15.0)
+        assert client.get("/api/screen/info").json()["vnc_label"] == "Demo display"
+        if mode == "hosted":
+            assert telemetry["configured"] is client.get("/api/meta").json()["local_ai_configured"] is True
+        if mode == "request":
+            assert client.get("/api/screen/info", params={"demo": 0}).json()["vnc_label"] == cfg.screen_vnc_label
+            live = client.get("/api/local-ai/tokens-24h", params={"demo": 0}).json()
+            assert (live["input_usd_per_1m"], live["output_usd_per_1m"]) == (72.5, 86.25)
         assert usage["total_tokens_24h"] > summary["total_tokens_24h"] > 0
         assert client.get("/api/local-ai/tokens-24h").json()["total_tokens_24h"] == usage["total_tokens_24h"]
         if mode == "request":
@@ -528,26 +539,32 @@ def test_sandbox_input_coalesces_off_event_loop(settings, monkeypatch):
         assert [e["code"] for e in activity.recent()] == ["terminal.input", "terminal.attach"]
 
 
-def test_live_adapter_links_wake_and_fleet_but_has_no_peer_disk(settings, monkeypatch, tmp_path):
-    cfg = replace(settings, wol_allowlist=(("tower", "02:00:00:00:00:12"),))
+@pytest.mark.parametrize("alias", ["tower", "office.pc"])
+def test_live_adapter_links_wake_and_fleet_but_has_no_peer_disk(settings, monkeypatch, tmp_path, alias):
+    cfg = replace(settings, wol_allowlist=((alias, "02:00:00:00:00:12"),))
     monkeypatch.setenv("NODEHQ_ALERT_GRACE_SECONDS", "0")
     path = tmp_path / "devices.json"
-    path.write_text(json.dumps({"lan_devices": [{"id": "tower", "name": "Tower", "hostname": "tower"}]}))
+    path.write_text(json.dumps({"lan_devices": [{"id": alias, "name": "Tower", "hostname": "tower"}]}))
     monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(path))
     peer = {"ID": "node-1", "HostName": "tower", "Online": True, "disk_percent": 100}
     monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: {"Peer": {"peer": peer}})
     monkeypatch.setattr("nodehq.services.v2_services._default_udp_sender", lambda *args: None)
     with authenticated(cfg) as client:
-        assert client.post("/api/fleet/wol", json={"device_id": "tower"}).is_success
+        assert client.post("/api/fleet/wol", json={"device_id": alias}).is_success
+        early, = client.get("/api/timeline", params={"device_id": alias}).json()["events"]
+        assert early["code"] == "wake.sent" and early["device_id"] != "host"
         device, = client.get("/api/fleet").json()["devices"]
-        assert device["wol_id"] == "tower" and "disk_percent" not in device
+        assert device["wol_id"] == alias and "disk_percent" not in device
         peer["Online"] = False
         assert client.get("/api/fleet").is_success
-        assert client.post("/api/fleet/wol", json={"device_id": "tower"}).is_success
+        assert client.post("/api/fleet/wol", json={"device_id": alias}).is_success
         rows = client.get("/api/timeline?device_id=node-1").json()["events"]
         assert [e["code"] for e in rows] == ["wake.sent", "alert.offline", "device.offline", "wake.sent"]
         assert all(e["device_id"] == "node-1" for e in rows)
-        assert client.get("/api/timeline?device_id=tower&limit=2").json()["events"] == rows[:2]
+        assert client.get("/api/timeline", params={"device_id": alias, "limit": 2}).json()["events"] == rows[:2]
+        assert client.app.state.alerts.activity.recent(1)[0]["device_id"] == "node-1"
+        if "." in alias:
+            assert alias not in (tmp_path / "state/activity.jsonl").read_text()
 
 
 def test_host_disk_checkpoint_survives_history_rollover(settings, tmp_path, monkeypatch):
@@ -569,3 +586,113 @@ def test_host_disk_checkpoint_survives_history_rollover(settings, tmp_path, monk
     assert not restarted.sample(settings)
     disk.free = 5
     assert [e["code"] for e in Alerts(Activity(path), config).sample(settings)] == ["alert.disk"]
+
+
+def test_fleet_delivery_precedes_recovery_during_slow_render(settings, tmp_path, monkeypatch):
+    cfg = replace(settings, blender_render_dir=tmp_path)
+    monkeypatch.setenv("NODEHQ_ALERT_GRACE_SECONDS", "0")
+    monkeypatch.setenv("NODEHQ_ALERT_WEBHOOK_URL", "https://receiver.invalid")
+    scanning, release, recovered = threading.Event(), threading.Event(), threading.Event()
+    snapshots = iter([snapshot("offline"), snapshot()])
+    posted = []
+
+    def inspect(*args):
+        scanning.set()
+        assert release.wait(5)
+        return {"frames_done": 0, "frames_total": 2, "last_frame_mtime": None}
+
+    async def receive(transport, url, body, headers):
+        posted.append(json.loads(body)["event"])
+        if posted[-1] == "alert.online":
+            recovered.set()
+        return True
+
+    monkeypatch.setattr(alerts, "get_fleet_status", lambda **kwargs: next(snapshots))
+    monkeypatch.setattr(alerts.shutil, "disk_usage", lambda path: SimpleNamespace(total=100, free=90))
+    monkeypatch.setattr(alerts, "inspect_render_progress", inspect)
+    monkeypatch.setattr(alerts, "_post", receive)
+    with authenticated(cfg) as client, ThreadPoolExecutor(max_workers=1) as pool:
+        feed = client.app.state.alerts
+        feed.observe_fleet(snapshot())
+        background = pool.submit(feed.sample, cfg)
+        try:
+            assert scanning.wait(2)
+            assert client.get("/api/fleet").is_success
+            assert recovered.wait(2)
+            assert posted == ["alert.offline", "alert.online"]
+        finally:
+            release.set()
+        assert [event["code"] for event in background.result(timeout=2)] == ["alert.offline"]
+
+
+def test_completed_render_requires_new_writes_after_deletion(tmp_path):
+    path = tmp_path / "history"
+    config = AlertConfig(stall_seconds=10)
+    feed = Alerts(Activity(path), config)
+    progress = {"frames_done": 2, "frames_total": 3, "last_frame_mtime": 15}
+    feed.observe_render(progress, now=15)
+    completed = dict(progress, frames_done=3, last_frame_mtime=20)
+    feed.observe_render(completed, now=20)
+    for restart in (False, True):
+        if restart:
+            feed = Alerts(Activity(path), config)
+        assert not feed.observe_render(progress, now=90)
+        assert not feed.observe_render(dict(progress, last_frame_mtime=20), now=100)
+        assert not feed.observe_render(completed, now=101)
+        assert [e["code"] for e in feed.activity.recent()] == ["job.complete", "job.started"]
+    assert not feed.observe_render(dict(progress, last_frame_mtime=110), now=111)
+    assert feed.activity.recent(1)[0]["code"] == "job.started"
+    assert feed.observe_render(dict(progress, last_frame_mtime=110), now=120)
+
+
+@pytest.mark.parametrize("change", ["directory", "target"])
+def test_render_checkpoint_and_cooldown_belong_to_project(settings, tmp_path, monkeypatch, change):
+    path = tmp_path / "history"
+    cfg = replace(settings, blender_render_dir=tmp_path / "private-project", blender_total_frames=8)
+    config = AlertConfig(stall_seconds=10, cooldown_seconds=300)
+    monkeypatch.setattr(alerts, "get_fleet_status", lambda **kwargs: snapshot(disk=96))
+    monkeypatch.setattr(alerts.shutil, "disk_usage", lambda path: SimpleNamespace(total=100, free=90))
+    monkeypatch.setattr(alerts, "inspect_render_progress", lambda directory, target: {
+        "frames_done": 2, "frames_total": target, "last_frame_mtime": 10,
+    })
+    assert [e["code"] for e in Alerts(Activity(path), config).sample(cfg)] == ["alert.disk", "alert.stalled"]
+    assert "private-project" not in path.read_text()
+    assert not Alerts(Activity(path), config).sample(cfg)
+    if change == "directory":
+        cfg = replace(cfg, blender_render_dir=tmp_path / "second")
+    else:
+        cfg = replace(cfg, blender_total_frames=9)
+    restarted = Alerts(Activity(path), config)
+    assert [e["code"] for e in restarted.sample(cfg)] == ["alert.stalled"]
+    assert [e["code"] for e in restarted.activity.recent(kind="job")] == ["job.started", "job.started"]
+
+
+def test_cancel_only_records_incomplete_transfers(client, settings):
+    for name, complete in (("finished.txt", True), ("partial.txt", False)):
+        transfer = client.post("/api/transfers", json={"name": name, "size": 0}).json()
+        url = "/api/transfers/" + transfer["id"]
+        if complete:
+            assert client.post(url + "/complete", json={"sha256": hashlib.sha256(b"").hexdigest()}).is_success
+        assert client.delete(url).is_success
+        if complete:
+            assert client.get(url).json()["done"]
+            assert (settings.file_browser_root / name).is_file()
+        else:
+            assert client.get(url).status_code == 404
+    assert [e["code"] for e in client.get("/api/timeline?kind=transfer").json()["events"]] == [
+        "transfer.canceled", "transfer.started", "transfer.complete", "transfer.started",
+    ]
+
+
+@pytest.mark.parametrize("query", ["demo=true", "demo=0&demo=1", "demo=YES&demo=0"])
+def test_demo_query_never_selects_live_activity(client, query):
+    live = client.app.state.alerts.activity
+    live.add("alert.disk", "private-peer")
+    for endpoint in ("alerts", "timeline"):
+        response = client.get(f"/api/{endpoint}?{query}")
+        assert response.json()["mode"] == "demo"
+        assert "private-peer" not in response.text
+    assert client.post("/api/alerts/test?" + query).status_code == 403
+    assert len(live.recent()) == 1
+    with client.websocket_connect("ws://localhost/ws/terminal?" + query, headers={"Origin": "http://localhost"}) as ws:
+        assert ws.receive_json()["mode"] == "demo"

@@ -27,7 +27,7 @@ from nodehq import __version__
 from nodehq.audit import configure_audit, record
 from nodehq.config import Settings, enabled, load_settings, validate_bind
 from nodehq.security import PathTraversalError, is_denied_path_segment, verify_host, verify_mutating_origin, verify_request_access, verify_ws_access
-from nodehq.services.activity import Activity, ActivityHandler, DEVICE_ID, LIMIT
+from nodehq.services.activity import Activity, ActivityHandler, LIMIT
 from nodehq.services.alerts import AlertConfig, Alerts
 from nodehq.services.clipboard import ClipNotFound, Kind
 from nodehq.services.files import list_directory, preview_file, open_shared_file
@@ -251,11 +251,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         cloud_input_usd_per_1m=cfg.cloud_input_usd_per_1m,
         cloud_output_usd_per_1m=cfg.cloud_output_usd_per_1m,
     )
-    demo_ai = LocalAITelemetryService(
-        "", token_store=demo_tokens,
-        cloud_input_usd_per_1m=cfg.cloud_input_usd_per_1m,
-        cloud_output_usd_per_1m=cfg.cloud_output_usd_per_1m,
-    )
+    demo_ai = LocalAITelemetryService("", token_store=demo_tokens)
     app.state.terminal = TerminalManager(
         "sandbox" if cfg.demo_mode else cfg.terminal_mode,
         allowlist_configured=bool(cfg.tailscale_allowed_users),
@@ -270,17 +266,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except OSError:
             logging.getLogger(__name__).warning("Transfer spool cleanup failed")
 
+    def requested_demo(conn: HTTPConnection) -> bool:
+        return any(value.lower() in {"1", "true", "yes", "on", "t", "y"}
+                   for value in conn.query_params.getlist("demo"))
+
     @app.middleware("http")
     async def http_boundary(request: Request, call_next):
         path = request.scope["path"]
         is_docs_page = docs and path in DOCS_PAGES
         is_doc = is_docs_page or (docs and path == "/openapi.json")
         mutating = request.method not in {"GET", "HEAD", "OPTIONS"}
+        # FastAPI binds scalar parameters to the last occurrence. A trailing
+        # false must never undo a demo request on the way to a live adapter.
+        query_demo = requested_demo(request)
+        if query_demo and len(request.query_params.getlist("demo")) > 1:
+            request.scope["query_string"] += b"&demo=1"
         # Enforce read-only before body validation, including an empty PUT.
         # Keep the original collection POST available to the local demo.
-        readonly_clip = mutating and path.startswith("/api/clipboard/") and _is_demo(
-            any(v.lower() in {"1", "true", "yes", "on", "t", "y"} for v in request.query_params.getlist("demo"))
-        )
+        readonly_clip = mutating and path.startswith("/api/clipboard/") and _is_demo(query_demo)
         try:
             expected = verify_host(request, cfg)
             if "token" in request.query_params:
@@ -374,9 +377,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def api_fleet(demo: bool | None = Query(default=None)) -> dict[str, Any]:
         if _is_demo(demo):
             return get_fleet_status(demo=True)
-        snapshot, events = await asyncio.to_thread(alerts.collect_fleet, cfg)
-        for event in events:
-            alerts.deliveries.enqueue(event)
+        snapshot, _ = await asyncio.to_thread(alerts.collect_fleet, cfg)
         return snapshot
 
     @app.get("/api/fleet/topology")
@@ -389,8 +390,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             result = app.state.v2.wake_device(device_id=device_id, demo=_is_demo(demo))
             if not _is_demo(demo):
-                linked = alerts.wake_id(device_id)
-                alerts.activity.add("wake.sent", linked if DEVICE_ID.fullmatch(linked) else "host")
+                alerts.activity.add("wake.sent", alerts.wake_id(device_id))
             return result
         except (UnknownDeviceError, NodeHQError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -434,18 +434,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             demo=effective, demo_model=app.state.v2.demo_model() if effective else None
         )
         snap["models"] = await _models_with_active(effective, snap)
-        snap["configured"] = bool(app.state.settings.local_llm_configured)
+        snap["configured"] = cfg.hosted_demo or bool(cfg.local_llm_configured)
         snap["label"] = "Local AI" if effective else cfg.local_llm_label
         return snap
 
     @app.get("/api/local-ai/tokens-24h")
     def api_local_ai_tokens_24h(demo: bool | None = Query(default=None)) -> dict[str, Any]:
-        mode = "demo" if _is_demo(demo) else "live"
-        store = demo_tokens if mode == "demo" else app.state.token_store
-        if mode == "demo":
-            store.ensure_demo_seed()
-        return store.get_24h_summary(
-            mode=mode,
+        if _is_demo(demo):
+            demo_tokens.ensure_demo_seed()
+            return demo_tokens.get_24h_summary("demo")
+        return app.state.token_store.get_24h_summary(
+            mode="live",
             input_usd_per_1m=app.state.settings.cloud_input_usd_per_1m,
             output_usd_per_1m=app.state.settings.cloud_output_usd_per_1m,
         )
@@ -678,9 +677,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         store = _transfer_store(demo)
         if isinstance(store, JSONResponse):
             return store
-        result = store.cancel(transfer_id)
-        alerts.activity.add("transfer.canceled")
-        return result
+        return store.cancel(transfer_id, on_cancel=lambda: alerts.activity.add("transfer.canceled"))
 
     @app.exception_handler(ClipNotFound)
     async def clip_not_found(request, exc):
@@ -774,7 +771,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await websocket.close(code=code, reason=reason)
             return
         await websocket.accept()
-        effective = _is_demo(demo)
+        effective = _is_demo(demo or requested_demo(websocket))
         received = deque()
         default_session = terminal.default_session(effective)
         live_tmux = not effective and terminal.mode == "tmux"

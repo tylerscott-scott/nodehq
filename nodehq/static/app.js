@@ -92,6 +92,11 @@ function fmtBytes(b) {
   return (b / (1024 * 1024)).toFixed(1) + " MB";
 }
 
+// Match the notification worker. Only explicitly false values can select live data.
+function demoRequested(params) {
+  return params.getAll("demo").some(value => !/^(0|false|no|off|f|n)$/i.test(value));
+}
+
 function apiUrl(path) {
   const sep = path.includes("?") ? "&" : "?";
   return path + sep + "demo=" + (state.demo ? "1" : "0");
@@ -279,16 +284,22 @@ function actionButtons(d) {
   return html + "</div>";
 }
 
+function cardStatus(d) {
+  const status = statusLabel(d.status);
+  const detail = d.status_label && d.status_label !== status && d.status !== "not_joined"
+    ? '<span class="hw-status-detail"> · ' + escapeHtml(d.status_label) + '</span>' : "";
+  return '<span class="hw-status-pill"><span aria-hidden="true" class="status-dot ' +
+    dotClassFor(d.status) + '"></span><span>' + escapeHtml(status) + detail + "</span></span>";
+}
+
 function libraryCard(d, starred) {
-  const dotCls = dotClassFor(d.status);
-  const statusTxt = d.status_label || d.status || "Offline";
   const wakeBtn = d.wol_eligible && !state.readOnly
     ? '<button type="button" class="hw-wake-link" data-wol="' + escapeHtml(d.wol_id || d.id) + '">Wake</button>'
     : "";
   return (
     '<article class="glass-card hw-card" data-device-id="' + escapeHtml(d.id) + '">' +
     '<div class="hw-card-top">' +
-    '<span class="hw-status-pill"><span class="status-dot ' + dotCls + '"></span><span>' + escapeHtml(statusTxt) + "</span></span>" +
+    cardStatus(d) +
     '<span class="hw-top-actions">' + qrButton(d) + starButton(d, starred) +
     '<button type="button" class="hw-dots-btn" data-menu-device="' + escapeHtml(d.id) + '" aria-label="Device options">•••</button></span>' +
     "</div>" +
@@ -306,11 +317,10 @@ function libraryCard(d, starred) {
 
 function liveCard(d, starred) {
   const m = metricBits(d);
-  const dotCls = dotClassFor(d.status);
   return (
     '<article class="glass-card hw-card hw-live" data-device-id="' + escapeHtml(d.id) + '">' +
     '<div class="hw-card-top">' +
-    '<span class="hw-status-pill"><span class="status-dot ' + dotCls + '"></span><span>' + escapeHtml(d.status_label || d.status) + "</span></span>" +
+    cardStatus(d) +
     '<span class="hw-top-actions">' + qrButton(d) + starButton(d, starred) + "</span>" +
     "</div>" +
     '<div class="hw-live-head">' +
@@ -336,7 +346,7 @@ function compactRow(d, starred) {
   const dotCls = dotClassFor(d.status);
   return (
     '<article class="glass-card hw-row" data-device-id="' + escapeHtml(d.id) + '">' +
-    '<span class="status-dot ' + dotCls + '"></span>' +
+    '<span class="status-dot ' + dotCls + '" role="img" aria-label="' + escapeHtml(statusLabel(d.status)) + '"></span>' +
     '<strong class="hw-name">' + escapeHtml(d.name) + "</strong>" +
     '<span class="hw-spec">' + escapeHtml(d.role || d.os) + "</span>" +
     '<span class="hw-row-metric mono">' + escapeHtml(m.ping) + "</span>" +
@@ -1783,7 +1793,7 @@ async function init() {
     if (typeof config.demo_mode !== "boolean") throw new Error("Invalid mode");
     state.serverDemo = config.demo_mode;
     state.readOnly = config.read_only === true;
-    state.demo = state.serverDemo || new URLSearchParams(location.search).get("demo") === "1";
+    state.demo = state.serverDemo || demoRequested(new URLSearchParams(location.search));
     document.body.classList.toggle("read-only-demo", state.readOnly);
     if (state.readOnly) {
       ["quick-upload-btn", "nodehq-upload-btn", "clipboard-push-btn", "clipboard-pull-btn", "run-speedtest-btn", "side-speedtest-btn", "wol-device-btn"].forEach((id) => {
