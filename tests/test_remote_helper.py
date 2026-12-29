@@ -215,7 +215,7 @@ def test_file_browser_blocks_device_secrets(client, tmp_root, monkeypatch, name)
 def _config(monkeypatch, keys, host="127.0.0.1"):
     helpers = {key: {"url": f"http://{host}:8841", "token": secrets.token_urlsafe(32)}
                for key in keys}
-    monkeypatch.setattr(remote, "local_devices", lambda: {"helpers": helpers})
+    monkeypatch.setattr(remote, "read_devices", lambda path: {"helpers": helpers})
     return helpers
 
 
@@ -227,7 +227,8 @@ def _config(monkeypatch, keys, host="127.0.0.1"):
     ("shared.a.test", ["a"]),
     ("shared.a.test.", ["a"]),
 ])
-def test_unique_pairing_and_dns_root(monkeypatch, key, expected):
+@pytest.mark.anyio
+async def test_unique_pairing_and_dns_root(monkeypatch, key, expected):
     _config(monkeypatch, [key])
     devices = [
         {"id": "other", "hostname": "node.example.test", "lan_id": "linked"},
@@ -236,17 +237,18 @@ def test_unique_pairing_and_dns_root(monkeypatch, key, expected):
         {"id": "b", "hostname": "shared.b.test"},
     ]
     stats = remote.HelperStats()
-    stats.attach(devices)
+    await stats.attach(devices)
     assert [d["id"] for d in devices if "helper" in d] == expected
 
 
-def test_id_config_wins_and_duplicate_ids_fail_closed(monkeypatch):
+@pytest.mark.anyio
+async def test_id_config_wins_and_duplicate_ids_fail_closed(monkeypatch):
     helpers = _config(monkeypatch, ["box", "id"])
     devices = [{"id": "id", "hostname": "box.example.test"}]
     stats = remote.HelperStats()
-    stats.attach(devices)
+    await stats.attach(devices)
     assert stats.targets["id"] == remote.pairing(helpers["id"])
-    stats.attach([{"id": "id", "hostname": name} for name in ("box", "another")])
+    await stats.attach([{"id": "id", "hostname": name} for name in ("box", "another")])
     assert not stats.targets
 
 
@@ -258,9 +260,8 @@ async def test_only_current_device_addresses_receive_auth(monkeypatch, device_id
     from nodehq.services import tailscale
 
     config = _config(monkeypatch, [device_id], host)
-    status = {"BackendState": "Running",
-              "Self": {"ID": "local", "TailscaleIPs": ["100.64.10.11"]},
-              "Peer": {"p": {"ID": "peer", "TailscaleIPs": ["100.64.10.12", "fd7a:115c:a1e0:0::3"]}}}
+    status = network_status()
+    status["Peer"]["p"]["TailscaleIPs"].append("fd7a:115c:a1e0:0::3")
     monkeypatch.setattr(tailscale, "read_status", lambda: status)
     requests = []
 
@@ -272,7 +273,7 @@ async def test_only_current_device_addresses_receive_auth(monkeypatch, device_id
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
     stats = remote.HelperStats()
-    stats.attach([{"id": device_id, "hostname": "box"}])
+    await stats.attach([{"id": device_id, "hostname": "box"}])
     previous = (await stats.poll())[device_id]
     assert previous["state"] == "live"
     # Keep the view open while the local daemon changes or loses the peer.
@@ -311,7 +312,7 @@ async def test_queued_helper_gets_full_timeout(monkeypatch):
     keys = [f"box-{i}" for i in range(17)]
     config = _config(monkeypatch, keys)
     stats = remote.HelperStats()
-    stats.attach([{"id": key, "hostname": key} for key in keys])
+    await stats.attach([{"id": key, "hostname": key} for key in keys])
     pool = asyncio.Semaphore(16)
     peak = active = 0
 
@@ -373,3 +374,276 @@ def test_config_resolving_inside_share_cannot_pair(client, paired, monkeypatch, 
     assert "helper" not in client.get("/api/fleet").json()["devices"][1]
     assert client.get("/api/fleet/helpers").json() == {}
     send.assert_not_called()
+
+
+def network_status(**overrides):
+    return {"BackendState": "Running", "TUN": True,
+            "Self": {"ID": "local", "InNetworkMap": True, "TailscaleIPs": ["100.64.10.11"]},
+            "Peer": {"p": {"ID": "peer", "InNetworkMap": True, "HostName": "peer",
+                           "TailscaleIPs": ["100.64.10.12"]}}, **overrides}
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("case", [
+    "userspace", "missing-tun", "non-bool", "missing-id", "dns-only", "other-id", "case-change",
+    "duplicate-ip", "anonymous-claim", "self-conflict", "duplicate-id",
+    "expired", "past-expiry", "invalid-expiry", "missing-map", "removed", "hostname-pair",
+])
+async def test_reject_unverified_remote_identity(monkeypatch, case):
+    status = network_status()
+    peer = status["Peer"]["p"]
+    if case == "userspace":
+        status["TUN"] = False
+    elif case == "missing-tun":
+        del status["TUN"]
+    elif case == "non-bool":
+        status["TUN"] = 1
+    elif case in ("missing-id", "dns-only"):
+        del peer["ID"]
+        if case == "dns-only":
+            del peer["HostName"]
+            peer["DNSName"] = "peer.example.test."
+    elif case in ("other-id", "case-change"):
+        peer["ID"] = "other" if case == "other-id" else "Peer"
+    elif case in ("duplicate-ip", "anonymous-claim", "duplicate-id"):
+        status["Peer"]["q"] = {**peer, "ID": {"duplicate-ip": "other", "anonymous-claim": "",
+                                               "duplicate-id": "peer"}[case]}
+    elif case == "self-conflict":
+        status["Self"]["TailscaleIPs"] = peer["TailscaleIPs"]
+    elif case == "expired":
+        peer["Expired"] = True
+    elif case in ("past-expiry", "invalid-expiry"):
+        peer["KeyExpiry"] = "2000-01-01T00:00:00Z" if case == "past-expiry" else "invalid"
+    elif case == "removed":
+        peer["InNetworkMap"] = False
+    elif case == "missing-map":
+        del peer["InNetworkMap"]
+    _config(monkeypatch, ["box" if case == "hostname-pair" else "peer"], "100.64.10.12")
+    monkeypatch.setattr(remote.tailscale, "read_status", lambda: status)
+    send = AsyncMock(return_value=httpx.Response(401))
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    stats = remote.HelperStats()
+    await stats.attach([{"id": "peer", "hostname": "box"}])
+    await stats.poll()
+    send.assert_not_called()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("rotate", [False, True])
+@pytest.mark.parametrize("when", ["lookup", "queue"])
+async def test_pair_change_prevents_dispatch(monkeypatch, rotate, when):
+    keys = ["first", "peer"] if when == "queue" else ["peer"]
+    config = _config(monkeypatch, keys, "100.64.10.12")
+    if when == "queue":
+        config["first"]["url"] = "http://127.0.0.1:8841"
+    monkeypatch.setattr(remote, "CONCURRENCY", 1)
+    sent = []
+
+    def change():
+        if rotate:
+            config["peer"]["token"] = secrets.token_urlsafe(32)
+        else:
+            del config["peer"]
+
+    def lookup():
+        if when == "lookup":
+            change()
+        return network_status()
+
+    async def send(self, request):
+        sent.append(request.url.host)
+        if request.url.host == "127.0.0.1":
+            change()
+        return httpx.Response(401)
+
+    monkeypatch.setattr(remote.tailscale, "read_status", lookup)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    stats = remote.HelperStats()
+    await stats.attach([{"id": key, "hostname": key} for key in keys])
+    result = await stats.poll()
+    assert sent == (["127.0.0.1"] if when == "queue" else [])
+    assert result.get("peer") == ({"state": "pending"} if rotate else None)
+
+
+@pytest.mark.anyio
+async def test_mixed_fleet_deadline_and_single_flight(monkeypatch):
+    keys = [f"box-{i}" for i in range(97)]
+    config = _config(monkeypatch, keys)
+    stats = remote.HelperStats()
+    await stats.attach([{"id": key, "hostname": key} for key in keys])
+    cached = {"state": "live", **sample()}
+    stats.samples[keys[-1]] = cached
+    release = asyncio.Event()
+    calls = 0
+
+    async def send(self, request):
+        nonlocal calls
+        calls += 1
+        if request.headers["Authorization"] != "Bearer " + config[keys[0]]["token"]:
+            await release.wait()
+        return httpx.Response(200, headers={"Content-Type": "application/json"},
+                              stream=Body(json.dumps(sample()).encode()))
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    monkeypatch.setattr(remote, "POLL_DEADLINE", 0.15, raising=False)
+    assert remote.TIMEOUT * ((len(keys) - 1) // remote.CONCURRENCY) >= 9
+    try:
+        async with asyncio.timeout(1):
+            results = await asyncio.gather(stats.poll(), stats.poll())
+        for result in results:
+            assert result[keys[0]]["state"] == "live"
+            assert result[keys[1]]["state"] == "pending"
+            assert result[keys[-1]] == cached
+        assert calls <= remote.CONCURRENCY + 1
+    finally:
+        release.set()
+    async with asyncio.timeout(2):
+        while stats.snapshot(keys[-1]) is cached:
+            await asyncio.sleep(0.01)
+    assert all(value["state"] == "live" for value in (await stats.poll()).values())
+    assert calls == len(keys)
+
+
+def test_config_checks_off_event_loop(client, monkeypatch, paired):
+    paired()
+    original = remote.HelperStats._config
+    checks = []
+
+    def checked(self):
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            checks.append("worker")
+        else:
+            checks.append("event loop")
+        return original(self)
+
+    monkeypatch.setattr(remote.HelperStats, "_config", checked)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", AsyncMock(return_value=httpx.Response(401)))
+    assert client.get("/api/fleet").status_code == 200
+    assert client.get("/api/fleet/helpers").status_code == 200
+    assert len(checks) >= 2 and set(checks) == {"worker"}
+
+
+@pytest.mark.anyio
+async def test_same_size_rotation_during_lookup(monkeypatch, tmp_path):
+    import os
+
+    path = tmp_path / "devices.local.json"
+    monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(path))
+
+    def rotate():
+        helpers = {"peer": {"url": "http://100.64.10.12", "token": secrets.token_urlsafe(32)}}
+        path.write_text(json.dumps({"helpers": helpers}))
+
+    rotate()
+    original = path.stat()
+
+    def lookup():
+        rotate()
+        os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+        return network_status()
+
+    monkeypatch.setattr(remote.tailscale, "read_status", lookup)
+    send = AsyncMock(return_value=httpx.Response(401))
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    stats = remote.HelperStats()
+    await stats.attach([{"id": "peer", "hostname": "box"}])
+    assert (await stats.poll()) == {"peer": {"state": "pending"}}
+    send.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_slow_config_counts_toward_deadline_and_shutdown(monkeypatch):
+    from threading import Event
+
+    stats = remote.HelperStats()
+    _config(monkeypatch, ["peer"])
+    await stats.attach([{"id": "peer", "hostname": "box"}])
+    started, release = Event(), Event()
+
+    def blocked():
+        started.set()
+        release.wait(3)
+        return {}
+
+    monkeypatch.setattr(stats, "_config", blocked)
+    monkeypatch.setattr(remote, "POLL_DEADLINE", 0.1)
+    try:
+        async with asyncio.timeout(1):
+            assert await stats.poll() == {"peer": {"state": "pending"}}
+            assert started.is_set()
+            await stats.close()
+            assert stats._batch.done()
+    finally:
+        release.set()
+
+
+@pytest.mark.anyio
+async def test_exact_stable_id_with_lowercase_card(monkeypatch):
+    status = network_status()
+    status["Peer"]["p"].update(ID="TestPeer", KeyExpiry="2100-01-01T00:00:00Z")
+    monkeypatch.setattr(remote.tailscale, "read_status", lambda: status)
+    _config(monkeypatch, ["TestPeer"], "100.64.10.12")
+    send = AsyncMock(return_value=sample())
+    monkeypatch.setattr(remote, "read_snapshot", send)
+    stats = remote.HelperStats()
+    await stats.attach([{"id": "testpeer", "hostname": "box"}])
+    assert (await stats.poll())["testpeer"]["state"] == "live"
+    send.assert_awaited_once()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("change", ["symlink", "key-expiry"])
+async def test_change_while_resolving_share(monkeypatch, tmp_path, tmp_root, change):
+    from datetime import datetime, timezone
+    from pathlib import Path
+    import nodehq.helper as helper
+
+    target = tmp_path / "first.json"
+    target.write_text(json.dumps({"helpers": {"peer": {
+        "url": "http://100.64.10.12", "token": secrets.token_urlsafe(32)}}}))
+    replacement = tmp_path / "replacement.json"
+    replacement.write_text("{}")
+    path = tmp_path / "devices.local.json"
+    path.symlink_to(target)
+    monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(path))
+    status = network_status()
+    status["Peer"]["p"]["KeyExpiry"] = "2030-01-01T00:00:00Z"
+    looked_up = False
+    changed = False
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2031 if changed else 2029, 1, 1, tzinfo=timezone.utc)
+
+    def lookup():
+        nonlocal looked_up
+        looked_up = True
+        return status
+
+    original = Path.resolve
+
+    def resolve(self, *args, **kwargs):
+        nonlocal changed
+        if self == tmp_root and looked_up and not changed:
+            changed = True
+            if change == "symlink":
+                link = tmp_path / "next-link"
+                link.symlink_to(replacement)
+                link.replace(path)
+        return original(self, *args, **kwargs)
+
+    if change == "key-expiry":
+        monkeypatch.setattr(helper, "datetime", Clock)
+    monkeypatch.setattr(Path, "resolve", resolve)
+    monkeypatch.setattr(remote.tailscale, "read_status", lookup)
+    send = AsyncMock(return_value=httpx.Response(401))
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    stats = remote.HelperStats(tmp_root)
+    await stats.attach([{"id": "peer", "hostname": "box"}])
+    result = await stats.poll()
+    assert changed
+    send.assert_not_called()
+    assert result == ({} if change == "symlink" else {"peer": {"state": "offline"}})

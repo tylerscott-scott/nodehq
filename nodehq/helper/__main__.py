@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hmac
+import io
 import json
 import os
 import secrets
@@ -12,35 +13,81 @@ import socketserver
 import stat
 import sys
 import threading
+import time
+from collections import OrderedDict
 from http.client import HTTPException, HTTPResponse
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any
 
 from nodehq import __version__
-from nodehq.helper import PORT, address, allowed, listed_ips, valid_token
+from nodehq.helper import PORT, address, allowed, current_id, listed_ips, valid_token
 from nodehq.helper.metrics import collect
 
 
 DAEMON_SOCKET = "/var/run/tailscaled.socket" if sys.platform == "darwin" else "/var/run/tailscale/tailscaled.sock"
 
 
+# Only administrators can create a pipe under this protected prefix.
+DAEMON_PIPE = r"\\.\pipe\ProtectedPrefix\Administrators\Tailscale\tailscaled"
+STATUS_REQUEST = (b"GET /localapi/v0/status?peers=false HTTP/1.1\r\n"
+                  b"Host: local-tailscaled.sock\r\nConnection: close\r\n\r\n")
+
+
+def _read_status(connection: Any) -> dict[str, Any] | None:
+    with HTTPResponse(connection) as response:
+        response.begin()
+        if response.status != 200:
+            return None
+        data = response.read(1024 * 1024 + 1)
+        if len(data) > 1024 * 1024:
+            return None
+        status = json.loads(data)
+        return status if isinstance(status, dict) else None
+
+
+class _PipeReader:
+    """Expose a byte-mode pipe to the standard HTTP response parser."""
+
+    def __init__(self, pipe: io.FileIO) -> None:
+        self.pipe = pipe
+
+    def makefile(self, mode: str) -> io.BufferedReader:
+        return io.BufferedReader(self.pipe)
+
+
+def _windows_status() -> dict[str, Any] | None:
+    result = None
+
+    def query() -> None:
+        nonlocal result
+        try:
+            # Unbuffered duplex I/O. No seek, filesystem fallback or dev pipes.
+            with open(DAEMON_PIPE, "r+b", buffering=0) as pipe:
+                if pipe.write(STATUS_REQUEST) == len(STATUS_REQUEST):
+                    result = _read_status(_PipeReader(pipe))
+        except (OSError, HTTPException, ValueError, RecursionError):
+            return
+
+    # This is a one-shot startup check. A stalled pipe must not hang startup.
+    worker = threading.Thread(target=query, daemon=True)
+    worker.start()
+    worker.join(timeout=2)
+    return None if worker.is_alive() else result
+
+
 def _local_status() -> dict[str, Any] | None:
     """Ask only the local daemon, without subprocesses, DNS or HTTP proxies."""
+    if sys.platform == "win32":
+        return _windows_status()
     if os.name != "posix" or not hasattr(socket, "AF_UNIX"):
         return None
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as local:
             local.settimeout(2)
             local.connect(DAEMON_SOCKET)
-            local.sendall(b"GET /localapi/v0/status?peers=false HTTP/1.1\r\n"
-                          b"Host: local-tailscaled.sock\r\nConnection: close\r\n\r\n")
-            with HTTPResponse(local) as response:
-                response.begin()
-                if response.status != 200:
-                    return None
-                status = json.loads(response.read(1024 * 1024))
-                return status if isinstance(status, dict) else None
+            local.sendall(STATUS_REQUEST)
+            return _read_status(local)
     except (OSError, HTTPException, ValueError, RecursionError):
         return None
 
@@ -53,8 +100,8 @@ def _check_bind(host: str) -> None:
         raise ValueError("Refusing bind outside loopback or Tailscale")
     status = _local_status() or {}
     local = status.get("Self")
-    if (status.get("BackendState") != "Running" or not isinstance(local, dict)
-            or ip not in listed_ips(local)):
+    if (status.get("BackendState") != "Running" or status.get("TUN") is not True
+            or not isinstance(local, dict) or not current_id(local) or ip not in listed_ips(local)):
         raise ValueError("Cannot verify this bind with the local Tailscale daemon. Use loopback")
 
 
@@ -110,35 +157,64 @@ class MetricsHandler(BaseHTTPRequestHandler):
 class MetricsServer(socketserver.ThreadingTCPServer):
     # TCPServer avoids HTTPServer's hostname lookup at bind time.
     max_handlers = 8
+    max_per_source = 2
+    starts_per_second = 16
     daemon_threads = True
     allow_reuse_address = os.name == "posix"
 
     def __init__(self, host: str, port: int, token: str, *, allow_public: bool = False):
         ip = address(host)
-        if not allow_public:
-            _check_bind(host)
-        self._slots = threading.BoundedSemaphore(self.max_handlers)
+        if allow_public:
+            raise ValueError("Public binds are disabled")
+        _check_bind(host)
+        self._admission = threading.Lock()
+        self._active: dict[str, int] = {}
+        self._starts: OrderedDict[str, tuple[float, int]] = OrderedDict()
         if not valid_token(token):
             raise ValueError("Invalid helper token")
         self.address_family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
         self.authorization = f"Bearer {token}".encode("ascii")
         super().__init__((str(ip), port), MetricsHandler)
 
+    def _admit(self, source: str) -> bool:
+        with self._admission:
+            if (self._active.get(source, 0) >= self.max_per_source
+                    or sum(self._active.values()) >= self.max_handlers):
+                return False
+            now = time.monotonic()
+            start, count = self._starts.get(source, (now, 0))
+            if now - start >= 1:
+                start, count = now, 0
+            if count >= self.starts_per_second:
+                return False
+            self._starts[source] = start, count + 1
+            self._starts.move_to_end(source)
+            if len(self._starts) > 256:
+                self._starts.popitem(last=False)
+            self._active[source] = self._active.get(source, 0) + 1
+            return True
+
+    def _release(self, source: str) -> None:
+        with self._admission:
+            self._active[source] -= 1
+            if not self._active[source]:
+                del self._active[source]
+
     def process_request(self, request: socket.socket, client_address: Any) -> None:
-        if not self._slots.acquire(blocking=False):
+        if not self._admit(client_address[0]):
             self.shutdown_request(request)
             return
         try:
             super().process_request(request, client_address)
         except BaseException:
-            self._slots.release()
+            self._release(client_address[0])
             raise
 
     def process_request_thread(self, request: socket.socket, client_address: Any) -> None:
         try:
             super().process_request_thread(request, client_address)
         finally:
-            self._slots.release()
+            self._release(client_address[0])
 
     def handle_error(self, request: socket.socket, client_address: Any) -> None:
         # Never log a client address or untrusted input on disconnect.
@@ -206,7 +282,7 @@ def main(argv: list[str] | None = None) -> None:
                                 epilog="Examples: nodehq-helper serve | nodehq-helper serve --bind 100.64.10.12")
     serve.add_argument("--bind", default="127.0.0.1", help="Loopback or Tailscale IP (default 127.0.0.1)")
     serve.add_argument("--port", type=int, default=PORT, help=f"Listening port (default {PORT})")
-    serve.add_argument("--allow-public", action="store_true", help="Allow an unsafe non-tailnet bind")
+    serve.add_argument("--allow-public", action="store_true", help=argparse.SUPPRESS)
     serve.add_argument("--dry-run", action="store_true", help="Validate and print the bind without serving")
     args = parser.parse_args(argv)
     if args.command == "serve":
@@ -216,9 +292,9 @@ def main(argv: list[str] | None = None) -> None:
             serve.exit(2, f"Use a numeric IP or localhost.\n{serve.epilog}\n")
         if not 1 <= args.port <= 65535:
             serve.exit(2, "Port must be 1–65535. Example: nodehq-helper serve --port 8841\n")
-        if args.allow_public and not ip.is_loopback:
-            print("Warning: unsafe bind. HTTP exposes credentials outside a trusted network.", file=sys.stderr)
-        elif not allowed(ip) or args.dry_run:
+        if args.allow_public:
+            serve.exit(2, "Warning: public binds are disabled. Use loopback with Tailscale Serve.\n")
+        if not allowed(ip) or args.dry_run:
             try:
                 _check_bind(args.bind)
             except ValueError as exc:
@@ -240,7 +316,7 @@ def main(argv: list[str] | None = None) -> None:
         print(token)
         return
     try:
-        with MetricsServer(str(ip), args.port, token, allow_public=args.allow_public) as server:
+        with MetricsServer(str(ip), args.port, token) as server:
             print(f"Serving {url}", flush=True)
             server.serve_forever()
     except ValueError as exc:

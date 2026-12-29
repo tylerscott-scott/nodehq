@@ -101,7 +101,8 @@ def test_refuse_non_tailnet(host, token, capsys):
 @pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "::1", "100.64.10.3", "fd7a:115c:a1e0::3"])
 def test_dry_run_safe_bind(host, capsys, monkeypatch):
     monkeypatch.setattr(cli, "_local_status", lambda: {
-        "BackendState": "Running", "Self": {"TailscaleIPs": ["100.64.10.3", "fd7a:115c:a1e0::3"]},
+        "BackendState": "Running", "TUN": True,
+        "Self": {"ID": "self", "InNetworkMap": True, "TailscaleIPs": ["100.64.10.3", "fd7a:115c:a1e0::3"]},
     })
     cli.main(["serve", "--dry-run", "--bind", host])
     assert "Would serve" in capsys.readouterr().out
@@ -111,7 +112,9 @@ def test_opt_in_warning_and_bad_port(capsys):
     with pytest.raises(SystemExit):
         cli.main(["serve", "--bind", "0.0.0.0", "--allow", "--dry-run"])
     assert "Invalid arguments" in capsys.readouterr().err
-    cli.main(["serve", "--bind", "0.0.0.0", "--allow-public", "--dry-run"])
+    with pytest.raises(SystemExit) as result:
+        cli.main(["serve", "--bind", "0.0.0.0", "--allow-public", "--dry-run"])
+    assert result.value.code != 0
     assert "Warning" in capsys.readouterr().err
     with pytest.raises(SystemExit):
         cli.main(["serve", "--port", "65536", "--dry-run"])
@@ -224,8 +227,10 @@ def test_bounds_workers_and_expires_slow_headers(token, monkeypatch):
 
 @pytest.mark.parametrize("status", [
     None,
-    {"BackendState": "Stopped", "Self": {"TailscaleIPs": ["100.64.10.12"]}},
-    {"BackendState": "Running", "Self": {"TailscaleIPs": ["100.64.10.11"]},
+    {"BackendState": "Stopped", "TUN": True,
+     "Self": {"ID": "self", "InNetworkMap": True, "TailscaleIPs": ["100.64.10.12"]}},
+    {"BackendState": "Running", "TUN": True,
+     "Self": {"ID": "self", "InNetworkMap": True, "TailscaleIPs": ["100.64.10.11"]},
      "Peer": {"p": {"TailscaleIPs": ["100.64.10.12"]}}},
 ])
 def test_remote_bind_requires_local_ownership(monkeypatch, token, status):
@@ -251,7 +256,8 @@ def test_local_daemon_can_verify_bind_without_commands(monkeypatch, tmp_path, to
             assert self.rfile.readline().startswith(b"GET /localapi/v0/status?peers=false ")
             while self.rfile.readline().strip():
                 pass
-            body = json.dumps({"BackendState": "Running", "Self": {
+            body = json.dumps({"BackendState": "Running", "TUN": True, "Self": {
+                "ID": "self", "InNetworkMap": True,
                 "TailscaleIPs": ["fd7a:115c:a1e0::3"]}}).encode()
             self.wfile.write(b"HTTP/1.0 200 OK\r\n\r\n" + body)
 
@@ -293,3 +299,136 @@ def test_linux_docker_permissions_documented():
     assert "devices.local.json:/app/devices.local.json:ro" in Path("docker-compose.yml").read_text()
     assert "setfacl -m u:10001:r-- devices.local.json" in readme
     assert "chmod 600 devices.local.json" in readme
+
+
+@pytest.mark.parametrize("fields", [{}, {"TUN": False}, {"TUN": 1}, {"TUN": "true"}])
+def test_remote_bind_requires_kernel_tunnel(monkeypatch, token, fields):
+    status = {"BackendState": "Running", "Self": {"ID": "self", "InNetworkMap": True,
+              "TailscaleIPs": ["100.64.10.12"]}, **fields}
+    monkeypatch.setattr(cli, "_local_status", lambda: status)
+    bind = Mock()
+    monkeypatch.setattr(cli.MetricsServer, "server_bind", bind)
+    monkeypatch.setattr(cli.MetricsServer, "server_activate", Mock())
+    for override in (False, True):
+        with pytest.raises(ValueError):
+            with cli.MetricsServer("100.64.10.12", 0, token, allow_public=override):
+                pass
+    bind.assert_not_called()
+
+
+def test_windows_protected_pipe_status(monkeypatch):
+    import io
+
+    class Pipe(io.BytesIO):
+        def write(self, data):
+            sent.append(bytes(data))
+            return len(data)
+
+    monkeypatch.setattr(cli, "DAEMON_SOCKET", "absent.sock")
+    sent = []
+    body = json.dumps({"BackendState": "Running", "TUN": True, "Self": {
+        "ID": "self", "InNetworkMap": True, "TailscaleIPs": ["100.64.10.12"]}}).encode()
+    pipe = Pipe(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+    connect = Mock(return_value=pipe)
+    monkeypatch.setattr(cli.sys, "platform", "win32")
+    monkeypatch.setattr("builtins.open", connect)
+    cli._check_bind("100.64.10.12")
+    connect.assert_called_once_with(r"\\.\pipe\ProtectedPrefix\Administrators\Tailscale\tailscaled", "r+b", buffering=0)
+    assert pipe.closed and len(sent) == 1
+    assert sent[0].startswith(b"GET /localapi/v0/status?peers=false HTTP/1.1\r\n")
+    assert b"Authorization" not in sent[0]
+    for response in (b"HTTP/1.0 403 Forbidden\r\n\r\n" + body, b"invalid"):
+        connect.return_value = Pipe(response)
+        with pytest.raises(ValueError):
+            cli._check_bind("100.64.10.12")
+    connect.side_effect = PermissionError
+    with pytest.raises(ValueError):
+        cli._check_bind("100.64.10.12")
+
+
+def test_socketless_mac_uses_loopback_without_discovering_credentials(monkeypatch, tmp_path):
+    monkeypatch.setattr(cli.sys, "platform", "darwin")
+    monkeypatch.setattr(cli, "DAEMON_SOCKET", str(tmp_path / "absent.sock"))
+    read = Mock(side_effect=AssertionError)
+    monkeypatch.setattr("builtins.open", read)
+    with pytest.raises(ValueError):
+        cli._check_bind("100.64.10.12")
+    cli._check_bind("127.0.0.1")
+    read.assert_not_called()
+    assert "tailscale serve --bg --tcp=8841 tcp://127.0.0.1:8841" in Path("README.md").read_text()
+
+
+def test_source_limit_leaves_room_and_releases_on_error(token, monkeypatch):
+    import socketserver
+
+    admitted = []
+    refused = []
+    monkeypatch.setattr(socketserver.ThreadingMixIn, "process_request",
+                        lambda self, sock, addr: admitted.append((sock, addr)))
+    with cli.MetricsServer("127.0.0.1", 0, token) as listener:
+        monkeypatch.setattr(listener, "shutdown_request", refused.append)
+        for port in range(listener.max_handlers):
+            listener.process_request(object(), ("192.0.2.1", port))
+        assert 0 < len(admitted) < listener.max_handlers
+        assert len(admitted) + len(refused) == listener.max_handlers
+        other = object()
+        listener.process_request(other, ("192.0.2.2", 1))
+        assert admitted[-1][0] is other
+        monkeypatch.setattr(listener, "finish_request", Mock(side_effect=OSError))
+        for args in admitted:
+            listener.process_request_thread(*args)
+        recovered = object()
+        listener.process_request(recovered, ("192.0.2.1", 99))
+        assert admitted[-1][0] is recovered
+
+
+def test_loopback_tcp_forward_preserves_helper_auth(server, token, monkeypatch):
+    """Model Serve's raw TCP forwarding without starting or changing Tailscale."""
+    import socket
+    import socketserver
+
+    class Forward(socketserver.StreamRequestHandler):
+        def handle(self):
+            with socket.create_connection(server, timeout=2) as local:
+                while line := self.rfile.readline():
+                    local.sendall(line)
+                    if line == b"\r\n":
+                        break
+                while data := local.recv(4096):
+                    self.wfile.write(data)
+
+    monkeypatch.setattr(cli, "collect", lambda: {})
+    with socketserver.TCPServer(("127.0.0.1", 0), Forward) as forward:
+        worker = threading.Thread(target=forward.serve_forever, args=(0.01,), daemon=True)
+        worker.start()
+        try:
+            assert request(forward.server_address)[0] == 401
+            assert request(forward.server_address, token=token)[0] == 200
+        finally:
+            forward.shutdown()
+            worker.join(timeout=2)
+
+
+def test_source_rate_limit_and_worker_start_failure(monkeypatch, token):
+    import socketserver
+
+    with cli.MetricsServer("127.0.0.1", 0, token) as listener:
+        monkeypatch.setattr(listener, "starts_per_second", 2)
+        monkeypatch.setattr(listener, "max_per_source", 1)
+        monkeypatch.setattr(listener, "shutdown_request", Mock())
+        start = Mock(side_effect=OSError)
+        monkeypatch.setattr(socketserver.ThreadingMixIn, "process_request", start)
+        clock = Mock()
+        clock.monotonic.return_value = 0
+        monkeypatch.setattr(cli, "time", clock)
+        source = ("192.0.2.1", 1)
+        for _ in range(2):
+            with pytest.raises(OSError):
+                listener.process_request(object(), source)
+        listener.process_request(object(), source)
+        listener.shutdown_request.assert_called_once()
+        with pytest.raises(OSError):
+            listener.process_request(object(), ("192.0.2.2", 1))
+        clock.monotonic.return_value = 2
+        with pytest.raises(OSError):
+            listener.process_request(object(), source)

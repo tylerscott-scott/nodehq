@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from ipaddress import IPv4Address, IPv6Address
@@ -16,17 +16,18 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from nodehq.devices import devices_path, local_devices
-from nodehq.helper import address, allowed, listed_ips, valid_token
+from nodehq.devices import devices_path, read_devices
+from nodehq.helper import address, allowed, current_id, listed_ips, valid_token
 from nodehq.helper.metrics import valid_value
 from nodehq.services import tailscale
 
 MAX_BYTES = 4096
 MAX_AGE = 30
 TIMEOUT = 1.5
+POLL_DEADLINE = 2.5
 CONCURRENCY = 16
 METRICS = ("cpu_pct", "ram", "gpu_pct", "disk")
-DeviceAddresses = dict[str, set[IPv4Address | IPv6Address]]
+AddressOwners = dict[IPv4Address | IPv6Address, dict[str, Any]]
 
 
 # httpcore traces can include a peer's entire response header block, including
@@ -48,9 +49,10 @@ class Pair:
     url: str
     ip: IPv4Address | IPv6Address
     token: str = field(repr=False)
+    stable_id: str = ""
 
 
-def pairing(config: Any) -> Pair | None:
+def pairing(config: Any, stable_id: str = "") -> Pair | None:
     if not isinstance(config, dict) or not valid_token(config.get("token")):
         return None
     raw = config.get("url")
@@ -65,7 +67,8 @@ def pairing(config: Any) -> Pair | None:
             return None
         # Only pass a newly constructed numeric URL to the transport.
         host = f"[{ip}]" if ip.version == 6 else str(ip)
-        return Pair(f"http://{host}:{url.port or 80}/metrics", ip, config["token"])
+        return Pair(f"http://{host}:{url.port or 80}/metrics", ip, config["token"],
+                    "" if ip.is_loopback else stable_id)
     except ValueError:
         return None
 
@@ -84,26 +87,32 @@ def validate(data: Any) -> dict[str, Any]:
     return {key: data[key] for key in (*METRICS, "timestamp")}
 
 
-def _current_addresses() -> DeviceAddresses:
+def _current_addresses() -> AddressOwners:
     """Match the same stable IDs as fleet parsing, never LAN placeholder IPs."""
     try:
         status = tailscale.read_status()
     except (OSError, ValueError, RecursionError):
         return {}
-    if not isinstance(status, dict) or status.get("BackendState") != "Running":
+    if (not isinstance(status, dict) or status.get("BackendState") != "Running"
+            or status.get("TUN") is not True):
         return {}
-    local, peers = status.get("Self"), status.get("Peer") or {}
+    local, peers = status.get("Self"), status.get("Peer", {})
     if not isinstance(local, dict) or not isinstance(peers, dict):
         return {}
-    result: DeviceAddresses = {}
+    # Even an expired or anonymous record can make an address ambiguous.
+    ids: Counter[str] = Counter()
+    owners: dict[IPv4Address | IPv6Address, dict[str, Any] | None] = {}
     for node in (local, *peers.values()):
         if not isinstance(node, dict):
-            continue
-        key = node.get("ID") or node.get("HostName") or str(node.get("DNSName") or "").split(".")[0]
-        if key:
-            device_id = str(key).lower()
-            result[device_id] = listed_ips(node) if device_id not in result else set()
-    return result
+            return {}
+        if isinstance(node.get("ID"), str):
+            ids[node["ID"].lower()] += 1
+        for ip in listed_ips(node):
+            owners[ip] = node if ip not in owners else None
+    # Keep the record until dispatch so expiry is evaluated after any
+    # filesystem delay, even if the status lookup was shared.
+    return {ip: node for ip, node in owners.items()
+            if node and isinstance(node.get("ID"), str) and ids[node["ID"].lower()] == 1}
 
 
 async def read_snapshot(transport: httpx.AsyncHTTPTransport, pair: Pair) -> dict[str, Any]:
@@ -133,15 +142,21 @@ async def read_snapshot(transport: httpx.AsyncHTTPTransport, pair: Pair) -> dict
 class HelperStats:
     """One cache per app. Fleet requests only look up state, never wait for I/O to a peer."""
 
-    def __init__(self, shared_root: Path | None = None) -> None:
-        self.shared_root = shared_root
+    def __init__(self, shared_root: Path | None = None, static_root: Path | None = None) -> None:
+        self.public_roots = [root for root in (shared_root, static_root) if root is not None]
         self.names: dict[str, tuple[str, ...]] = {}
         self.targets: dict[str, Pair | None] = {}
         self.samples: dict[str, dict[str, Any]] = {}
-        self.lock = asyncio.Lock()
+        self._config_lock = asyncio.Lock()
+        self._batch: asyncio.Task[None] | None = None
         self.next_poll = 0.0
 
-    def attach(self, devices: list[dict[str, Any]]) -> None:
+    async def attach(self, devices: list[dict[str, Any]]) -> None:
+        async with self._config_lock:
+            entries = await asyncio.to_thread(self._config)
+            self._attach(devices, entries)
+
+    def _attach(self, devices: list[dict[str, Any]], entries: dict[str, Pair | None]) -> None:
         ids: dict[str, list[str]] = defaultdict(list)
         lan_ids: dict[str, list[str]] = defaultdict(list)
         hosts: dict[str, list[str]] = defaultdict(list)
@@ -166,30 +181,51 @@ class HelperStats:
             device_id: tuple(k for k in keys if k and owners[k] == [device_id])
             for device_id, keys in names.items() if len(ids[device_id.lower()]) == 1
         }
-        self._refresh()
+        self._apply(entries)
         for device in devices:
             if device["id"] in self.targets:
                 device["helper"] = self.snapshot(device["id"])
             else:
                 device.pop("helper", None)
 
-    def _config(self) -> dict[str, Any]:
-        if self.shared_root is not None:
-            try:
-                if devices_path().resolve().is_relative_to(self.shared_root.resolve()):
-                    return {}
-            except (OSError, RuntimeError):
+    def _config(self) -> dict[str, Pair | None]:
+        path = devices_path()
+        try:
+            if self.public_roots and not path.is_file():
                 return {}
-        config = local_devices().get("helpers")
-        return {k.lower().rstrip("."): v for k, v in config.items()} if isinstance(config, dict) else {}
+            roots = [root.resolve() for root in self.public_roots]
+            resolved = path.resolve()
+            if any(resolved.is_relative_to(root) for root in roots):
+                return {}
+        except (OSError, RuntimeError):
+            return {}
+        # Resolve potentially slow roots before reading the pairing itself.
+        config = read_devices(resolved).get("helpers")
+        if not isinstance(config, dict) or not config:
+            return {}
+        # Card lookup is case-insensitive. Keep the original opaque ID for
+        # authorization and never pick between colliding configuration keys.
+        entries: dict[str, Pair | None] = {}
+        for name, value in config.items():
+            key = name.lower().rstrip(".")
+            entries[key] = None if key in entries else pairing(value, name)
+        return entries
 
-    def _refresh(self) -> None:
-        entries = self._config()
+    async def _refresh(self) -> None:
+        async with self._config_lock:
+            self._apply(await asyncio.to_thread(self._config))
+
+    def _apply(self, entries: dict[str, Pair | None]) -> None:
         targets = {}
         for device_id, keys in self.names.items():
             for key in keys:
                 if key in entries:
-                    targets[device_id] = pairing(entries[key])
+                    pair = entries[key]
+                    # Hostnames and LAN aliases can be reassigned. A remote
+                    # token must be configured under the stable ID itself.
+                    if pair and not pair.ip.is_loopback and key != device_id.lower():
+                        pair = None
+                    targets[device_id] = pair
                     break
         if targets != self.targets:
             self.samples = {key: value for key, value in self.samples.items()
@@ -204,10 +240,12 @@ class HelperStats:
         return sample
 
     async def _update(self, transport: httpx.AsyncHTTPTransport, key: str, pair: Pair | None,
-                      addresses: DeviceAddresses) -> None:
+                      addresses: AddressOwners) -> None:
         previous = self.samples.get(key, {})
         try:
-            if pair is None or (not pair.ip.is_loopback and pair.ip not in addresses.get(key, set())):
+            if pair is None:
+                raise ValueError
+            if not pair.ip.is_loopback and current_id(addresses.get(pair.ip, {})) != pair.stable_id:
                 raise ValueError
             private = _private_request.set(True)
             try:
@@ -224,30 +262,61 @@ class HelperStats:
         if key in self.targets and self.targets[key] == pair:
             self.samples[key] = sample
 
+    async def _poll_once(self) -> None:
+        await self._refresh()
+        if not self.targets or time.monotonic() < self.next_poll:
+            return
+
+        slots = asyncio.Semaphore(CONCURRENCY)
+        limits = httpx.Limits(max_connections=CONCURRENCY)
+        async with httpx.AsyncHTTPTransport(trust_env=False, limits=limits) as transport:
+            lookup: asyncio.Task[AddressOwners] | None = None
+            pending: asyncio.Task[None] | None = None
+
+            async def revalidate() -> None:
+                # Coalesce only callers already waiting when the read starts.
+                # A later arrival always gets a new read after its own delay.
+                nonlocal pending
+                pending = None
+                await self._refresh()
+
+            async def update(key: str, pair: Pair | None) -> None:
+                nonlocal lookup, pending
+                async with slots:
+                    addresses = {}
+                    if pair and not pair.ip.is_loopback:
+                        if lookup is None or lookup.done():
+                            lookup = asyncio.create_task(asyncio.to_thread(_current_addresses))
+                        addresses = await lookup
+                    # A queue delay or daemon lookup may outlive a pairing.
+                    # No suspension between this check and request dispatch.
+                    if pair:
+                        if pending is None:
+                            pending = asyncio.create_task(revalidate())
+                        await pending
+                    if key in self.targets and self.targets[key] == pair:
+                        await self._update(transport, key, pair, addresses)
+
+            initial = self.targets
+            async with asyncio.TaskGroup() as group:
+                for key, pair in initial.items():
+                    group.create_task(update(key, pair))
+        if initial == self.targets:
+            self.next_poll = time.monotonic() + 2
+        await self._refresh()
+
     async def poll(self) -> dict[str, dict[str, Any]]:
-        async with self.lock:
-            # A Live view can stay open indefinitely without another fleet request.
-            self._refresh()
-            if self.targets and time.monotonic() >= self.next_poll:
-                slots = asyncio.Semaphore(CONCURRENCY)
-                limits = httpx.Limits(max_connections=CONCURRENCY)
-                async with httpx.AsyncHTTPTransport(trust_env=False, limits=limits) as transport:
-                    # Only concurrent callers share a status lookup. Recheck
-                    # membership when queued requests get a connection slot.
-                    lookup: asyncio.Task[DeviceAddresses] | None = None
+        # The app owns one refresh. A slow fleet or disconnected browser
+        # must not cancel queued work, start a duplicate batch or hold a lock.
+        if self._batch is None or self._batch.done():
+            self._batch = asyncio.create_task(self._poll_once())
+        batch = self._batch
+        done, _ = await asyncio.wait({batch}, timeout=POLL_DEADLINE)
+        if done:
+            batch.result()
+        return {key: self.snapshot(key) for key in self.targets}
 
-                    async def update(key: str, pair: Pair | None) -> None:
-                        nonlocal lookup
-                        async with slots:
-                            addresses = {}
-                            if pair and not pair.ip.is_loopback:
-                                if lookup is None or lookup.done():
-                                    lookup = asyncio.create_task(asyncio.to_thread(_current_addresses))
-                                addresses = await lookup
-                            if key in self.targets and self.targets[key] == pair:
-                                await self._update(transport, key, pair, addresses)
-
-                    await asyncio.gather(*(update(key, pair) for key, pair in self.targets.items()))
-                self.next_poll = time.monotonic() + 2
-                self._refresh()
-            return {key: self.snapshot(key) for key in self.targets}
+    async def close(self) -> None:
+        if self._batch and not self._batch.done():
+            self._batch.cancel()
+            await asyncio.gather(self._batch, return_exceptions=True)

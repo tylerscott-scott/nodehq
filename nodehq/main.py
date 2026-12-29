@@ -15,13 +15,13 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.exceptions import RequestValidationError
 from fastapi.exception_handlers import request_validation_exception_handler
 from pydantic import BaseModel, Field, StrictBool, StrictInt, StrictStr
 from starlette.background import BackgroundTask
 from starlette.requests import HTTPConnection
-from fastapi.staticfiles import StaticFiles
+from starlette.staticfiles import NotModifiedResponse, StaticFiles
 
 from nodehq import __version__
 from nodehq.audit import configure_audit, record
@@ -223,6 +223,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             yield
         finally:
+            await helpers.close()
             for task in (sweep, transfer_sweep):
                 task.cancel()
                 with suppress(asyncio.CancelledError):
@@ -329,7 +330,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "read_only": cfg.hosted_demo}
 
     # --- Fleet & Constellation & WoL ---
-    helpers = HelperStats(cfg.file_browser_root)
+    helpers = HelperStats(cfg.file_browser_root, STATIC_DIR)
 
     @app.get("/api/fleet")
     async def api_fleet(demo: bool | None = Query(default=None)) -> dict[str, Any]:
@@ -340,7 +341,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             wol_allowlist=cfg.wol_allowlist,
         )
         if not _is_demo(demo):
-            helpers.attach(fleet["devices"])
+            await helpers.attach(fleet["devices"])
         return fleet
 
     @app.get("/api/fleet/helpers")
@@ -535,6 +536,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         manager = app.state.v2.uploads(_is_demo(demo))
         try:
             uid = manager.init_upload(payload.filename, payload.total_size, chunk_size=payload.chunk_size)
+        except PathTraversalError:
+            raise
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         return {"upload_id": uid, "filename": payload.filename.strip(), "chunk_size": payload.chunk_size}
@@ -562,6 +565,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         manager = app.state.v2.uploads(_is_demo(demo))
         try:
             return manager.complete(payload.upload_id, payload.sha256)
+        except PathTraversalError:
+            raise
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
@@ -876,33 +881,53 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         record(request, "screen.input", "simulated" if _is_demo(demo) else "posted" if result["applied"] else "unavailable")
         return result
 
-    if STATIC_DIR.exists():
-        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+    # Use the same descriptor checks for every public asset URL. FileResponse
+    # supplies metadata only: opening the pathname again could serve a swap.
+    static = StaticFiles(directory=STATIC_DIR, check_dir=False)
+
+    @app.api_route("/static/{path:path}", methods=["GET", "HEAD"], name="static", include_in_schema=False)
+    def asset(request: Request, path: str) -> Response:
+        try:
+            handle = open_shared_file(STATIC_DIR, path)
+        except (OSError, ValueError):
+            raise HTTPException(404, "Asset unavailable") from None
+        with handle:
+            info = os.fstat(handle.fileno())
+            headers = FileResponse(path, stat_result=info).headers
+            if static.is_not_modified(headers, request.headers):
+                return NotModifiedResponse(headers)
+            start, end, status = 0, info.st_size - 1, 200
+            requested = request.headers.get("range")
+            validator = request.headers.get("if-range")
+            if requested and validator in (None, headers["etag"], headers["last-modified"]):
+                span = _parse_range(requested, info.st_size)
+                if span is None:
+                    return Response(status_code=416, headers={"Content-Range": f"bytes */{info.st_size}"})
+                start, end = span
+                status = 206
+                headers["Content-Range"] = f"bytes {start}-{end}/{info.st_size}"
+                headers["Content-Length"] = str(end - start + 1)
+            handle.seek(start)
+            data = b"" if request.method == "HEAD" else handle.read(end - start + 1)
+            return Response(data, status_code=status, headers=headers)
 
     @app.get("/og.jpg", include_in_schema=False)
-    async def open_graph_image() -> Response:
-        og_path = STATIC_DIR / "og.jpg"
-        if not og_path.is_file():
-            raise HTTPException(404, "Preview image unavailable")
-        return Response(content=og_path.read_bytes(), media_type="image/jpeg",
-                        headers={"Cache-Control": "public, max-age=86400"})
+    def open_graph_image(request: Request) -> Response:
+        response = asset(request, "og.jpg")
+        response.headers["Cache-Control"] = "public, max-age=86400"
+        return response
 
     @app.get("/favicon.ico", include_in_schema=False)
-    async def favicon() -> Response:
-        icon_path = STATIC_DIR / "icon-192.png"
-        if icon_path.exists():
-            return Response(content=icon_path.read_bytes(), media_type="image/png",
-                            headers={"Cache-Control": "public, max-age=86400"})
-        return Response(status_code=404)
+    def favicon(request: Request) -> Response:
+        response = asset(request, "icon-192.png")
+        response.headers["Cache-Control"] = "public, max-age=86400"
+        return response
 
     @app.get("/", response_class=HTMLResponse)
-    async def index(request: Request) -> HTMLResponse:
+    def index(request: Request) -> Response:
         if _direct_loopback_live_browser(request, cfg):
-            return HTMLResponse(await asyncio.to_thread(_serve_setup_page, cfg))
-        index_path = STATIC_DIR / "index.html"
-        if not index_path.exists():
-            return HTMLResponse("<h1>NodeHQ</h1><p>Frontend not built.</p>")
-        return HTMLResponse(index_path.read_text(encoding="utf-8"))
+            return HTMLResponse(_serve_setup_page(cfg))
+        return asset(request, "index.html")
 
     return app
 

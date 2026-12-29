@@ -104,3 +104,106 @@ def test_config_alias_checked_after_open(client, tmp_root, tmp_path, monkeypatch
     monkeypatch.setattr(os, "open", open_alias)
     for action in ("preview", "download"):
         assert client.get(f"/api/files/{action}", params={"path": alias.name}).status_code == 403
+
+
+def test_custom_config_basename_does_not_reserve_share(client, tmp_path, tmp_root, monkeypatch):
+    config = tmp_path / "config.json"
+    config.write_text("{}")
+    monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(config))
+    assert client.get("/api/files/preview", params={"path": "sub/config.json"}).status_code == 200
+    assert client.get("/api/files/download", params={"path": "sub/config.json"}).status_code == 200
+    for name, allowed in (("config.json", True), ("devices.local.json", False)):
+        legacy = client.post("/api/files/upload/init", json={"filename": name, "total_size": 0})
+        transfer = client.post("/api/transfers", json={"name": name, "size": 0})
+        assert (legacy.status_code, transfer.status_code) == ((200, 201) if allowed else (403, 400))
+
+    # A symlink in the config path may identify a destination that doesn't exist yet.
+    alias = tmp_path / "inventory.json"
+    alias.symlink_to(tmp_root / "config.json")
+    monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(alias))
+    assert client.post("/api/files/upload/init", json={"filename": "config.json", "total_size": 0}).status_code == 403
+    assert client.post("/api/transfers", json={"name": "config.json", "size": 0}).status_code == 403
+
+
+def test_upload_collision_rechecks_config_before_publish(client, tmp_root, monkeypatch):
+    import hashlib
+
+    (tmp_root / "example.txt").touch()
+    uid = client.post("/api/files/upload/init", json={"filename": "example.txt", "total_size": 0}).json()["upload_id"]
+    tid = client.post("/api/transfers", json={"name": "example.txt", "size": 0}).json()["id"]
+    destination = tmp_root / "example (2).txt"
+    monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(destination))
+    digest = hashlib.sha256(b"").hexdigest()
+    assert client.post("/api/files/upload/complete", json={"upload_id": uid, "sha256": digest}).status_code == 403
+    assert client.post(f"/api/transfers/{tid}/complete", json={"sha256": digest}).status_code == 403
+    assert not destination.exists()
+
+
+def test_public_assets_never_serve_device_config(settings, tmp_path, monkeypatch):
+    from nodehq import main
+
+    static = tmp_path / "static"
+    static.mkdir()
+    private = static / "config.json"
+    private.write_bytes(b"private fixture")
+    (static / "safe.js").write_bytes(b"void 0")
+    (static / "devices.local.json").write_bytes(b"private fixture")
+    (static / "icon-192.png").symlink_to(private)
+    (static / "og.jpg").hardlink_to(private)
+    (static / "index.html").hardlink_to(private)
+    monkeypatch.setattr(main, "STATIC_DIR", static)
+    monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(private))
+    with TestClient(main.create_app(settings), base_url="http://localhost") as anonymous:
+        assert anonymous.get("/static/safe.js").content == b"void 0"
+        for path in ("/static/config.json", "/static/devices.local.json", "/static/og.jpg",
+                     "/static/icon-192.png", "/static/index.html", "/", "/favicon.ico", "/og.jpg"):
+            for method in ("GET", "HEAD"):
+                result = anonymous.request(method, path, headers={"Range": "bytes=0-6"})
+                assert result.status_code in (403, 404, 405) and b"private" not in result.content, path
+
+
+def test_static_single_link_alias_checked_after_open(settings, tmp_path, monkeypatch):
+    from nodehq import main
+
+    static = tmp_path / "static"
+    static.mkdir()
+    config = tmp_path / "custom.json"
+    config.write_bytes(b"private fixture")
+    (static / "alias.js").touch()
+    monkeypatch.setattr(main, "STATIC_DIR", static)
+    monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(config))
+    original = os.open
+
+    def open_alias(path, flags, *args, **kwargs):
+        if Path(path).name == "alias.js":
+            return original(config, flags)
+        return original(path, flags, *args, **kwargs)
+
+    with TestClient(main.create_app(settings), base_url="http://localhost") as anonymous:
+        monkeypatch.setattr(os, "open", open_alias)
+        assert anonymous.get("/static/alias.js").status_code in (403, 404)
+
+
+def test_public_asset_checks_current_config_and_preserves_caching(settings, tmp_path, monkeypatch):
+    from nodehq import main
+
+    static = tmp_path / "static"
+    static.mkdir()
+    sample = static / "sample.js"
+    sample.write_bytes(b"void 0")
+    monkeypatch.setattr(main, "STATIC_DIR", static)
+    with TestClient(main.create_app(settings), base_url="http://localhost") as anonymous:
+        url = "/static/sample.js"
+        response = anonymous.get(url)
+        assert response.content == b"void 0"
+        conditional = {"If-None-Match": response.headers["etag"]}
+        assert anonymous.get(url, headers=conditional).status_code == 304
+        assert anonymous.head(url).headers["content-length"] == "6"
+        assert anonymous.get(url, headers={"Range": "bytes=0-3"}).content == b"void"
+        for config in (sample, tmp_path / "inventory.json"):
+            if config != sample:
+                config.symlink_to(sample)
+            monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(config))
+            assert anonymous.get(url).status_code == 404
+            assert anonymous.head(url).status_code == 404
+            assert anonymous.get(url, headers=conditional).status_code == 404

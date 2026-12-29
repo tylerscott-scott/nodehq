@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from nodehq.security import is_denied_path_segment
+from nodehq.security import check_device_config, is_denied_path_segment
 from nodehq.services.v2_services import InvalidFilenameError, sanitize_filename
 
 SPOOL_DIR_NAME = ".nodehq_transfers"
@@ -190,6 +190,7 @@ class TransferStore:
             raise TransferError(400, "Invalid file name") from exc
         if is_denied_path_segment(safe_name) or safe_name.startswith("."):
             raise TransferError(400, "Restricted file name")
+        check_device_config(self.root / safe_name)
         client_sha = normalize_sha256(sha256) if sha256 is not None else None
         with self._lock:
             self._check_spool()
@@ -328,6 +329,7 @@ class TransferStore:
                     raise TransferError(403, "Shared folder is not available")
                 while True:
                     destination = self._unique_destination(manifest["name"])
+                    check_device_config(destination)
                     try:
                         os.link(assembled, destination)
                         break

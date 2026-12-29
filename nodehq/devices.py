@@ -14,12 +14,19 @@ logger = logging.getLogger(__name__)
 
 @lru_cache(maxsize=1)
 def _read_devices(path: Path, identity: tuple[int, int, int]) -> dict[str, Any]:
+    return read_devices(path)
+
+
+def read_devices(path: Path) -> dict[str, Any]:
+    """Uncached read for authorization decisions, including same-size rotations."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise ValueError
         return data
-    except (OSError, ValueError):
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, RecursionError):
         logger.warning("Invalid devices.local.json configuration; expected a JSON object")
         return {}
 

@@ -1,5 +1,6 @@
 """Read-only NodeHQ metrics helper. Keep this package standard-library only."""
 
+from datetime import datetime, timezone
 from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network
 
 # Derive the shared IPv4 /10 from the repository's documentation subnet.
@@ -30,6 +31,21 @@ def listed_ips(node: dict) -> set[IPv4Address | IPv6Address]:
                 except ValueError:
                     continue
     return ips
+
+
+def current_id(node: dict) -> str | None:
+    """A current network-map identity, never a display name or LAN alias."""
+    key = node.get("ID")
+    if (not isinstance(key, str) or not key or key != key.strip()
+            or node.get("InNetworkMap") is not True or node.get("Expired", False) is not False):
+        return None
+    if "KeyExpiry" in node:
+        try:
+            if datetime.fromisoformat(node["KeyExpiry"]) <= datetime.now(timezone.utc):
+                return None
+        except (TypeError, ValueError, OverflowError):
+            return None
+    return key
 
 
 def valid_token(value: object) -> bool:

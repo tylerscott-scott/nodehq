@@ -302,6 +302,21 @@ export async function verifyHelperCards(browser, url, screenshot, checkWidth) {
     const actions = page.locator(".hw-live .hw-acts").first();
     const offset = () => actions.evaluate(el =>
       el.getBoundingClientRect().top - el.closest("article").getBoundingClientRect().top);
+    // Compare the same mixed-height cards with and without the helper stylesheet.
+    const layout = await page.evaluate(() => {
+      const sheet = [...document.styleSheets].find(s => s.href?.endsWith("/helper-stats.css"));
+      const peer = document.querySelector('[data-device-id="peer"] .hw-metrics');
+      const extra = peer.appendChild(peer.firstElementChild.cloneNode(true));
+      const measure = () => [...document.querySelectorAll(".hw-live")].map(card =>
+        [card.offsetHeight, card.querySelector(".hw-acts").offsetTop]);
+      const actual = measure();
+      sheet.disabled = true;
+      const baseline = measure();
+      sheet.disabled = false;
+      extra.remove();
+      return {actual, baseline};
+    });
+    assert.deepEqual(layout.actual, layout.baseline, "Unpaired Live layout at " + width);
     const before = await offset();
     await page.clock.install();
     await page.evaluate(sample => {

@@ -6,6 +6,7 @@ import ipaddress
 import os
 import re
 import stat
+import sys
 from collections.abc import Mapping
 from pathlib import Path, PureWindowsPath
 from urllib.parse import urlsplit
@@ -39,20 +40,23 @@ def is_denied_path_segment(name: str) -> bool:
     if name.startswith("."):
         return True
     low = name.lower()
-    config = os.getenv("NODEHQ_DEVICES_FILE", "").strip()
-    if config and low == Path(config).name.lower():
-        return True
     return any(fnmatch.fnmatch(low, pat) for pat in DENIED_FILE_PATTERNS)
 
 
-def check_device_config(target: Path, info: os.stat_result) -> None:
+def check_device_config(target: Path, info: os.stat_result | None = None) -> None:
     """Protect config symlink targets and aliases, including Windows short names."""
     config = devices_path()
     try:
-        if target.resolve() == config.resolve() or os.path.samestat(info, config.stat()):
+        actual, private = target.resolve(), config.resolve()
+        # Also reserve a not-yet-created upload destination, including a
+        # dangling config symlink and case variants on common Mac volumes.
+        if (actual == private or (sys.platform == "darwin"
+                                  and str(actual).casefold() == str(private).casefold())):
+            raise PathTraversalError("Device configuration is private")
+        if os.path.samestat(info if info is not None else target.stat(), config.stat()):
             raise PathTraversalError("Device configuration is private")
     except FileNotFoundError:
-        return  # No local configuration.
+        return  # No existing identity to compare.
     except (OSError, RuntimeError) as exc:
         raise PathTraversalError("Cannot verify device configuration") from exc
 
