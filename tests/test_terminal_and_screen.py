@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -158,7 +159,34 @@ def test_terminal_limits_and_live_key_allowlist(settings, monkeypatch, tmp_path)
                and e["result"] == "ok" for e in map(json.loads, content.splitlines()))
 
 
-@pytest.mark.skipif(not shutil.which("tmux"), reason="tmux is not installed")
+def require_tmux(platform: str, python: tuple[int, int]) -> None:
+    if shutil.which("tmux"):
+        return
+    # CI provisions tmux for this job. Missing it there must fail the gate.
+    if os.getenv("GITHUB_ACTIONS") == "true" and platform == "linux" and python == (3, 12):
+        pytest.fail("tmux is required in the Linux Python 3.12 CI job")
+    pytest.skip("tmux is not installed")
+
+
+@pytest.fixture
+def tmux_available() -> None:
+    # Check at setup so collection still verifies this test on hosts without tmux.
+    require_tmux(sys.platform, sys.version_info[:2])
+
+
+def test_tmux_dependency_policy(monkeypatch):
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    for platform, python in (("darwin", (3, 11)), ("darwin", (3, 12)), ("linux", (3, 11))):
+        with pytest.raises(pytest.skip.Exception, match="not installed"):
+            require_tmux(platform, python)
+    with pytest.raises(pytest.fail.Exception, match="required"):
+        require_tmux("linux", (3, 12))
+    monkeypatch.setattr(shutil, "which", lambda name: "/bin/tmux")
+    require_tmux("linux", (3, 12))
+
+
+@pytest.mark.usefixtures("tmux_available")
 def test_real_tmux_immediate_and_delayed_output(settings, monkeypatch):
     def tmux_only(args, **kwargs):
         assert Path(args[0]).name == "tmux"

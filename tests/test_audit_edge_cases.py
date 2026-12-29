@@ -13,10 +13,20 @@ from nodehq.services import tailscale, terminal
 
 
 def _clear_nodehq_env(monkeypatch):
+    # The parser writes directly to the environment. Register absent inputs
+    # with monkeypatch too, so teardown removes values introduced by the file.
+    for key in ("NODEHQ_PORT", "NODEHQ_DEMO", "LOCAL_LLM_LABEL", "WINDOWS_AGENT_HOSTNAME"):
+        monkeypatch.setenv(key, "")
     for key in list(os.environ):
-        if key.startswith("NODEHQ_") or key in {"DEMO", "PORT", "TERMINAL_MODE"}:
-            monkeypatch.delenv(key, raising=False)
+        if key.startswith("NODEHQ_") or key in {
+            "DEMO", "PORT", "TERMINAL_MODE", "LLAMA_SERVER_URL", "LOCAL_LLM_URL", "LOCAL_LLM_LABEL",
+            "TAILSCALE_ALLOWED_USERS", "WINDOWS_AGENT_HOSTNAME", "SCREEN_VNC_URL", "SCREEN_VNC_LABEL",
+            "CLOUD_INPUT_USD_PER_1M", "CLOUD_OUTPUT_USD_PER_1M", "BLENDER_TOTAL_FRAMES",
+            "BLENDER_RENDER_DIR", "BLENDER_LOG_PATH",
+        }:
+            monkeypatch.delenv(key)
     monkeypatch.setenv("NODEHQ_TESTING", "1")
+    monkeypatch.setattr("nodehq.config.load_wol_allowlist", dict)
 
 
 def test_blank_numeric_env_falls_back_to_default(monkeypatch):
@@ -104,6 +114,33 @@ def test_read_status_falls_back_to_mac_app_when_path_cli_daemon_is_down(monkeypa
     assert calls == ["/opt/homebrew/bin/tailscale", tailscale.MAC_APP_CLI]
 
 
+def test_tmux_operations_use_resolved_executable(monkeypatch, tmp_path):
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    executable = tmp_path / "tmux"
+    executable.touch(mode=0o700)
+    monkeypatch.setattr(terminal, "TMUX_FALLBACKS", (str(executable),))
+    calls = []
+
+    def record(argv, **kwargs):
+        calls.append(argv)
+        output = "sample|1|0" if argv[1] == "list-sessions" else "ready"
+        return subprocess.CompletedProcess(argv, 0, stdout=output)
+
+    monkeypatch.setattr(subprocess, "run", record)
+    manager = terminal.TerminalManager(mode="tmux", allowlist_configured=True)
+    assert manager.list_sessions()[0]["name"] == "sample"
+    assert manager.create_session("sample")["mode"] == "tmux"
+    manager.send_key("sample", "Tab")
+    assert manager.execute_command("sample", "echo ready", demo=False) == ["ready"]
+    assert manager.capture_pane("sample") == ["ready"]
+    assert [args[1] for args in calls[:5]] == [
+        "list-sessions", "new-session", "send-keys", "send-keys", "send-keys",
+    ]
+    assert [args[-1] for args in calls[2:5]] == ["Tab", "echo ready", "C-m"]
+    assert calls[5:] and all(args[1] == "capture-pane" for args in calls[5:])
+    assert all(args[0] == str(executable) for args in calls)
+
+
 def test_tmux_bin_falls_back_when_not_on_path(monkeypatch):
     monkeypatch.setattr(terminal.shutil, "which", lambda _: None)
     monkeypatch.setattr(terminal.os.path, "isfile", lambda path: path == "/opt/homebrew/bin/tmux")
@@ -152,8 +189,8 @@ def test_shell_demo_alias_wins_over_dotenv_default_off(monkeypatch, tmp_path):
 
 
 def test_dotenv_quoted_values_with_trailing_comments(monkeypatch, tmp_path):
-    monkeypatch.delenv("NODEHQ_PORT", raising=False)
-    monkeypatch.delenv("LOCAL_LLM_LABEL", raising=False)
+    monkeypatch.chdir(tmp_path)
+    _clear_nodehq_env(monkeypatch)
     config = tmp_path / "settings.txt"
     config.write_text(
         '\ufeffexport NODEHQ_PORT="9123" # custom port\n'
@@ -168,10 +205,8 @@ def test_dotenv_quoted_values_with_trailing_comments(monkeypatch, tmp_path):
 @pytest.mark.parametrize("quote", ['"', "'"])
 def test_dotenv_comment_ending_in_value_quote(monkeypatch, tmp_path, quote):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(os, "environ", {
-        "NODEHQ_TESTING": "1",
-        "FILE_BROWSER_ROOT": str(tmp_path / "shared"),
-    })
+    _clear_nodehq_env(monkeypatch)
+    monkeypatch.setenv("FILE_BROWSER_ROOT", str(tmp_path / "shared"))
     config = tmp_path / "settings.txt"
     config.write_text(
         f"LOCAL_LLM_LABEL={quote}Lab #2{quote} # note ends with {quote}\n",

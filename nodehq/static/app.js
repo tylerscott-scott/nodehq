@@ -569,7 +569,7 @@ function populateModelSelects(modelsBlock, activeModelName) {
   let models = modelsBlock?.models || [];
   let activeId = modelsBlock?.active_model_id;
   const singleActive = !models.length && typeof activeModelName === "string" && activeModelName.trim()
-    && !["Not connected", "Not configured", "No model loaded", "Unknown model"].includes(activeModelName.trim());
+    && !["Not connected", "Not configured", "No model loaded", "Unknown model", "llama-server model"].includes(activeModelName.trim());
   if (singleActive) {
     models = [{ id: "active", label: activeModelName.trim() }];
     activeId = "active";
@@ -619,7 +619,6 @@ function renderLocalAI(data) {
     qs("side-gen-tps").textContent = formatMetric(perf.gen_tps, 1, " tok/s");
     if (qs("job-local-ai-text")) qs("job-local-ai-text").textContent = formatMetric(perf.gen_tps, 1, " tok/s");
     qs("side-draft-pct").textContent = perf.draft_accept_pct != null ? Number(perf.draft_accept_pct).toFixed(1) + "%" : "N/A";
-    const fromLast = perf.metrics_source === "speedtest" ? " · last test" : perf.metrics_source === "last_run" ? " · last run" : "";
     if (Number.isFinite(perf.prompt_tps)) {
       qs("side-prompt-tps").textContent = formatMetric(perf.prompt_tps, 0, " t/s prefill");
     } else if (Number.isFinite(perf.peak_tps)) {
@@ -629,11 +628,33 @@ function renderLocalAI(data) {
     } else {
       qs("side-prompt-tps").textContent = "—";
     }
-    const genTitle = fromLast ? "From the " + (perf.metrics_source === "speedtest" ? "latest throughput test" : "last generation") : "";
     const filled = new Set(perf.metrics_filled || []);
-    qs("side-prompt-tps").title = genTitle;
-    qs("side-gen-tps").title = filled.has("gen_tps") ? genTitle : "";
-    qs("side-draft-pct").title = filled.has("draft_accept_pct") ? genTitle : "";
+    const measurementTitle = key => {
+      if (!Number.isFinite(perf[key])) return "";
+      const source = perf.metrics_sources ? perf.metrics_sources[key] : perf.metrics_source;
+      if (source === "aggregate") return "From server totals";
+      if (!filled.has(key) && key !== "peak_tps") return "";
+      if (source === "speedtest") return "From the latest throughput test";
+      return source === "last_run" ? "From the last generation" : "From an earlier reading";
+    };
+    const prefill = Number.isFinite(perf.prompt_tps);
+    const sources = qs("side-reading-sources");
+    let hasSources = false;
+    for (const [id, key, label] of [
+      ["gen-tps", "gen_tps", "Speed"],
+      ["draft-pct", "draft_accept_pct", "Draft acceptance"],
+      ["prompt-tps", prefill ? "prompt_tps" : "peak_tps", prefill ? "Prefill" : "Peak"],
+    ]) {
+      const title = measurementTitle(key);
+      // The full view also needs the source when the sidebar is hidden.
+      const detail = qs("kpi-" + id + "-source");
+      detail.textContent = key === "peak_tps" ? "" : title;
+      detail.hidden = !detail.textContent;
+      qs("side-" + id).title = title;
+      qs("side-" + id + "-source").textContent = title ? label + " " + title.toLowerCase() : "";
+      if (title) hasSources = true;
+    }
+    sources.hidden = !hasSources;
     qs("side-local-ai-mode").textContent = isDemo ? "Demo" : "Live";
     qs("side-saved-usd").textContent = tok.cloud_saved_usd_24h == null ? "—" : "$" + formatMetric(tok.cloud_saved_usd_24h, 2);
     qs("side-tokens-24h").textContent = tok.total_tokens_24h?.toLocaleString() ?? "—";
@@ -711,14 +732,21 @@ function renderLocalAI(data) {
     gpuRow;
 }
 
-async function fetchLocalAI() {
-  if (state.localAIHidden || state.fetchingLocalAI) return;
-  state.fetchingLocalAI = true;
+async function fetchLocalAI({ refresh = false } = {}) {
+  if (state.localAIHidden || (state.fetchingLocalAI && !refresh)) return;
+  // A completed action supersedes any poll that started before it.
+  const request = apiFetch(apiUrl("/api/local-ai"));
+  state.fetchingLocalAI = request;
   try {
-    const res = await apiFetch(apiUrl("/api/local-ai"));
-    if (res.ok) renderLocalAI(await res.json());
+    const res = await request;
+    if (res.ok) {
+      const data = await res.json();
+      if (state.fetchingLocalAI === request) renderLocalAI(data);
+    }
   } catch (e) { console.error(e); }
-  finally { state.fetchingLocalAI = false; }
+  finally {
+    if (state.fetchingLocalAI === request) state.fetchingLocalAI = null;
+  }
 }
 
 function revertModelSelects() {
@@ -741,8 +769,8 @@ async function handleModelSwitch(modelId) {
     });
     if (res.ok) {
       const data = await res.json().catch(() => ({}));
-      if (qs("side-model-label") && data.active_model?.label) qs("side-model-label").textContent = data.active_model.label;
-      fetchLocalAI();
+      if (qs("side-model-label") && data?.active_model?.label) qs("side-model-label").textContent = data.active_model.label;
+      fetchLocalAI({ refresh: true });
       return;
     }
     const err = await res.json().catch(() => ({}));
@@ -799,7 +827,7 @@ async function runSpeedTest() {
         .map((s) => '<div class="speed-bar-col" style="height:' + Math.max(15, (s.tps / maxT) * 100).toFixed(0) + '%" title="Sec ' + escapeHtml(s.sec) + ": " + escapeHtml(s.tps) + ' tok/s"></div>')
         .join("");
     }
-    fetchLocalAI();
+    fetchLocalAI({ refresh: true });
   } catch (e) {
     const msg = "Speed test failed: " + (e?.message || "request error");
     if (qs("speedtest-badge")) qs("speedtest-badge").textContent = "Failed";
@@ -1082,6 +1110,19 @@ async function triggerWoL(deviceId = "windows-pc") {
 }
 
 /* ---------- SERVICES & BLENDER RENDER MONITOR ---------- */
+// Refreshes replace every button while an action can still be in flight.
+const pendingServiceActions = new Set();
+
+function serviceActionKey(btn) {
+  return JSON.stringify([btn.dataset.svc, btn.dataset.act]);
+}
+
+function syncServiceButtons() {
+  qs("services-grid").querySelectorAll(".svc-act-btn").forEach((btn) => {
+    btn.disabled = pendingServiceActions.has(serviceActionKey(btn));
+  });
+}
+
 function renderServices(data) {
   const b = data.blender || {};
   const frames = b.frames_total > 0 ? (b.frames_done ?? "—") + "/" + b.frames_total : "";
@@ -1115,9 +1156,12 @@ function renderServices(data) {
         );
       })
       .join("");
+    syncServiceButtons();
     qs("services-grid").querySelectorAll(".svc-act-btn").forEach((btn) => {
+      const key = serviceActionKey(btn);
       btn.addEventListener("click", async () => {
-        if (btn.disabled) return;
+        if (btn.disabled || pendingServiceActions.has(key)) return;
+        pendingServiceActions.add(key);
         btn.disabled = true;
         try {
           const r = await apiFetch(apiUrl("/api/services/" + encodeURIComponent(btn.dataset.svc) + "/action"), {
@@ -1138,7 +1182,8 @@ function renderServices(data) {
           console.error(e);
           showDeckToast("Service action failed. Check the connection and try again.");
         } finally {
-          btn.disabled = false;
+          pendingServiceActions.delete(key);
+          syncServiceButtons();
         }
       });
     });

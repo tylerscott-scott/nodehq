@@ -21,4 +21,17 @@ Run the local preview with `NODEHQ_DEMO=1 NODEHQ_ALLOW_NO_AUTH=1 python -m nodeh
 
 Keep changes focused. Describe the user-visible behavior and list the checks you ran. For changes to Live or Demo behavior, cover both modes and verify that Demo uses simulated adapters. Include desktop and mobile screenshots for visible UI changes. Use fixture hostnames and addresses in tests and screenshots. Keep personal device inventories, credentials, databases and generated proof files out of commits.
 
+Read [the bug ledger](docs/BUG_LEDGER.md) first. Reviewers must check its lessons learned, search for repeat patterns and verify that the named test would catch the bug.
+
+Every bug fix needs a new regression test and a new or updated ledger row. Reuse the row for the same bug. If a later PR completes or repeats the fix, add its number to the Fix column, for example `#5, #18`. For a distinct bug, add one to the highest ID and keep at least three digits after `BUG-`. Copy the table format and include the date in America/Denver (`YYYY-MM-DD`), the visible symptom, the root cause, the fixing PR and an exact `path/to/file::test_name` in backticks. Use the function name without parameters. Open the PR to get its number, then replace the draft placeholder with `#` and the number before merging. Use the fix date until the merge date is known.
+
+Run both checks. Put `tmux` on PATH to exercise the real terminal session. Without it, pytest still collects the regression and checks the ledger, then skips the session at setup. The Ubuntu Python 3.12 CI job installs tmux and fails if it is missing.
+
+1. `pytest -q tests/test_bug_ledger.py tests/test_no_private_data.py`
+2. `REQUIRE_E2E=1 ./scripts/test.sh`
+
+New rows must point to tests in the checkout. If a pattern recurs, update the lesson that would have caught it. Check the PR description and proof for private data before posting. Run `python tests/test_no_private_data.py < draft.md` on the draft and review screenshots by hand.
+
+Separate multiple test references with a comma and a space. Put unresolved bugs in the open table with the reporting PR and a runnable, strict pytest expected failure. When fixed, move the same ID to the fixed table, record the fixing PR and remove the expected-failure marker.
+
 Submit security findings privately using the [security policy](SECURITY.md).

@@ -29,7 +29,7 @@ let package = Package(
         ),
         .testTarget(
             name: "NodeHQNotchCoreTests",
-            dependencies: ["NodeHQNotchCore"],
+            dependencies: ["NodeHQNotchCore", "nodehq-notch"],
             path: "Tests/NodeHQNotchCoreTests"
         )
     ]

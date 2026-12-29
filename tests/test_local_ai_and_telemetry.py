@@ -252,13 +252,14 @@ def test_llamacpp_speedtest_counts_final_empty_stop_event(settings, monkeypatch)
         messages = [
             {"content": "one", "tokens_predicted": 1, "stop": False},
             {"content": " two", "tokens_predicted": 2, "stop": False},
-            {"content": "", "tokens_predicted": 3, "stop": True,
+            {"content": "", "tokens_predicted": 3, "stop": True, "model": "sample",
              "timings": {"predicted_n": 3, "predicted_per_second": 12.0}},
         ]
         return httpx.Response(200, text="\n".join("data: " + json.dumps(m) for m in messages))
 
     client_factory = httpx.Client
     monkeypatch.setattr(httpx, "Client", lambda **kwargs: client_factory(transport=httpx.MockTransport(handler)))
+    monkeypatch.setattr(httpx, "get", lambda *a, **kw: pytest.fail("Unexpected model metadata request"))
     hub = NodeHQV2Manager(settings)
     benchmark = hub._live_speedtest_llamacpp()
     assert benchmark["tokens_generated"] == 3
