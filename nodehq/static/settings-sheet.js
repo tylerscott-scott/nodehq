@@ -17,6 +17,12 @@ function el(tag, className, text) {
   return node;
 }
 
+function codePointLength(str) {
+  let count = 0;
+  for (const _ of str) count++;
+  return count;
+}
+
 function hasControlChars(str) {
   for (let i = 0; i < str.length; i++) {
     const code = str.charCodeAt(i);
@@ -129,12 +135,12 @@ export function initSettingsSheet({ state, apiFetch, apiUrl, showDeckToast, onSa
     const errors = {};
     if (row.alias && !row.aliasReadOnly && row.alias !== row.initial?.alias) {
       if (hasControlChars(row.alias)) errors.alias = "Display name cannot include control characters.";
-      else if (row.alias.trim().length > MAX_ALIAS_LEN) errors.alias = `Max ${MAX_ALIAS_LEN} characters.`;
+      else if (codePointLength(row.alias.trim()) > MAX_ALIAS_LEN) errors.alias = `Max ${MAX_ALIAS_LEN} characters.`;
     }
     if (row.groupTag && row.groupTag !== row.initial?.groupTag) {
       if (reservedTier(row.groupTag)) errors.groupTag = "Use the Group buttons for a tier. Choose a different custom name.";
       else if (hasControlChars(row.groupTag)) errors.groupTag = "Group name cannot include control characters.";
-      else if (row.groupTag.trim().length > MAX_GROUP_LEN) errors.groupTag = `Max ${MAX_GROUP_LEN} characters.`;
+      else if (codePointLength(row.groupTag.trim()) > MAX_GROUP_LEN) errors.groupTag = `Max ${MAX_GROUP_LEN} characters.`;
     }
     if (row.icon && row.icon !== row.initial?.icon && !iconsCatalog.some((item) => item.key === row.icon)) {
       errors.icon = "Choose one of the shipped device icons.";
@@ -341,17 +347,19 @@ export function initSettingsSheet({ state, apiFetch, apiUrl, showDeckToast, onSa
       nameInput.className = "stg-input" + (errors.alias ? " stg-input-invalid" : "");
       nameInput.value = row.alias;
       nameInput.placeholder = row.defaultName || row.key;
-      nameInput.maxLength = MAX_ALIAS_LEN + 8;
+      nameInput.maxLength = (MAX_ALIAS_LEN + 8) * 2;
       nameInput.disabled = rowDisabled;
       nameInput.readOnly = Boolean(row.aliasReadOnly);
       if (row.aliasReadOnly) nameField.append(el("span", "stg-label", "Set by NODEHQ_ALIASES"));
       nameInput.setAttribute("aria-label", "Display name for " + row.key);
+      if (errors.alias) nameInput.setAttribute("aria-invalid", "true");
       const nameErr = el("p", "stg-field-error", errors.alias || "");
       nameErr.hidden = !errors.alias;
       nameInput.addEventListener("input", () => {
         row.alias = nameInput.value;
         const rowErrs = validateRow(row);
         nameInput.classList.toggle("stg-input-invalid", Boolean(rowErrs.alias));
+        nameInput.setAttribute("aria-invalid", String(Boolean(rowErrs.alias)));
         nameErr.textContent = rowErrs.alias || "";
         nameErr.hidden = !rowErrs.alias;
         card.classList.toggle("stg-row-invalid", Object.keys(rowErrs).length > 0);
@@ -400,7 +408,7 @@ export function initSettingsSheet({ state, apiFetch, apiUrl, showDeckToast, onSa
       groupInput.className = "stg-input" + (errors.groupTag ? " stg-input-invalid" : "");
       groupInput.value = row.groupTag;
       groupInput.placeholder = "e.g. Studio, Lab";
-      groupInput.maxLength = MAX_GROUP_LEN + 8;
+      groupInput.maxLength = (MAX_GROUP_LEN + 8) * 2;
       groupInput.disabled = rowDisabled;
       groupInput.setAttribute("aria-label", "Custom group label for " + row.key);
       const groupErr = el("p", "stg-field-error", errors.groupTag || "");

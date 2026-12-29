@@ -957,3 +957,309 @@ def test_put_rejects_unpaired_unicode_surrogates_with_400_and_audit(settings, tm
     assert json.loads(path.read_text(encoding="utf-8")) == initial
     events = _audit_events(audit_path)
     assert sum(1 for ev in events if ev["event"] == "settings.devices.save" and ev["result"] == "rejected") == 3
+
+
+def test_wizard_hostname_alias_does_not_override_saved_synthetic_id_after_collision_resolves(settings, tmp_path, monkeypatch):
+    from nodehq.init_wizard import starter_devices
+    from nodehq.services.v2_hub import NodeHQV2Manager
+
+    colliding = {
+        "Self": {"HostName": "host-hub", "OS": "macOS", "Online": True, "TailscaleIPs": ["100.64.0.11"]},
+        "Peer": {
+            "lab-a": {"HostName": "lab", "OS": "linux", "Online": True, "TailscaleIPs": ["100.64.0.40"], "CurAddr": "192.0.2.40:41641"},
+            "lab-b": {"HostName": "lab", "OS": "linux", "Online": True, "TailscaleIPs": ["100.64.0.41"], "CurAddr": "192.0.2.41:41641"},
+        },
+    }
+    _setup_devices_file(tmp_path, monkeypatch, starter_devices(colliding))
+    monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: colliding)
+    hub = NodeHQV2Manager(settings)
+    monkeypatch.setattr(hub, "_tailscale_status_json", lambda: colliding)
+    monkeypatch.setattr(hub, "_schedule_pings", lambda targets: None)
+
+    with TestClient(create_app(settings), base_url="http://localhost", headers={"X-API-Token": settings.api_token}) as client:
+        fleet_rows = [d for d in client.get("/api/fleet").json()["devices"] if not d["is_self"]]
+        lab_a_id = next(d["id"] for d in fleet_rows if d["ip"] == "100.64.0.40")
+        assert lab_a_id.startswith("device-")
+
+        payload = _payload(client)
+        assert payload["aliases"]["lab"] == "lab"
+        payload["aliases"][lab_a_id] = "Lab Alpha"
+        assert client.put(URL, json=payload).status_code == 200
+
+        # Resolve the hostname collision while wizard's "lab": "lab" alias remains stored.
+        resolved = {"Self": colliding["Self"], "Peer": {"lab-a": colliding["Peer"]["lab-a"]}}
+        monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: resolved)
+        monkeypatch.setattr(hub, "_tailscale_status_json", lambda: resolved)
+
+        after_settings = [r for r in client.get(URL).json()["devices"] if not r["is_self"]]
+        assert len(after_settings) == 1
+        assert after_settings[0]["key"] == lab_a_id
+        assert after_settings[0]["id"] == lab_a_id
+        assert after_settings[0]["alias"] == "Lab Alpha"
+
+        after_fleet = [d for d in client.get("/api/fleet").json()["devices"] if not d["is_self"]]
+        assert len(after_fleet) == 1
+        assert after_fleet[0]["id"] == lab_a_id
+        assert after_fleet[0]["name"] == "Lab Alpha"
+
+        after_topo = hub.get_topology()
+        assert [n["id"] for n in after_topo["nodes"] if not n["is_hub"]] == [lab_a_id]
+        assert [n["label"] for n in after_topo["nodes"] if not n["is_hub"]] == ["Lab Alpha"]
+
+
+def test_hidden_legacy_icons_counted_in_section_size_limit(client, tmp_path, monkeypatch):
+    monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: SAMPLE_TAILSCALE_STATUS)
+
+    # 200-entry section (199 valid + 1 hidden unrecognized): cannot grow to 201, can replace hidden entry.
+    icons_200 = {f"peer-{i}": "linux" for i in range(199)}
+    icons_200["legacy-hidden"] = "/custom/unrecognized/icon.gif"
+    path = _setup_devices_file(tmp_path, monkeypatch, {"icons": icons_200})
+
+    grow_201 = _payload(client)
+    assert len(grow_201["icons"]) == 199
+    grow_201["icons"]["brand-new"] = "ai"
+    assert client.put(URL, json=grow_201).status_code == 400
+    assert len(json.loads(path.read_text(encoding="utf-8"))["icons"]) == 200
+
+    replace_in_200 = _payload(client)
+    replace_in_200["icons"]["legacy-hidden"] = "ai"
+    assert client.put(URL, json=replace_in_200).status_code == 200
+    disk_200 = json.loads(path.read_text(encoding="utf-8"))["icons"]
+    assert len(disk_200) == 200
+    assert disk_200["legacy-hidden"] == "ai"
+
+    # 201-entry section (200 valid + 1 hidden unrecognized): replacing hidden icon succeeds, growing to 202 fails.
+    icons_201 = {f"peer-{i}": "linux" for i in range(200)}
+    icons_201["legacy-hidden"] = "/custom/unrecognized/icon.gif"
+    path = _setup_devices_file(tmp_path, monkeypatch, {"icons": icons_201})
+
+    grow_202 = _payload(client)
+    grow_202["icons"]["brand-new"] = "ai"
+    assert client.put(URL, json=grow_202).status_code == 400
+    assert len(json.loads(path.read_text(encoding="utf-8"))["icons"]) == 201
+
+    replace_in_201 = _payload(client)
+    replace_in_201["icons"]["legacy-hidden"] = "ai"
+    assert client.put(URL, json=replace_in_201).status_code == 200
+    disk_201 = json.loads(path.read_text(encoding="utf-8"))["icons"]
+    assert len(disk_201) == 201
+    assert disk_201["legacy-hidden"] == "ai"
+
+
+def test_oversized_existing_dns_key_round_trips_while_new_oversized_keys_rejected(client, tmp_path, monkeypatch):
+    long_dns = "a" * 135 + ".tailnet.ts.net"
+    assert len(long_dns) > 128
+    path = _setup_devices_file(tmp_path, monkeypatch, {
+        "aliases": {long_dns: long_dns},
+        "icons": {long_dns: "linux"},
+        "groups": {long_dns: "Archive"},
+        "primary": [long_dns],
+    })
+    monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: SAMPLE_TAILSCALE_STATUS)
+
+    # Unrelated save succeeds and preserves unchanged oversized mappings.
+    payload = _payload(client)
+    payload["aliases"]["mini-pc"] = "Build Box"
+    assert client.put(URL, json=payload).status_code == 200
+    on_disk = json.loads(path.read_text(encoding="utf-8"))
+    assert on_disk["aliases"][long_dns] == long_dns
+    assert on_disk["aliases"]["mini-pc"] == "Build Box"
+
+    # Modifying the oversized alias value is rejected.
+    mod_alias = _payload(client)
+    mod_alias["aliases"][long_dns] = "Modified"
+    assert client.put(URL, json=mod_alias).status_code == 400
+
+    # Introducing a brand-new oversized key is rejected.
+    new_long = _payload(client)
+    new_long["aliases"]["b" * 129] = "Too Long Key"
+    assert client.put(URL, json=new_long).status_code == 400
+
+    # Introducing an existing oversized alias key into another section where it did not exist is rejected.
+    path_alias_only = _setup_devices_file(tmp_path, monkeypatch, {"aliases": {long_dns: long_dns}})
+    cross_section = _payload(client)
+    cross_section["icons"][long_dns] = "ai"
+    assert client.put(URL, json=cross_section).status_code == 400
+    assert json.loads(path_alias_only.read_text(encoding="utf-8")) == {"aliases": {long_dns: long_dns}}
+
+
+def test_leading_underscore_and_hyphen_legacy_filenames_supported(client, tmp_path, monkeypatch):
+    original_icons = {"self-1": "_Tower.png", "mini-pc": "-custom-node.svg"}
+    path = _setup_devices_file(tmp_path, monkeypatch, {
+        "icons": original_icons,
+        "lan_devices": [{"id": "studio-lan", "name": "Studio LAN", "hostname": "studio-lan", "icon": "_Studio.webp"}],
+    })
+    monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: SAMPLE_TAILSCALE_STATUS)
+
+    settings_data = client.get(URL).json()
+    assert settings_data["icons"] == original_icons
+
+    fleet = {d["id"]: d for d in client.get("/api/fleet").json()["devices"]}
+    assert fleet["self-1"]["image"] == "/static/devices/_Tower.png"
+    assert fleet["p1"]["image"] == "/static/devices/-custom-node.svg"
+    assert fleet["studio-lan"]["image"] == "/static/devices/_Studio.webp"
+
+    payload = _payload(client)
+    payload["aliases"]["workstation-pc"] = "Desk PC"
+    assert client.put(URL, json=payload).status_code == 200
+    assert json.loads(path.read_text(encoding="utf-8"))["icons"] == original_icons
+
+    # Hidden dotfiles remain rejected.
+    bad = _payload(client)
+    bad["icons"]["workstation-pc"] = ".hidden.png"
+    assert client.put(URL, json=bad).status_code == 400
+
+
+def test_unrecognized_legacy_icon_does_not_shadow_shipped_icon_or_auto_image(client, tmp_path, monkeypatch):
+    status = {"Self": {"HostName": "Studio Mac", "ID": "self-1", "OS": "macOS", "Online": True}}
+    monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: status)
+    path = _setup_devices_file(tmp_path, monkeypatch, {
+        "icons": {"Studio Mac": "/custom/unrecognized/icon.gif", "self-1": "ai"},
+    })
+
+    settings_row, = client.get(URL).json()["devices"]
+    fleet_row, = client.get("/api/fleet").json()["devices"]
+    assert settings_row["icon"] == "ai"
+    assert settings_row["effective_icon"] == "ai"
+    assert settings_row["image"] == "/static/devices/ai-node.svg"
+    assert fleet_row["image"] == "/static/devices/ai-node.svg"
+
+    # Unrelated save preserves the unrecognized legacy icon on disk while keeping effective icon as "ai".
+    payload = _payload(client)
+    payload["aliases"]["self-1"] = "Main Mac"
+    assert client.put(URL, json=payload).status_code == 200
+    on_disk = json.loads(path.read_text(encoding="utf-8"))
+    assert on_disk["icons"]["Studio Mac"] == "/custom/unrecognized/icon.gif"
+    assert on_disk["icons"]["self-1"] == "ai"
+
+    # Without a shipped override, an unrecognized icon must not overwrite automatic mac-studio.png with mini-pc.png.
+    _setup_devices_file(tmp_path, monkeypatch, {"icons": {"Studio Mac": "/custom/unrecognized/icon.gif"}})
+    fleet_auto, = client.get("/api/fleet").json()["devices"]
+    assert fleet_auto["image"] == "/static/devices/mac-studio.png"
+
+
+def test_emoji_code_point_limits_match_between_backend_and_settings_sheet(client, tmp_path, monkeypatch):
+    import subprocess
+
+    _setup_devices_file(tmp_path, monkeypatch, {})
+    monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: SAMPLE_TAILSCALE_STATUS)
+
+    # Backend counts Unicode code points: 33-emoji and 64-emoji aliases and 32-emoji groups succeed.
+    payload = _payload(client)
+    payload["aliases"]["mini-pc"] = "🚀" * 33
+    payload["groups"]["mini-pc"] = "✨" * 32
+    assert client.put(URL, json=payload).status_code == 200
+
+    payload_64 = _payload(client)
+    payload_64["aliases"]["mini-pc"] = "🚀" * 64
+    assert client.put(URL, json=payload_64).status_code == 200
+
+    too_long_alias = _payload(client)
+    too_long_alias["aliases"]["mini-pc"] = "🚀" * 65
+    assert client.put(URL, json=too_long_alias).status_code == 400
+
+    too_long_group = _payload(client)
+    too_long_group["groups"]["mini-pc"] = "✨" * 33
+    assert client.put(URL, json=too_long_group).status_code == 400
+
+    # Frontend settings-sheet.js counts Unicode code points and sizes maxLength for UTF-16 surrogate pairs.
+    root = STATIC_DIR.parents[1]
+    script = r"""
+    import assert from "node:assert/strict";
+    import fs from "node:fs";
+
+    const src = fs.readFileSync("./nodehq/static/settings-sheet.js", "utf8");
+    const fnStart = src.indexOf("function codePointLength(");
+    const fnEnd = src.indexOf("function hasControlChars(");
+    assert.ok(fnStart >= 0 && fnEnd > fnStart);
+    const codePointLength = new Function(src.slice(fnStart, fnEnd) + "\nreturn codePointLength;")();
+    assert.equal(codePointLength("🚀".repeat(33)), 33);
+    assert.equal(codePointLength("🚀".repeat(64)), 64);
+    assert.equal(codePointLength("🚀".repeat(65)), 65);
+    assert.equal(codePointLength("✨".repeat(32)), 32);
+    assert.ok(src.includes("codePointLength(row.alias.trim()) > MAX_ALIAS_LEN"));
+    assert.ok(src.includes("codePointLength(row.groupTag.trim()) > MAX_GROUP_LEN"));
+    assert.ok(src.includes("nameInput.maxLength = (MAX_ALIAS_LEN + 8) * 2;"));
+    assert.ok(src.includes("groupInput.maxLength = (MAX_GROUP_LEN + 8) * 2;"));
+    """
+    subprocess.run(["node", "--input-type=module", "-e", script], cwd=root, check=True)
+
+
+def test_constellation_focus_and_topology_fetch_cancellation():
+    import subprocess
+
+    root = STATIC_DIR.parents[1]
+    script = r"""
+    import assert from "node:assert/strict";
+    import fs from "node:fs";
+
+    const src = fs.readFileSync("./nodehq/static/app.js", "utf8");
+
+    // 1. Constellation node resolution prioritizes exact ID before unique label fallback.
+    const findStart = src.indexOf("function findTopologyNode(");
+    const findEnd = src.indexOf("function focusConstellationNode(");
+    assert.ok(findStart >= 0 && findEnd > findStart);
+    const makeFinder = (devices) => new Function(
+      "fleetDevices",
+      src.slice(findStart, findEnd) + "\nreturn findTopologyNode;",
+    )(() => devices);
+
+    const dupDevices = [
+      { id: "device-aaa", name: "localhost" },
+      { id: "device-bbb", name: "localhost" },
+    ];
+    const dupTopo = {
+      nodes: [
+        { id: "device-aaa", label: "localhost", sub: "Direct" },
+        { id: "device-bbb", label: "localhost", sub: "DERP ord" },
+      ],
+    };
+    const findDup = makeFinder(dupDevices);
+    assert.equal(findDup(dupTopo, "device-bbb", dupDevices[1])?.id, "device-bbb");
+    assert.equal(findDup({ nodes: [dupTopo.nodes[0]] }, "device-bbb", dupDevices[1]), null);
+
+    const uniqueDevices = [{ id: "workstation", name: "Mac Studio" }];
+    const uniqueTopo = { nodes: [{ id: "legacy-id", label: "Mac Studio", sub: "Host" }] };
+    assert.equal(makeFinder(uniqueDevices)(uniqueTopo, "workstation", uniqueDevices[0])?.id, "legacy-id");
+
+    // 2. fetchTopology cancels superseded requests and ignores stale responses/errors.
+    const topoStart = src.indexOf("let topologyRequestGen = 0;");
+    const topoEnd = src.indexOf("let wolToastTimer = null;");
+    assert.ok(topoStart >= 0 && topoEnd > topoStart);
+
+    const rendered = [];
+    const errors = [];
+    const pending = [];
+    const apiFetch = (_url, options) => new Promise((resolve, reject) => {
+      pending.push({ resolve, reject, signal: options?.signal });
+    });
+    const fetchTopology = new Function(
+      "apiFetch",
+      "apiUrl",
+      "renderTopology",
+      "console",
+      src.slice(topoStart, topoEnd) + "\nreturn fetchTopology;",
+    )(apiFetch, (p) => p, (data) => rendered.push(data), { error: (e) => errors.push(e) });
+
+    const p1 = fetchTopology();
+    const p2 = fetchTopology();
+    assert.equal(pending[0].signal.aborted, true);
+    assert.equal(pending[1].signal.aborted, false);
+
+    // Newer request completes first, then older stale response arrives: stale must not overwrite.
+    pending[1].resolve({ ok: true, json: async () => ({ nodes: [{ id: "fresh" }] }) });
+    await p2;
+    pending[0].resolve({ ok: true, json: async () => ({ nodes: [{ id: "stale" }] }) });
+    await p1;
+    assert.deepEqual(rendered, [{ nodes: [{ id: "fresh" }] }]);
+
+    // Superseded request rejecting with an error must not surface a stale error.
+    const p3 = fetchTopology();
+    const p4 = fetchTopology();
+    pending[2].reject(new Error("stale network error"));
+    pending[3].resolve({ ok: true, json: async () => ({ nodes: [{ id: "latest" }] }) });
+    await Promise.all([p3, p4]);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(rendered.at(-1), { nodes: [{ id: "latest" }] });
+    """
+    subprocess.run(["node", "--input-type=module", "-e", script], cwd=root, check=True)

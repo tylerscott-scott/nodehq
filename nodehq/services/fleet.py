@@ -24,7 +24,7 @@ ICON_FILES = {
     "ai": "ai-node.svg",
 }
 DEVICE_KEY = re.compile(r"^[a-z0-9](?:[a-z0-9._-]{0,126}[a-z0-9])?$")
-SAFE_IMAGE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]*\.(?:png|svg|jpg|jpeg|webp)$", re.IGNORECASE)
+SAFE_IMAGE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9 ._-]*\.(?:png|svg|jpg|jpeg|webp)$", re.IGNORECASE)
 _PRIMARY_NAME_RE = re.compile(
     r"(?:^|[^a-z0-9])(?:mac(?=$|[^a-z])|macbook|macstudio|macmini|macpro|imac|iphone|ipad)"
 )
@@ -42,6 +42,13 @@ def is_safe_image(value: Any) -> bool:
         return False
     val = value.strip()
     return bool(val and ".." not in val and SAFE_IMAGE.fullmatch(val))
+
+
+def is_recognized_icon(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    val = value.strip()
+    return bool(val and (val.lower() in ICON_FILES or is_safe_image(val)))
 
 
 def _is_valid_device_key(key: str) -> bool:
@@ -134,7 +141,7 @@ def friendly_peer_name(hostname: str, os_name: str, dns_name: str = "", device_i
     """Display name for a tailnet peer: local alias first, then generic cleanup."""
     dns_clean = normalize_device_key(dns_name)
     dns_short = dns_clean.split(".")[0] if dns_clean else ""
-    keys = (hostname, dns_clean, dns_short, device_id)
+    keys = (device_id, hostname, dns_clean, dns_short)
     return (_lookup(environment_aliases(), *keys)
             or _lookup(_mapping(_local_config().get("aliases")), *keys)
             or _default_name(hostname, os_name, dns_short))
@@ -218,11 +225,14 @@ def _device_keys(devices: list[dict], known: set[str]) -> list[tuple[str, list[s
 
     resolved = []
     for index, (d, choices, (raw_id, synthetic_id)) in enumerate(zip(devices, candidates, meta)):
-        keys = [k for k in choices if owners[k][1] == index]
-        # Prefer existing valid keys, then configured hostname, full DNS name, or stable ID.
+        owned = [k for k in choices if owners[k][1] == index]
+        # Prioritize stable IDs (rank 2) over hostnames (rank 1) over DNS prefixes (rank 0)
+        # for both existing-key selection and override lookup.
+        keys = sorted(owned, key=lambda k: choices[k], reverse=True)
+        existing = [k for k in keys if choices[k] > 0 and _is_valid_device_key(k) and k in known]
+        # For devices without an existing override key, prefer hostname / full DNS name before IDs.
         # A rank-0 DNS prefix is only a compatibility lookup, never a new override target.
-        eligible = [k for k in keys if choices[k] > 0 and _is_valid_device_key(k)]
-        existing = [k for k in eligible if k in known]
+        eligible = [k for k in owned if choices[k] > 0 and _is_valid_device_key(k)]
         key = next((
             k for k in existing + eligible
             if k != "localhost" or k in existing
@@ -235,7 +245,7 @@ def _device_keys(devices: list[dict], known: set[str]) -> list[tuple[str, list[s
                 suffix += 1
                 key = f"{base}-{suffix}"
             owners[key] = (2, index)
-            keys.append(key)
+            keys.insert(0, key)
 
         if raw_id and owners.get(raw_id, (-1, None))[1] == index:
             fleet_id = raw_id
@@ -248,7 +258,7 @@ def _device_keys(devices: list[dict], known: set[str]) -> list[tuple[str, list[s
 def _apply_overrides(devices: list[dict], config: dict[str, Any], *, include_settings: bool) -> None:
     aliases = _mapping(config.get("aliases"))
     env = environment_aliases()
-    icons = _mapping(config.get("icons"))
+    icons = {k: v for k, v in _mapping(config.get("icons")).items() if is_recognized_icon(v)}
     groups = _mapping(config.get("groups"))
     markers = config.get("primary")
     primary = {normalize_device_key(str(m)) for m in markers if normalize_device_key(str(m))} if isinstance(markers, list) else set()
@@ -281,7 +291,19 @@ def wol_allowlist_ids(allowlist: tuple[tuple[str, str], ...] | None = None) -> s
 def _apply_live_wol(devices: list[dict[str, Any]], allowlist: tuple[tuple[str, str], ...] | None) -> None:
     allowed = wol_allowlist_ids(allowlist)
     for d in devices:
-        candidates = [str(d.get("id") or ""), str(d.get("lan_id") or "")]
+        orig_id = str(d.pop("_orig_id", "") or "")
+        lan_id = str(d.get("lan_id") or "")
+        fleet_id = str(d.get("id") or "")
+        if d.get("status") == "not_joined" and lan_id:
+            candidates = [lan_id]
+        else:
+            candidates = []
+            if orig_id:
+                candidates.append(orig_id)
+            elif fleet_id and fleet_id.lower() != lan_id.lower():
+                candidates.append(fleet_id)
+            if lan_id:
+                candidates.append(lan_id)
         match = next((c for c in candidates if c and c in allowed), None)
         d["wol_eligible"] = match is not None
         d["wol_id"] = match
@@ -513,7 +535,8 @@ def parse_tailscale_status(
         status = "online" if online else ("idle" if active else "offline")
         transport, relay = peer_transport(node)
 
-        raw_id = normalize_device_key(str(node.get("ID") or ""))
+        orig_node_id = str(node.get("ID") or "").strip()
+        raw_id = normalize_device_key(orig_node_id)
         synthetic_id = _synthetic_device_id(source)
         dns_short = dns_name.split(".")[0] if dns_name else ""
         display_host = raw_host or dns_name or "unknown"
@@ -562,6 +585,7 @@ def parse_tailscale_status(
             "wol_eligible": False,
         }
         device["_names"] = [v for v in (raw_host, dns_name) if v]
+        device["_orig_id"] = orig_node_id
         device["_raw_id"] = raw_id
         device["_synthetic_id"] = synthetic_id
         device["_dns_short"] = dns_short
@@ -586,6 +610,7 @@ def parse_tailscale_status(
     for lan in lan_devices:
         if lan["id"] not in linked_lan:
             placeholder = _lan_placeholder(lan, demo=False)
+            placeholder["lan_id"] = lan["id"]
             placeholder["_raw_id"] = normalize_device_key(lan["id"])
             placeholder["_synthetic_id"] = _synthetic_device_id(f"lan:{lan['id']}")
             devices.append(placeholder)
@@ -633,6 +658,7 @@ def get_fleet_status(
     devices = []
     for lan in _lan_devices(config):
         placeholder = _lan_placeholder(lan, demo=False)
+        placeholder["lan_id"] = lan["id"]
         placeholder["_raw_id"] = normalize_device_key(lan["id"])
         placeholder["_synthetic_id"] = _synthetic_device_id(f"lan:{lan['id']}")
         devices.append(placeholder)

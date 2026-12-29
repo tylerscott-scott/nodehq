@@ -88,17 +88,26 @@ def _is_utf8_encodable(value: str) -> bool:
     return True
 
 
-def _is_safe_legacy_key(key: str) -> bool:
+def _is_safe_key_chars(key: str) -> bool:
     return bool(
         key
-        and len(key) <= MAX_KEY_LEN
         and _is_utf8_encodable(key)
         and not _has_control_chars(key)
         and not any(c in key for c in ("/", "\\", ".."))
     )
 
 
-def _validate_key(raw: Any, field_name: str, legacy: set[str]) -> str:
+def _is_safe_legacy_key(key: str) -> bool:
+    return len(key) <= MAX_KEY_LEN and _is_safe_key_chars(key)
+
+
+def _validate_key(
+    raw: Any,
+    field_name: str,
+    legacy: set[str],
+    *,
+    allow_oversized: bool = False,
+) -> str:
     if not isinstance(raw, str):
         raise DeviceSettingsValidationError(f"{field_name} keys must be strings")
     if ".." in raw or not _is_utf8_encodable(raw):
@@ -107,8 +116,10 @@ def _validate_key(raw: Any, field_name: str, legacy: set[str]) -> str:
         )
     key = normalize_device_key(raw)
     # The setup wizard and NODEHQ_ALIASES can include OS hostnames such as
-    # "Studio Mac". Only grandfather safe existing identifiers, never new arbitrary keys.
-    if key in legacy and _is_safe_legacy_key(key):
+    # "Studio Mac" or DNS names over 128 chars. Grandfather safe existing
+    # identifiers (and allow unchanged oversized mappings to round-trip),
+    # never new arbitrary or oversized keys.
+    if key in legacy and (_is_safe_key_chars(key) if allow_oversized else _is_safe_legacy_key(key)):
         return key
     if not key or len(key) > MAX_KEY_LEN or ".." in key or not DEVICE_KEY.fullmatch(key):
         raise DeviceSettingsValidationError(
@@ -132,6 +143,22 @@ def _validate_text(raw: Any, field_name: str, max_len: int, previous: str | None
     return text
 
 
+def _preserved_hidden_icons(
+    stored: dict[str, Any],
+    old_icons: dict[str, str],
+    icons: dict[str, str],
+) -> dict[str, Any]:
+    preserved: dict[str, Any] = {}
+    existing_icons = stored.get("icons")
+    if isinstance(existing_icons, dict):
+        for raw_k, raw_v in existing_icons.items():
+            norm_k = normalize_device_key(str(raw_k))
+            if norm_k in old_icons or norm_k in icons:
+                continue
+            preserved[raw_k] = raw_v
+    return preserved
+
+
 def validate_device_settings(payload: Any, stored: dict[str, Any], managed_keys: set[str]) -> ValidatedDeviceSettings:
     """Validate and normalize a PUT /api/settings/devices payload."""
     if not isinstance(payload, dict):
@@ -145,6 +172,7 @@ def validate_device_settings(payload: Any, stored: dict[str, Any], managed_keys:
         raise DeviceSettingsConflictError("Settings changed. Reopen Device Settings before saving again.")
 
     old_aliases, old_icons, old_primary, old_groups = _clean_stored_overrides(stored)
+    orig_icons_count = len(old_icons) + len(_preserved_hidden_icons(stored, old_icons, {}))
     legacy = (
         old_aliases.keys() | old_icons.keys() | old_groups.keys()
         | set(old_primary) | {normalize_device_key(k) for k in managed_keys}
@@ -163,18 +191,26 @@ def validate_device_settings(payload: Any, stored: dict[str, Any], managed_keys:
     if not isinstance(raw_groups, dict):
         raise DeviceSettingsValidationError("groups must be an object")
 
-    for section, previous in (
-        (raw_aliases, old_aliases),
-        (raw_icons, old_icons),
-        (raw_primary, old_primary),
-        (raw_groups, old_groups),
+    for section, prev_count in (
+        (raw_aliases, len(old_aliases)),
+        (raw_icons, orig_icons_count),
+        (raw_primary, len(old_primary)),
+        (raw_groups, len(old_groups)),
     ):
-        if len(section) > max(MAX_ENTRIES, len(previous)):
+        if len(section) > max(MAX_ENTRIES, prev_count):
             raise DeviceSettingsValidationError(f"At most {MAX_ENTRIES} entries are allowed per section")
 
     aliases: dict[str, str] = {}
     for k, v in raw_aliases.items():
-        key = _validate_key(k, "aliases", legacy)
+        norm = normalize_device_key(k) if isinstance(k, str) else ""
+        unchanged = (
+            norm in old_aliases
+            and isinstance(v, str)
+            and _is_utf8_encodable(v)
+            and not _has_control_chars(v)
+            and v.strip() == old_aliases[norm]
+        )
+        key = _validate_key(k, "aliases", legacy, allow_oversized=unchanged)
         aliases[key] = _validate_text(v, "aliases", MAX_ALIAS_LEN, old_aliases.get(key))
 
     if any(aliases.get(k) != old_aliases.get(k) for k in managed_keys):
@@ -183,7 +219,9 @@ def validate_device_settings(payload: Any, stored: dict[str, Any], managed_keys:
     valid_icons = allowed_icon_keys()
     icons: dict[str, str] = {}
     for k, v in raw_icons.items():
-        key = _validate_key(k, "icons", legacy)
+        norm = normalize_device_key(k) if isinstance(k, str) else ""
+        unchanged = norm in old_icons and isinstance(v, str) and v == old_icons[norm]
+        key = _validate_key(k, "icons", legacy, allow_oversized=unchanged)
         if not isinstance(v, str) or not _is_utf8_encodable(v):
             raise DeviceSettingsValidationError("icons values must be valid UTF-8 strings")
         if v == old_icons.get(key):
@@ -194,17 +232,31 @@ def validate_device_settings(payload: Any, stored: dict[str, Any], managed_keys:
             raise DeviceSettingsValidationError("Unsupported icon key")
         icons[key] = icon_key
 
+    preserved_icons = _preserved_hidden_icons(stored, old_icons, icons)
+    if len(icons) + len(preserved_icons) > max(MAX_ENTRIES, orig_icons_count):
+        raise DeviceSettingsValidationError(f"At most {MAX_ENTRIES} entries are allowed per section")
+
     primary: list[str] = []
     seen_primary: set[str] = set()
+    old_primary_set = set(old_primary)
     for item in raw_primary:
-        key = _validate_key(item, "primary", legacy)
+        norm = normalize_device_key(item) if isinstance(item, str) else ""
+        key = _validate_key(item, "primary", legacy, allow_oversized=norm in old_primary_set)
         if key not in seen_primary:
             seen_primary.add(key)
             primary.append(key)
 
     groups: dict[str, str] = {}
     for k, v in raw_groups.items():
-        key = _validate_key(k, "groups", legacy)
+        norm = normalize_device_key(k) if isinstance(k, str) else ""
+        unchanged = (
+            norm in old_groups
+            and isinstance(v, str)
+            and _is_utf8_encodable(v)
+            and not _has_control_chars(v)
+            and v.strip() == old_groups[norm]
+        )
+        key = _validate_key(k, "groups", legacy, allow_oversized=unchanged)
         groups[key] = _validate_text(v, "groups", MAX_GROUP_LEN, old_groups.get(key))
 
     return ValidatedDeviceSettings(
@@ -382,14 +434,8 @@ def save_device_settings(payload: Any) -> ValidatedDeviceSettings:
         validated = validate_device_settings(payload, merged, managed_keys)
         merged["aliases"] = dict(validated.aliases)
         icons_out: dict[str, Any] = dict(validated.icons)
-        existing_icons = merged.get("icons")
-        if isinstance(existing_icons, dict):
-            # Preserve unrecognized existing icon mappings server-side when untouched.
-            for raw_k, raw_v in existing_icons.items():
-                norm_k = normalize_device_key(str(raw_k))
-                if norm_k in old_icons or norm_k in icons_out:
-                    continue
-                icons_out[raw_k] = raw_v
+        # Preserve unrecognized existing icon mappings server-side when untouched.
+        icons_out.update(_preserved_hidden_icons(merged, old_icons, validated.icons))
         merged["icons"] = icons_out
         merged["primary"] = list(validated.primary)
         merged["groups"] = dict(validated.groups)

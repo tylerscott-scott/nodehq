@@ -357,11 +357,28 @@ function compactRow(d, starred) {
 }
 
 
-function deviceHashSlugs(device) {
+function slugifyFragment(value) {
+  return String(value || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+}
+
+function deviceHashSlugs(device, devices = []) {
   const host = String(device.hostname || "").trim().replace(/\.$/, "").split(".")[0];
-  return new Set([liveDeviceSlug(device), host, device.id, device.name].map((value) =>
-    String(value || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")
-  ).filter(Boolean));
+  return new Set([liveDeviceSlug(device, devices), host, device.id, device.name].map(slugifyFragment).filter(Boolean));
+}
+
+function resolveDeviceForHash(devices, slug) {
+  const list = devices || [];
+  const slugNorm = slugifyFragment(slug);
+  const byExactId = list.find((item) => String(item.id || "").trim().toLowerCase() === slug);
+  if (byExactId) return byExactId;
+  if (slugNorm) {
+    const bySlugId = list.find((item) => slugifyFragment(item.id) === slugNorm);
+    if (bySlugId) return bySlugId;
+  }
+  return list.find((item) => {
+    const slugs = deviceHashSlugs(item, list);
+    return slugs.has(slug) || (slugNorm && slugs.has(slugNorm));
+  }) || null;
 }
 
 let lastFocusedDeviceHash = null;
@@ -373,7 +390,7 @@ function focusDeviceFromHash() {
   try { slug = decodeURIComponent(match[1]).toLowerCase(); } catch { return; }
   if (!slug) return;
   if (location.hash === lastFocusedDeviceHash) return;
-  const device = (lastFleet.devices || []).find((item) => deviceHashSlugs(item).has(slug));
+  const device = resolveDeviceForHash(lastFleet.devices, slug);
   if (!device) return;
   if (state.activeTab !== "connections") switchTab("connections");
   const card = [...document.querySelectorAll("[data-device-id]")].find((el) => el.dataset.deviceId === String(device.id));
@@ -1067,11 +1084,26 @@ function renderTopology(data) {
     .join("");
 }
 
+let topologyRequestGen = 0;
+let topologyController = null;
+
 async function fetchTopology() {
+  const gen = ++topologyRequestGen;
+  topologyController?.abort();
+  const controller = new AbortController();
+  topologyController = controller;
   try {
-    const res = await apiFetch(apiUrl("/api/fleet/topology"));
-    if (res.ok) renderTopology(await res.json());
-  } catch (e) { console.error(e); }
+    const res = await apiFetch(apiUrl("/api/fleet/topology"), { signal: controller.signal });
+    if (gen !== topologyRequestGen || controller.signal.aborted) return;
+    if (res.ok) {
+      const data = await res.json();
+      if (gen !== topologyRequestGen || controller.signal.aborted) return;
+      renderTopology(data);
+    }
+  } catch (e) {
+    if (gen !== topologyRequestGen || controller.signal.aborted) return;
+    console.error(e);
+  }
 }
 
 let wolToastTimer = null;
@@ -1601,20 +1633,29 @@ function toggleStar(id) {
   return idx < 0;
 }
 
+function findTopologyNode(topo, deviceId, dev) {
+  const nodes = topo?.nodes || [];
+  const exact = nodes.find((x) => x.id === deviceId);
+  if (exact) return exact;
+  if (!dev) return null;
+  if (fleetDevices().filter((x) => x.name === dev.name).length !== 1) return null;
+  const labelMatches = nodes.filter((x) => x.label === dev.name);
+  return labelMatches.length === 1 ? labelMatches[0] : null;
+}
+
 function focusConstellationNode(deviceId) {
   switchTab("constellation");
   const apply = () => {
     const topo = state.lastTopology;
     const dev = findFleetDevice(deviceId);
-    const n = topo && (topo.nodes || []).find((x) => x.id === deviceId || (dev && x.label === dev.name));
-    const d = findFleetDevice(deviceId);
+    const n = findTopologyNode(topo, deviceId, dev);
     if (n) {
       qs("focus-node-title").textContent = n.label;
       qs("focus-node-sub").textContent = n.sub + " · Status: " + statusLabel(n.status);
-    } else if (d) {
-      qs("focus-node-title").textContent = d.name;
-      const label = d.status === "not_joined" ? statusLabel(d.status) : d.status_label || statusLabel(d.status);
-      qs("focus-node-sub").textContent = (d.role || d.os || "") + " · Status: " + label;
+    } else if (dev) {
+      qs("focus-node-title").textContent = dev.name;
+      const label = dev.status === "not_joined" ? statusLabel(dev.status) : dev.status_label || statusLabel(dev.status);
+      qs("focus-node-sub").textContent = (dev.role || dev.os || "") + " · Status: " + label;
     }
     document.querySelectorAll("#constellation-svg .const-node").forEach((g) => {
       g.classList.toggle("const-node-focus", Boolean(n) && g.dataset.nodeId === n.id);
@@ -1847,7 +1888,7 @@ async function init() {
     if (!trigger) return;
     e.stopPropagation();
     const device = findFleetDevice(trigger.closest("[data-device-id]").dataset.deviceId);
-    if (device) showDeviceQR(device, state);
+    if (device) showDeviceQR(device, state, fleetDevices());
   });
   qs("demo-toggle").addEventListener("click", () => setDemoMode(!state.demo));
   qs("switch-to-demo-btn").addEventListener("click", () => setDemoMode(true));
