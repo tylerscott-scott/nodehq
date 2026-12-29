@@ -1246,6 +1246,7 @@ async function verifyRecovery(page, sockets, tab, origin) {
   }
 
   await checkDuplicateNames(page);
+  if (page.viewportSize().width === 320 || page.viewportSize().width === 768) await checkMapFallbackFocus(page);
   await checkDenseMaps(page, tab);
 
   // Stop polling in the configured document before counting requests from
@@ -1327,10 +1328,41 @@ async function verifyRecovery(page, sockets, tab, origin) {
   await checkPrompt(page, "TMUX");
 }
 
+async function checkMapFocusRedraw(page, node) {
+  await node.focus();
+  assert.ok(await node.evaluate(el => el === document.activeElement));
+  const marker = await node.elementHandle();
+  await page.evaluate(() => window.dispatchEvent(new Event("resize")));
+  await page.waitForFunction(el => !el.isConnected, marker);
+  assert.ok(await node.evaluate(el => el === document.activeElement), "Map redraw lost keyboard focus");
+}
+
+async function checkMapFallbackFocus(page) {
+  const pattern = "**/api/fleet/topology?*";
+  const long = "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW";
+  const nodes = [
+    {id: "studio", is_hub: true, label: long, status: "online", sub: long},
+    {id: "peer0", label: long, status: "online", sub: long},
+    {id: "peer1", label: long, status: "online", sub: long},
+  ];
+  const links = nodes.slice(1).map(n => ({from: "studio", to: n.id, transport: "DIRECT", latency_ms: 12}));
+  await page.route(pattern, route => route.fulfill({json: {nodes, links}}));
+  const mobile = page.viewportSize().width <= 768;
+  await page.click((mobile ? ".mob-nav-btn" : ".rail-btn") + '[data-tab="constellation"]');
+  await page.waitForFunction(() => document.querySelectorAll("#constellation-svg .const-node").length === 3 &&
+    document.querySelector('#constellation-svg [data-node-id="peer1"]'));
+  await page.waitForResponse(r => r.url().includes("/api/fleet/topology"));
+  assert.equal(await page.locator("#constellation-svg").getAttribute("data-layout"), "paired",
+    "Long labels should require the paired fallback");
+  await checkMapFocusRedraw(page, page.locator('#constellation-svg [data-node-id="peer0"]'));
+  await page.click((mobile ? ".mob-nav-btn" : ".rail-btn") + '[data-tab="connections"]');
+  await page.unroute(pattern);
+}
+
 async function checkDenseMaps(page, tab) {
   const names = ["Office machine", "Guest workstation", "Kitchen computer", "Shared development workstation",
     "Design laptop", "Work tablet", "Study computer", "Living room desktop", "Media server", "Guest phone", "Print server"];
-  for (const count of [1, 3, 4, 5, 6, 7, 8, 9, 10, 11]) {
+  for (const count of [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]) {
     const expected = {studio: captions.studio};
     const nodes = [{id: "studio", label: "Mac Studio", sub: captions.studio[1], is_hub: true, status: "online"}];
     const links = {};
@@ -1348,6 +1380,10 @@ async function checkDenseMaps(page, tab) {
       await page.tap("#mob-theme-btn");
       await page.waitForSelector("body.theme-" + theme);
       await checkMap(page, expected, links);
+    }
+    if (count === 1 || count === 2 || count === 3 || count === 6) {
+      const node = page.locator('#constellation-svg [data-node-id="peer0"]');
+      await checkMapFocusRedraw(page, node);
     }
     await tab("connections", ".hw-card");
     await page.unroute(pattern);

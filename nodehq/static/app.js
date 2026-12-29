@@ -938,7 +938,7 @@ function constCircleHitsRect(c, rc, pad) {
   return dx * dx + dy * dy < rr * rr;
 }
 
-function renderTopology(data, forceRows = false) {
+function renderTopology(data, forceRows = false, previousFocus = null) {
   state.lastTopology = data;
   if (state.activeTab !== "constellation") return;
   const svg = qs("constellation-svg");
@@ -951,7 +951,7 @@ function renderTopology(data, forceRows = false) {
   svg.dataset.layout = stacked ? "paired" : "radial";
   if (stacked) CONST_H = 114 + Math.ceil(peers / 2) * 114;
   svg.setAttribute("viewBox", "0 0 " + CONST_W + " " + CONST_H);
-  const focusedId = svg.contains(document.activeElement) ? document.activeElement.dataset.nodeId : null;
+  const focusedId = previousFocus || (svg.contains(document.activeElement) ? document.activeElement.dataset.nodeId : null);
   const placed = layoutConstellation(data.nodes || [], stacked);
   const empty = qs("constellation-empty");
   empty.hidden = placed.length > 0;
@@ -1058,7 +1058,7 @@ function renderTopology(data, forceRows = false) {
     obstacles.push(rect);
   });
   // Never solve a collision by pushing a caption into another device's row.
-  if (crowded && !stacked) return renderTopology(data, true);
+  if (crowded && !stacked) return renderTopology(data, true, focusedId);
   svg.querySelector("defs").insertAdjacentHTML("beforeend",
     '<mask id="const-clearance" maskUnits="userSpaceOnUse" x="0" y="0" width="' + CONST_W +
     '" height="' + CONST_H + '"><rect width="100%" height="100%" fill="white"/>' + cutouts + "</mask>");
@@ -1093,7 +1093,7 @@ function renderTopology(data, forceRows = false) {
       }
       if (best && best.t === t && Math.abs(best.off) <= 18) break;
     }
-    if (!best) return renderTopology(data, true);
+    if (!best) return renderTopology(data, true, focusedId);
     placedPills.push(best.rc);
     const anchorX = a.x + dx * best.t, anchorY = a.y + dy * best.t;
     pillsSvg +=

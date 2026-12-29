@@ -18,6 +18,7 @@ The browser regressions run through `tests/test_mobile_e2e.py::test_mobile_live`
 | Screen suggested permission changes during a healthy capture | Enabling capture immediately rendered an unavailable state. Show loading until the first response. | `verify` |
 | Delivered text was too light | Glacier reused a bright accent for small text. Darken the transfer blue and check the composited contrast. | `checkTextContrast` |
 | Desktop recovery and action checks were missing on touch | Diverging runners and optional controls concealed gaps. Share scenarios and exercise the complete conditional command list. | `checkQuickActions`, `checkQuickDestinations`, `regressions.mjs` functions `verifyLinkedRefresh`, `verifyLiveCommand`, `verifyLiveRecovery` |
+| Map lost keyboard focus when long labels switched it to paired rows | The fallback render replaced the focused node and lost its ID. Pass the original focused ID to the fallback. | `checkMapFallbackFocus`, `checkMapFocusRedraw` |
 
 ## Lessons learned
 
