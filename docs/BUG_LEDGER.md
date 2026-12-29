@@ -12,12 +12,14 @@ See [Contributing](../CONTRIBUTING.md#pull-requests) for the entry format.
 - **Stale state.** Tie credentials to an origin and readings to a model or configuration. Label reused measurements and leave unknown values blank.
 - **Access boundaries.** Exercise every write in hosted demo, local demo and unauthenticated live mode. Reconcile the route list after parallel features land.
 - **Public examples.** Use synthetic fixtures. Scan screenshots, logs and PR text as well as tracked files. Check that links, setup commands and documentation agree on the port.
-- **Test discovery.** Confirm pytest collects the test and the browser runner calls the scenario. Exercise the production entry point even when a helper has its own tests.
+- **Test discovery.** Keep the required checks in both contributor guides in sync. Confirm pytest collects the test and the browser runner calls the scenario. Exercise the production entry point even when a helper has its own tests.
 - **Browser behavior.** Test focus after refresh, restricted browser APIs and screen-reader announcements. A happy-path response alone misses these failures.
 
 ## Fixed bugs
 
-Each row names a regression guard by file and function. Browser scenarios run through the end-to-end suite. The companion uses Swift Testing. The wheel smoke test runs through its script entry point.
+The ledger check validates row fields and resolves each file and function reference. It checks pytest collection and markers, follows browser calls from the test runner, and looks for Swift test declarations and the wheel smoke script's entry point.
+
+Reviewers must check whether the cited assertions would catch the reported failure. Some tests inspect source text only. For BUG-085, the smoke script checks the installed package. Run it outside the checkout to exercise the installation.
 
 | ID | Date | Symptom | Root cause | Fix | Regression test |
 |---|---|---|---|---|---|
@@ -94,11 +96,11 @@ Each row names a regression guard by file and function. Browser scenarios run th
 | BUG-071 | 2026-12-28 | A new local installation opened an access-denied dashboard. | The root route served the authenticated interface before the visitor had a Serve identity. | #12 | `tests/test_fresh_clone_loopback.py::test_direct_loopback_live_root_is_setup_guide` |
 | BUG-072 | 2026-12-28 | The printed Serve command did not open the advertised port. | The setup page and wizard omitted the HTTPS port argument. | #12 | `tests/test_fresh_clone_loopback.py::test_direct_loopback_live_root_is_setup_guide`, `tests/test_init_wizard.py::test_noninteractive_discovery`, `tests/test_init_wizard.py::test_interactive_values_round_trip` |
 | BUG-073 | 2026-12-28 | Loading the setup page could stall other requests. | The async route ran a blocking status lookup on the event loop. | #12 | `tests/test_bug_ledger.py::test_setup_lookup_runs_off_event_loop` |
-| BUG-074 | 2026-12-28 | Public QR fixtures exposed private network details. | The superseded test in #11 used real inventory values instead of synthetic data. | #12 | `tests/test_no_private_data.py::test_no_private_data` |
+| BUG-074 | 2026-12-28 | Public QR fixtures exposed private network details. | The test in #11 used real inventory values. That PR closed without merging, and #12 used synthetic fixtures. | #12 | `tests/test_no_private_data.py::test_no_private_data` |
 | BUG-075 | 2026-12-28 | Following the README could still expose a different port from the setup guide. | The Docker and manual examples omitted the HTTPS port after the wizard changed. | #13 | `tests/test_bug_ledger.py::test_readme_serve_ports_match` |
 | BUG-076 | 2026-12-28 | A quoted port or label followed by a comment could fail to load. | The parser recognized quotes only at the ends of the entire line. | #14 | `tests/test_audit_edge_cases.py::test_dotenv_quoted_values_with_trailing_comments` |
 | BUG-077 | 2026-12-28 | A comment ending with a matching quote became part of the setting. | Greedy matching extended the value to the last quote in the comment. | #14 | `tests/test_audit_edge_cases.py::test_dotenv_comment_ending_in_value_quote` |
-| BUG-078 | 2026-12-28 | A configuration test created a shared directory in the checkout. | Replacing the environment dropped the temporary file root while the working directory still pointed at the checkout. | #14 | `tests/test_audit_edge_cases.py::test_dotenv_comment_ending_in_value_quote`, `tests/test_bug_ledger.py::test_audit_environment_isolation` |
+| BUG-078 | 2026-12-28 | A configuration test created a shared directory in the checkout. | Replacing the environment dropped the temporary file root while the working directory still pointed at the checkout. | #14 | `tests/test_bug_ledger.py::test_audit_environment_isolation` |
 | BUG-079 | 2026-12-28 | Demo terminal paths disagreed between session creation, attachment and the working directory command. | The session metadata used different workspace roots from the sandbox. | #14 | `tests/test_terminal_and_screen.py::test_demo_session_paths_match_attach_and_pwd` |
 | BUG-080 | 2026-12-28 | Losing the connection during preview left a stale download link. | The handler cleared the link on HTTP errors only. A rejected fetch bypassed that branch. | #14 | `tests/e2e/regressions.mjs::verifyPreview` |
 | BUG-081 | 2026-12-28 | A disconnected clipboard send showed a generic browser error. | The send handler displayed the raw network exception without explaining how to recover. | #14 | `tests/e2e/regressions.mjs::verifyClipboard` |
@@ -111,6 +113,7 @@ Each row names a regression guard by file and function. Browser scenarios run th
 | BUG-088 | 2026-12-27 | The security policy directed users to an unreleased series. | The supported version still named 2.1.x when the package shipped as 1.0.x. | #5 | `tests/test_bug_ledger.py::test_security_policy_names_released_series` |
 | BUG-089 | 2026-12-28 | The ledger accepted fixtures and disabled Python tests. | It matched function names without checking pytest collection or skip markers. | #18 | `tests/test_bug_ledger.py::test_rejects_uncollected_and_disabled_guards` |
 | BUG-090 | 2026-12-28 | A browser regression could stop running while the ledger stayed green. | The check found the scenario declaration even after its caller was removed. | #18 | `tests/test_bug_ledger.py::test_rejects_uninvoked_scenario` |
+| BUG-092 | 2026-12-28 | Contributors could miss the privacy and browser checks. | The pull request instructions listed only the ledger test while the agent guide required both commands. | #18 | `tests/test_bug_ledger.py::test_ledger_check_commands` |
 
 ## Open bugs
 

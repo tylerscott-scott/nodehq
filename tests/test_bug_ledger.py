@@ -408,18 +408,30 @@ def test_security_policy_names_released_series() -> None:
     assert int(match[1]) == major and int(match[2]) <= minor
 
 
-def test_audit_environment_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_ledger_check_commands() -> None:
+    for guide in ("AGENTS.md", "CONTRIBUTING.md"):
+        instructions = (ROOT / guide).read_text()
+        if guide == "CONTRIBUTING.md":
+            instructions = instructions.partition("## Pull requests\n")[2].split("\n## ", 1)[0]
+        assert "`pytest -q tests/test_bug_ledger.py tests/test_no_private_data.py`" in instructions, guide
+        assert "`REQUIRE_E2E=1 ./scripts/test.sh`" in instructions, guide
+
+
+@pytest.mark.parametrize("quote", ['"', "'"])
+def test_audit_environment_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, quote: str) -> None:
     # Exercise the test itself from a disposable checkout, including its setup.
     checkout = tmp_path / "checkout"
     checkout.mkdir()
     monkeypatch.chdir(checkout)
     monkeypatch.setenv("ISOLATION_SENTINEL", "unchanged")
     original = os.environ
+    file_root = os.environ["FILE_BROWSER_ROOT"]
     audit = runpy.run_path(str(ROOT / "tests/test_audit_edge_cases.py"))
-    audit["test_dotenv_comment_ending_in_value_quote"](monkeypatch, tmp_path, '"')
+    audit["test_dotenv_comment_ending_in_value_quote"](monkeypatch, tmp_path, quote)
+    assert not list(checkout.iterdir())
     assert os.environ is original
     assert os.environ["ISOLATION_SENTINEL"] == "unchanged"
-    assert not list(checkout.iterdir())
+    assert os.environ["FILE_BROWSER_ROOT"] == file_root
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason="A quoted hash can start a comment inside a wizard value")
