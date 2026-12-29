@@ -32,7 +32,7 @@ class TerminalSession:
     name: str
     mode: str
     created_at: float
-    cwd: str = "~/workspace"
+    cwd: str = "/demo"
     windows: int = 1
     attached: bool = False
     history: list[str] = field(default_factory=list)
@@ -63,7 +63,7 @@ class TerminalManager:
                 name="local-ai",
                 mode="sandbox",
                 created_at=now - 3600,
-                cwd="~/workspace/models",
+                cwd="/demo/models",
                 windows=2,
                 history=[
                     "Local model sandbox ready. Type 'help' for available commands.",
@@ -73,7 +73,7 @@ class TerminalManager:
                 name="dev",
                 mode="sandbox",
                 created_at=now - 1420,
-                cwd="~/workspace/app",
+                cwd="/demo/app",
                 windows=1,
                 history=[
                     "[tmux: dev] Ready · type 'help', 'ls', 'llama-status', or 'uptime'",
@@ -164,7 +164,7 @@ class TerminalManager:
                 name=clean,
                 mode="sandbox",
                 created_at=time.time(),
-                cwd="~/workspace" if demo else os.getcwd(),
+                cwd="/demo" if demo else os.getcwd(),
                 history=[f"[tmux: {clean}] New sandbox session created. Type 'help' for commands."],
             )
         s = sessions[clean]

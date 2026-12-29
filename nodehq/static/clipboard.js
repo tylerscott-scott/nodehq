@@ -213,6 +213,7 @@ export function initClipboard({ state, apiFetch, apiUrl, showDeckToast: toast })
       await fetchClipboard();
     } catch (err) {
       if (editor.open) error.textContent = err.message;
+      else if (!suffix && err instanceof TypeError) toast("Couldn’t send the clip. Check the connection and try again.");
       else toast(err.message);
     } finally { button.disabled = false; }
   }
