@@ -22,7 +22,7 @@ DENIED_FILE_PATTERNS = ("*.pem", "*.key", "id_*", "*.db", "*.sqlite", "*.sqlite3
                         "*.p12", "*.pfx", "*.jks", "*.keystore",
                         "secrets.*", "*.env", "authorized_keys", "*.ppk", "*.kdbx", "*.ovpn",
                         "*.gpg", "*.tfstate", "*.tfstate.backup", "kubeconfig", "wallet.dat",
-                        "audit.jsonl") + tuple(
+                        "audit.jsonl", "devices.local.json") + tuple(
     f"*.{ext}-{suffix}" for ext in ("db", "sqlite", "sqlite3") for suffix in ("wal", "shm", "journal")
 )
 
@@ -38,6 +38,9 @@ def is_denied_path_segment(name: str) -> bool:
     if name.startswith("."):
         return True
     low = name.lower()
+    config = os.getenv("NODEHQ_DEVICES_FILE", "").strip()
+    if config and low == Path(config).name.lower():
+        return True
     return any(fnmatch.fnmatch(low, pat) for pat in DENIED_FILE_PATTERNS)
 
 

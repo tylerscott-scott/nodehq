@@ -31,6 +31,7 @@ from nodehq.services.clipboard import ClipNotFound, Kind
 from nodehq.services.files import list_directory, preview_file, open_shared_file
 from nodehq.services.fleet import get_fleet_status
 from nodehq.services.local_ai import LocalAITelemetryService
+from nodehq.services.remote_helper import HelperStats
 from nodehq.services.screen import capture_live_screen, get_screen_info, render_demo_snapshot_png
 from nodehq.services.terminal import TerminalManager
 from nodehq.services.transfers import TransferError, TransferStore
@@ -328,13 +329,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "read_only": cfg.hosted_demo}
 
     # --- Fleet & Constellation & WoL ---
+    helpers = HelperStats()
+
     @app.get("/api/fleet")
-    def api_fleet(demo: bool | None = Query(default=None)) -> dict[str, Any]:
-        return get_fleet_status(
+    async def api_fleet(demo: bool | None = Query(default=None)) -> dict[str, Any]:
+        fleet = await asyncio.to_thread(
+            get_fleet_status,
             demo=_is_demo(demo),
             windows_hostname=app.state.settings.windows_agent_hostname,
             wol_allowlist=cfg.wol_allowlist,
         )
+        if not _is_demo(demo):
+            helpers.attach(fleet["devices"])
+        return fleet
+
+    @app.get("/api/fleet/helpers")
+    async def api_helpers(demo: bool | None = Query(default=None)) -> dict[str, Any]:
+        return {} if _is_demo(demo) else await helpers.poll()
 
     @app.get("/api/fleet/topology")
     def api_fleet_topology(demo: bool | None = Query(default=None)) -> dict[str, Any]:

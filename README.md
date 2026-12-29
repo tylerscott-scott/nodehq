@@ -146,6 +146,42 @@ Uploads accept up to **256 MiB per file** and up to 4 MiB per chunk. Each share 
 
 Edit the wizard’s `devices.local.json`, or copy `devices.local.example.json` for manual setup, to customize names, icons, and the primary device group. Add a LAN device under `lan_devices` with a stable `id`, exact hostname matches (case-insensitive), and its MAC address to allow Wake-on-LAN for that device. You can also supply a device-ID-to-MAC map in `WOL_ALLOWLIST_JSON` or `WOL_DEVICES_JSON`. The server loads these targets at startup. Clients request a wake by ID. The server looks up the destination in its own allowlist. Replace the example’s documentation-only address and placeholder MAC with the device’s actual LAN settings. Keep the local device file private. [Example device file](devices.local.example.json)
 
+### Optional live stats from other devices
+
+Open **Connections → Live** to see CPU, GPU, RAM and main disk use on paired devices. Each helper serves one read-only HTTP endpoint, `GET /metrics`. It runs without admin rights, never runs commands and sends nothing on its own. Both demos use simulated data only.
+
+**On each monitored machine**, use Python 3.11+ in a dedicated virtual environment. From a clone of this repo the helper-only install is `python -m pip install --no-deps .`. The helper uses only the standard library. For a full dashboard install, `python -m pip install .` already includes the helper.
+
+On macOS or Linux, run the following from the repo directory. On Windows, create the environment with `py -3 -m venv .venv` and activate it in PowerShell with `.\.venv\Scripts\Activate.ps1`, then start at the install command.
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install --no-deps .
+nodehq-helper pair
+nodehq-helper serve --dry-run
+nodehq-helper serve
+```
+
+This starts on `127.0.0.1:8841` for a same-machine check. For a remote device, stop it with Ctrl+C and run `nodehq-helper serve --bind 100.64.10.12`, substituting that device’s Tailscale IP. Use `--port` on a busy port. Keep the helper running and allow only the dashboard host to reach it in your tailnet policy. HTTP relies on Tailscale for transport privacy. Avoid `--allow-public`, which permits unsafe binds that NodeHQ itself will refuse to poll.
+
+Only `pair` displays the token. It reuses the existing key or creates a private `nodehq/helper.key` under the user’s config directory (mode 0600 on POSIX). Alternatively set `NODEHQ_HELPER_TOKEN` to a unique random secret of 32–256 printable ASCII characters without spaces. Keep the token out of URLs, shell history and screenshots.
+
+**On the dashboard host**, add a top-level `helpers` object to the existing gitignored `devices.local.json`. Use the device ID or its exact Tailscale hostname, not a display alias. Replace the placeholder with the token from the matching machine and keep the file private, outside the shared folder. On macOS or Linux run `chmod 600 devices.local.json`.
+
+```json
+{
+  "helpers": {
+    "linux-box": {
+      "url": "http://100.64.10.12:8841",
+      "token": "<paste the pairing token here>"
+    }
+  }
+}
+```
+
+Refresh Connections, select **Live** and expand **Other Tailnet Nodes** if needed. The server polls every five seconds while the view is visible. Only loopback or numeric Tailscale addresses are accepted. Use brackets for IPv6. Redirects are refused. The browser receives readings without credentials. A dash means a metric is unavailable, for example when a driver exposes no GPU counter. **Stale** means the sample time differs by more than 30 seconds. **Helper offline** covers unreachable devices and failed authentication. Both keep the last good readings. Check the device clocks, bind address and token. To unpair, remove the entry, refresh Connections and stop the helper.
+
 ### Host and model telemetry
 
 Live host telemetry, including the Windows telemetry endpoint, samples the machine running NodeHQ. Install the optional `psutil` extra with `.venv/bin/python -m pip install '.[telemetry]'` for host metrics such as CPU, memory, and disk usage. A peer card shows a dash when a measurement is unavailable.
@@ -171,7 +207,7 @@ swift build -c release
 
 ## Roadmap (Coming in v1.2)
 
-1. An optional lightweight telemetry helper for live CPU, RAM, GPU, and disk readings from other Macs, Windows PCs, and Linux machines on your tailnet.
+1. [Optional live stats helper](#optional-live-stats-from-other-devices) for Macs, Windows PCs and Linux machines on your tailnet. Available from source.
 2. Real service controls and a live log viewer for Docker, systemd, and launchd.
 3. Offline, render, and disk push alerts (Add-to-Home-Screen phone PWA is already shipped in v1.0).
 

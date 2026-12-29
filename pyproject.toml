@@ -28,6 +28,7 @@ telemetry = ["psutil>=5.9.0"]
 
 [project.scripts]
 nodehq = "nodehq.__main__:main"
+nodehq-helper = "nodehq.helper.__main__:main"
 
 [project.urls]
 Repository = "https://github.com/tylerscott-scott/nodehq"

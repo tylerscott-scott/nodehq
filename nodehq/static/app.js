@@ -2,6 +2,7 @@ import { initClipboard } from "./clipboard.js";
 import { liveDeviceSlug, showDeviceQR } from "./qr.js";
 import { initTransfers } from "./transfers.js";
 import { Sha256 } from "./sha256.js";
+import { helperStats, watchHelpers } from "./helper-stats.js";
 
 const state = {
   activeTab: "connections",
@@ -318,12 +319,13 @@ function liveCard(d, starred) {
     '<div class="hw-spec">' + escapeHtml(d.role || d.os) + "</div></div>" +
     "</div>" +
     '<div class="hw-metrics">' +
+    (d.helper ? helperStats(d.helper) :
     '<div><span>CPU</span><strong>' + escapeHtml(m.cpu) + '</strong><i style="width:' + Math.min(100, m.cpuN) + '%"></i></div>' +
     '<div><span>RAM</span><strong>' + escapeHtml(m.ram) + '</strong><i style="width:' + Math.min(100, m.ramN) + '%"></i></div>' +
-    '<div><span>Storage</span><strong>' + escapeHtml(m.disk) + "</strong></div>" +
+    '<div><span>Storage</span><strong>' + escapeHtml(m.disk) + "</strong></div>") +
     (d.net_rx_mbps != null || d.net_tx_mbps != null
       ? '<div><span>Network (Mb/s)</span><strong>↓ ' + escapeHtml(String(m.down)) + " / ↑ " + escapeHtml(String(m.up)) + "</strong></div>" : "") +
-    '<div><span>Ping</span><strong>' + escapeHtml(m.ping) + "</strong></div>" +
+    (d.helper && d.latency_ms == null ? "" : '<div><span>Ping</span><strong>' + escapeHtml(m.ping) + "</strong></div>") +
     "</div>" +
     actionButtons(d) +
     "</article>"
@@ -432,6 +434,7 @@ function renderFleet(data) {
     html = '<p class="glass-card empty-state">' + escapeHtml(data.notice || "No devices found. Check Tailscale on this host.") + "</p>" + html;
   }
   grid.innerHTML = html;
+  watchHelpers(grid, data, fetchFleet);
   grid.querySelectorAll("[data-copy-ssh]").forEach((btn) => {
     btn.addEventListener("click", () => copySSH(findFleetDevice(btn.dataset.copySsh)));
   });

@@ -267,6 +267,13 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
                 "ram_used_gb": win_tel["memory_used_gb"],
                 "ram_total_gb": win_tel["memory_total_gb"],
                 "disk_percent": win_tel["disk_percent"],
+                "helper": {
+                    "state": "simulated",
+                    "cpu_pct": win_tel["cpu_percent"],
+                    "ram": {"used": round(win_tel["memory_used_gb"] * 2**30), "total": 32 * 2**30},
+                    "gpu_pct": round(34 + 7 * wave, 1),
+                    "disk": {"used": round(581.6 * 2**30), "total": 1000 * 2**30},
+                },
                 "top_processes": win_tel["top_processes"][:3],
                 "gpu_pct": None,
                 "services": ["Windows Agent", "Docker", "SSH"],
