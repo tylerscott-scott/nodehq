@@ -68,8 +68,11 @@ export async function verifyHistoryRefresh(browser, url) {
     await page.goto(url);
     await page.waitForSelector(".hw-card");
     await page.click('.view-switch-btn[data-view="live"]');
+    const host = page.locator('.hw-live[data-device-id="lab"]');
+    assert.equal(await host.locator(".helper-stats").count(), 0);
+    await host.locator('[data-counter="cpu"]').getByText("24%", {exact: true}).waitFor();
     await page.clock.install();
-    await page.click("[data-history]");
+    await host.locator("[data-history]").click();
     const plot = page.locator('[data-metric="cpu"] .history-plot');
     await plot.click();
     assert.equal(await page.locator('[data-metric="gpu"]').count(), 0);
@@ -78,9 +81,17 @@ export async function verifyHistoryRefresh(browser, url) {
     await plot.locator(".history-tip").waitFor({state: "hidden"});
     await page.clock.fastForward(10100);
     await page.waitForSelector('[data-metric="cpu"] [aria-valuemax="1"]', {timeout: 3000});
+    // A hovering stylus can leave without a press, focus change or blur.
+    const tip = plot.locator(".history-tip");
+    await plot.dispatchEvent("pointermove", {pointerType: "pen", clientX: 100});
+    await tip.waitFor();
+    await plot.dispatchEvent("pointerleave", {pointerType: "pen"});
+    await tip.waitFor({state: "hidden"});
+    await page.clock.fastForward(10100);
+    await page.waitForSelector('[data-metric="cpu"] [aria-valuemax="2"]', {timeout: 3000});
     await page.keyboard.press("Escape");
     await page.clock.fastForward(11000);
-    assert.equal(count, 2);
+    assert.equal(count, 3);
   } finally {
     await page.close();
   }

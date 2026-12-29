@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
+import stat
 import time
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable
@@ -195,9 +196,11 @@ class HelperStats:
     def __init__(self, shared_root: Path | None = None, static_root: Path | None = None,
                  *, history: MetricsHistory | None = None) -> None:
         self.history = history
+        self._history_ids: set[str] = set()
         self.public_roots = [root for root in (shared_root, static_root) if root is not None]
         self.names: dict[str, tuple[str, ...]] = {}
         self.targets: dict[str, Pair | None] = {}
+        self.suspended = False
         self.samples: dict[str, dict[str, Any]] = {}
         self.discovery_available = True
         self._config_lock = asyncio.Lock()
@@ -222,8 +225,7 @@ class HelperStats:
                     return True
         except TimeoutError:
             pass
-        # An inconclusive read affects this response only. It cannot unpair
-        # devices or authorize a poll, which always reads the config again.
+        self._apply(None)
         for device in devices:
             device.pop("helper", None)
         return False
@@ -246,7 +248,7 @@ class HelperStats:
             pass
         return {}, None
 
-    def _attach(self, devices: list[dict[str, Any]], entries: dict[str, Pair | None],
+    def _attach(self, devices: list[dict[str, Any]], entries: dict[str, Pair | None] | None,
                 discovery_available: bool) -> None:
         ids: dict[str, list[str]] = defaultdict(list)
         lan_ids: dict[str, list[str]] = defaultdict(list)
@@ -279,19 +281,30 @@ class HelperStats:
                 if key not in names:
                     current[key] = self.names[key]
         self.names = current
+        self._history_ids = {d["id"] for d in devices if d.get("history_available", True)}
         self._apply(entries)
         for device in devices:
-            if device["id"] in self.targets:
+            if not self.suspended and device["id"] in self.targets:
                 device["helper"] = self.snapshot(device["id"])
             else:
                 device.pop("helper", None)
 
     def _config(self) -> dict[str, Pair | None]:
+        def helpers(path: Path) -> dict[str, Any]:
+            data = read_devices(path)
+            if not isinstance(data.get("helpers", {}), dict):
+                raise OSError("Cannot read helper configuration")
+            return data.get("helpers", {})
+
         path = devices_path()
-        if self.public_roots and not path.is_file():
-            return {}
-        config = read_devices(path).get("helpers")
-        if not isinstance(config, dict) or not config:
+        if self.public_roots:
+            try:
+                if not stat.S_ISREG(path.stat().st_mode):
+                    raise OSError("Invalid helper configuration file")
+            except (FileNotFoundError, NotADirectoryError):
+                return {}
+        config = helpers(path)
+        if not config:
             return {}
         roots = [root.resolve() for root in self.public_roots]
         resolved = path.resolve()
@@ -299,9 +312,7 @@ class HelperStats:
             return {}
         # A slow root check may have outlived the preliminary pairing.
         if roots:
-            config = read_devices(resolved).get("helpers")
-            if not isinstance(config, dict) or not config:
-                return {}
+            config = helpers(resolved)
         # Card lookup is case-insensitive. Keep the original opaque ID for
         # authorization and never pick between colliding configuration keys.
         entries: dict[str, Pair | None] = {}
@@ -313,8 +324,7 @@ class HelperStats:
     async def _refresh(self) -> Generation | None:
         async with self._config_lock:
             entries, generation = await self._read()
-            if generation is not None:
-                self._apply(entries)
+            self._apply(entries if generation is not None else None)
             return generation
 
     async def _verify(self, remote: bool, connected: bool) -> Verification:
@@ -336,7 +346,16 @@ class HelperStats:
             return None, None, None
         return generation, initial, ownership
 
-    def _apply(self, entries: dict[str, Pair | None]) -> None:
+    def _apply(self, entries: dict[str, Pair | None] | None) -> None:
+        if entries is None:
+            # Suspend dispatch and reject in-flight results. Compare the next
+            # successful read against the last confirmed pairings, even after
+            # several timeouts or a file replacement during a read.
+            self.suspended = True
+            self.next_poll = 0
+            return
+
+        self.suspended = False
         targets = {}
         for device_id, keys in self.names.items():
             for key in keys:
@@ -351,7 +370,7 @@ class HelperStats:
         if targets != self.targets:
             if self.history is not None:
                 for key, pair in self.targets.items():
-                    if targets.get(key) != pair:
+                    if key not in targets or targets[key] != pair:
                         self.history.forget(key)
             # The public ID spans pending, offline and live samples. Never
             # derive it from the pairing token or address.
@@ -386,7 +405,7 @@ class HelperStats:
         ]))
         protocol.send(h11.EndOfMessage())
         generation, initial, before = await verify(remote, False)
-        if generation is None or self.targets.get(key) != pair:
+        if generation is None or self.suspended or self.targets.get(key) != pair:
             raise ValueError
         async with asyncio.timeout(TIMEOUT):
             if remote and (not self.discovery_available or initial is None or before is None
@@ -399,7 +418,7 @@ class HelperStats:
             )
             try:
                 current, _, after = await verify(remote, True)
-                if current != generation or self.targets.get(key) != pair:
+                if current != generation or self.suspended or self.targets.get(key) != pair:
                     raise ValueError
                 if remote:
                     if not self.discovery_available or before is None or after is None:
@@ -415,8 +434,7 @@ class HelperStats:
                 writer.close()
 
     async def _poll_once(self) -> None:
-        await self._refresh()
-        if not self.targets or time.monotonic() < self.next_poll:
+        if await self._refresh() is None or not self.targets or time.monotonic() < self.next_poll:
             return
 
         slots = asyncio.Semaphore(CONCURRENCY)
@@ -456,17 +474,17 @@ class HelperStats:
                 except (h11.ProtocolError, OSError, TimeoutError, ValueError, RecursionError):
                     sample = {**previous, "state": "offline"}
                 # A replacement pairing or discovery loss invalidates in-flight results.
-                if self.samples.get(key) is previous:
+                if not self.suspended and self.samples.get(key) is previous:
                     self.samples[key] = sample
-                    if (self.history is not None and sample["state"] == "live"
-                            and sample["timestamp"] != previous.get("timestamp")):
+                    if (self.history is not None and key in self._history_ids
+                            and sample["state"] == "live" and sample["timestamp"] != previous.get("timestamp")):
                         self.history.record(key, counter_point(sample))
 
         initial = self.targets
         async with asyncio.TaskGroup() as group:
             for key, pair in initial.items():
                 group.create_task(update(key, pair))
-        if initial == self.targets:
+        if not self.suspended and initial is self.targets:
             self.next_poll = time.monotonic() + 2
         await self._refresh()
 
@@ -479,6 +497,8 @@ class HelperStats:
         done, _ = await asyncio.wait({batch}, timeout=POLL_DEADLINE)
         if done:
             batch.result()
+        if self.suspended:
+            return {}
         return {key: self.snapshot(key) for key in self.targets}
 
     async def close(self) -> None:

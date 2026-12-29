@@ -68,10 +68,10 @@ function watchHost(card, signal) {
 }
 
 function bindHistory(grid, devices, mode, signal) {
-  for (const button of grid.querySelectorAll("[data-history]")) {
-    const card = button.closest("[data-device-id]");
+  for (const card of grid.querySelectorAll(".hw-live[data-device-id]")) {
     const device = devices.get(card.dataset.deviceId);
-    button.addEventListener("click", () => showHistory(device, mode === "demo", signal), {signal});
+    const button = card.querySelector("[data-history]");
+    button?.addEventListener("click", () => showHistory(device, mode === "demo", signal), {signal});
     if (mode === "live" && device.is_self && !device.helper) watchHost(card, signal);
   }
 }

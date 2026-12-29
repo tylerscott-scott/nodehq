@@ -47,9 +47,14 @@
   .helper-values .percent { grid-template-columns: 1fr; gap: 2px; min-height: 44px; }
 }
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
-  body .hw-card:has(.helper-stats) { background: var(--sheet-bg); backdrop-filter: none; }
+  body .hw-card:has(.helper-stats, [data-counter]) {
+    transition-property: border-color, transform;
+    background: var(--sheet-bg);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
   .helper-stats meter { --fill: currentColor; color: var(--text); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .hw-card:has(.helper-stats) { transition: none; transform: none; }
+  body .hw-card:has(.helper-stats, [data-counter]) { transition: none; transform: none; }
 }

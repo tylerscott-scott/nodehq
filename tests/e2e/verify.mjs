@@ -136,7 +136,7 @@ async function withServer(mode, check) {
   mkdirSync(shared);
   // Exercise the live API and storage without discovering the developer's devices.
   writeFileSync(path.join(work, "tailscale"), `#!/bin/sh
-echo '{"BackendState":"Running","Self":{"HostName":"lab","OS":"linux","Online":true},"Peer":{}}'
+echo '{"BackendState":"Running","Self":{"ID":"lab","HostName":"lab","OS":"linux","Online":true},"Peer":{}}'
 `, {mode: 0o755});
   // The launcher must discover settings in its working directory, as after init.
   writeFileSync(path.join(work, ".env"), 'NODEHQ_PORT="' + port + '" # temporary port\n');
@@ -195,10 +195,10 @@ async function verifyDemo(BASE_URL) {
   await page.waitForFunction(() => document.querySelectorAll(".hw-card").length === 6);
   const title = await page.title();
   assert.equal(await page.textContent("#mode-label"), "Demo");
-  assert.ok(await page.locator("#mode-dot.dot-amber").count());
-  assert.ok(await page.locator("#tailnet-dot.dot-amber").count());
+  assert.ok(await page.locator("#mode-dot.dot-info").count());
+  assert.ok(await page.locator("#tailnet-dot.dot-info").count());
   assert.ok(title.includes("NodeHQ"), `Expected NodeHQ title, got ${title}`);
-  assert.ok((await page.textContent("#fleet-grid")).includes("Alienware R7"));
+  assert.ok((await page.textContent("#fleet-grid")).includes("Alienware PC"));
   assert.ok((await page.textContent("#fleet-grid")).includes("Mac Studio"));
   assert.ok((await page.textContent("#fleet-grid")).includes("Workstation PC"));
   assert.ok((await page.textContent("#fleet-grid")).includes("iPhone 17 Pro"));

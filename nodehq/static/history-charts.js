@@ -102,7 +102,7 @@ function chart(key, points, summary, end, seconds, demo) {
   plot.addEventListener("pointermove", locate);
   plot.addEventListener("pointercancel", () => plot.blur());
   plot.addEventListener("pointerleave", event => {
-    if (event.pointerType === "mouse" && !plot.matches(":focus-visible")) {
+    if (event.pointerType !== "touch" && !plot.matches(":focus-visible")) {
       plot.blur();
       select(last, false);
     }

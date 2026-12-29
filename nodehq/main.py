@@ -408,10 +408,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             wol_allowlist=cfg.wol_allowlist,
         )
         if not _is_demo(demo):
-            for device in fleet["devices"]:
-                if device.get("is_self"):
-                    history.set_host_id(device["id"])
-                    break
+            host_id = next((device["id"] for device in fleet["devices"]
+                            if device.get("is_self") and device.get("history_available", True)), None)
+            history.set_host_id(host_id)
             available = fleet.get("tailnet") != "unavailable"
             if not await helpers.attach(fleet["devices"], discovery_available=available):
                 fleet["helpers_pending"] = True

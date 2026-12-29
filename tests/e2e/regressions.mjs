@@ -279,6 +279,28 @@ export async function verifyLive(browser, url, screenshot, checkWidth) {
   }
 }
 
+async function verifyOpaqueLiveCards(page) {
+  const session = await page.context().newCDPSession(page);
+  try {
+    await session.send("Emulation.setEmulatedMedia", {
+      features: [{name: "prefers-reduced-transparency", value: "reduce"}],
+    });
+    await page.waitForFunction(() => matchMedia("(prefers-reduced-transparency: reduce)").matches);
+    const cards = page.locator(".hw-live:has([data-history])");
+    assert.equal(await cards.count(), 2);
+    for (const card of await cards.all()) {
+      const styles = await card.evaluate(el => {
+        const css = getComputedStyle(el);
+        return [css.backgroundColor, css.backgroundImage, css.backdropFilter];
+      });
+      assert.deepEqual(styles, ["rgb(248, 251, 255)", "none", "none"]);
+    }
+  } finally {
+    await session.send("Emulation.setEmulatedMedia", {features: []});
+    await session.detach();
+  }
+}
+
 // Use a mixed fleet without exposing the browser to any pairing configuration.
 export async function verifyHelperCards(browser, url, screenshot, checkWidth) {
   for (const width of [1440, 390]) {
@@ -395,6 +417,7 @@ export async function verifyHelperCards(browser, url, screenshot, checkWidth) {
     await page.evaluate(() => window.releaseFleet());
     await page.waitForSelector('meter[aria-label="CPU usage"][value="43"]', {timeout: 2000});
     assert.equal(await page.textContent(".helper-note"), "Stale", "Fleet refresh reset the deadline");
+    await verifyOpaqueLiveCards(page);
     await page.close();
     console.log("Mixed cards, timed-out poll, recovery and delayed responses passed at " + width + "px.");
   }

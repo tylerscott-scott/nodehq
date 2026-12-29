@@ -10,4 +10,6 @@ Next, run the full gate with desktop and phone browser checks, wheel and fresh-c
 
 Added in-memory host and helper history, authenticated reads and a History sheet in Connections → Live. The series and summaries use percentage readings only. Demo series are simulated.
 
-Static review covered sampling, pairing changes, focus, and responsive layout rules. Python and JavaScript syntax checks passed. The Mac was reserved for editing and syntax checks, so runtime behavior and visual quality remain unverified. Next, run the Python suite and browser verification on Linux, including the new 390px and 1440px captures. The history integration now uses the socket verification and freshness tracking from `33952d7`.
+Rebased CC-390 onto `33952d7`. Accepted helper samples now feed history after socket verification. Failed configuration reads pause polling without clearing history. The host combines partial readings in five-second intervals, and the series evict by timestamp. Invalid or missing identities detach host history. The dashboard retains helper expiry tracking, dismisses pen hover, and applies opaque Live cards when requested. The palette and Alienware PC demo labels are consistent across views.
+
+Python, JavaScript and Swift syntax checks and `git diff --check` passed on the Mac. Runtime and visual verification remain pending. Next, run `REQUIRE_E2E=1 ./scripts/test.sh` on Linux and inspect the 390px and 1440px captures. The earlier CC-382 results above cover only the base.

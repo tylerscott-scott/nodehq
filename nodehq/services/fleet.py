@@ -8,6 +8,7 @@ import time
 from typing import Any
 
 from nodehq.devices import load_wol_allowlist, local_devices as _local_config
+from nodehq.services.metrics_history import valid_id
 from nodehq.services.tailscale import read_status
 from nodehq.services.windows_telemetry import get_windows_telemetry
 
@@ -173,6 +174,7 @@ def _apply_live_wol(devices: list[dict[str, Any]], allowlist: tuple[tuple[str, s
 def _lan_placeholder(lan: dict[str, Any], demo: bool = False) -> dict[str, Any]:
     return {
         "id": lan["id"],
+        "history_available": valid_id(lan["id"]),
         "name": lan["name"],
         "hostname": lan["hostname"],
         "ip": "—" if demo or not lan["lan_ip"] else lan["lan_ip"],
@@ -199,9 +201,9 @@ def _lan_placeholder(lan: dict[str, Any], demo: bool = False) -> dict[str, Any]:
 
 DEMO_LAN_DEVICE = {
     "id": "gaming-pc",
-    "name": "Alienware R7",
-    "hostname": "alienware-r7",
-    "match": ["alienware-r7", "gaming-pc"],
+    "name": "Alienware PC",
+    "hostname": "alienware-pc",
+    "match": ["alienware-pc", "gaming-pc"],
     "subtitle": "Studio LAN",
     "os": "Windows 11 · Local",
     "lan_ip": "",
@@ -442,6 +444,10 @@ def parse_tailscale_status(
             "is_self": is_self,
             "wol_eligible": False,
         }
+        # Keep cards usable without a stable ID, but never associate history
+        # with a display name or an ID that the history route cannot accept.
+        if not valid_id(node.get("ID")):
+            device["history_available"] = False
         if lan:
             device["lan_id"] = lan["id"]
             device["lan_device"] = True

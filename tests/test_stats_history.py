@@ -5,13 +5,14 @@ from dataclasses import replace
 import json
 import secrets
 import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from fastapi.testclient import TestClient
 import pytest
 
 from nodehq.main import create_app
-from nodehq.services import remote_helper, telemetry
+from nodehq.services import metrics_history, remote_helper, telemetry
 from nodehq.services.metrics_history import MAX_DEVICES, MAX_POINTS, MetricsHistory, Point
 
 NOW = 50_000
@@ -37,6 +38,45 @@ def test_ring_evicts_oldest_points_and_least_recently_sampled_device():
     assert history.read("a", now=NOW)["points"][-1]["cpu_percent"] == 10
     assert history.read("c", now=NOW)["points"]
     assert not MetricsHistory().read("a", now=NOW)["points"]
+
+
+@pytest.mark.parametrize("host", [False, True])
+def test_late_samples_evict_by_timestamp(host):
+    history = MetricsHistory(max_points=2)
+    if host:
+        history.set_host_id("box")
+    for ts in (100, 110, 90):
+        history.record(None if host else "box", point(ts))
+    assert [p["ts"] for p in history.read("box", now=110)["points"]] == [100, 110]
+
+
+def test_six_hours_of_overlapping_host_polls(monkeypatch):
+    history = MetricsHistory()
+    history.set_host_id("box")
+    start = NOW - 21600
+    monkeypatch.setattr(metrics_history, "time", SimpleNamespace(time=lambda: ts))
+    for tick in range(0, 21600 * 2, 5):  # Local AI polls every 2.5 seconds.
+        ts = start + tick / 2
+        history.record_host({"cpu_load_pct": 42, "unified_mem_pct": 33})
+    for ts in range(start, NOW, 10):
+        history.record(None, Point(ts, 12, None, 60, 0))
+    points = history.read("box", "6h", now=NOW)["points"]
+    assert len(points) == MAX_POINTS == 4320
+    assert points[0] == Point(start + 2.5, 42, 33, 60, 0)._asdict()
+    assert points[-1]["ts"] == NOW - 2.5
+    assert sum(p["disk_percent"] is not None for p in points) == 2160
+
+
+def test_host_bucket_keeps_latest_available_value_per_metric():
+    history = MetricsHistory()
+    history.record(None, Point(101, 10, 12, None, None))
+    history.set_host_id("box")
+    history.record(None, Point(104, 0, None, None, 25))
+    history.record(None, Point(103, 11, 14, 22, None))
+    history.record(None, Point(105, 13, None, None, None))
+    assert history.read("box", now=105)["points"] == [
+        Point(104, 0, 14, 22, 25)._asdict(), Point(105, 13, None, None, None)._asdict(),
+    ]
 
 
 @pytest.mark.parametrize("limits", [
@@ -66,7 +106,7 @@ def test_self_pairing_removal_and_host_identity_changes():
     history = MetricsHistory()
     history.record(None, point(NOW))
     history.set_host_id("self-1")
-    history.record("self-1", point(NOW))
+    history.record("self-1", point(NOW - 5))
     assert len(history.read("self-1", now=NOW)["points"]) == 2
     history.forget("self-1")
     assert not history.read("self-1", now=NOW)["points"]
@@ -74,6 +114,47 @@ def test_self_pairing_removal_and_host_identity_changes():
     history.set_host_id("self-2")
     assert not history.read("self-1", now=NOW)["points"]
     assert not history.read("self-2", now=NOW)["points"]
+
+
+@pytest.mark.parametrize("replacement", [None, "", "bad..id", "bad id", "a" * 129])
+def test_invalid_host_identity_clears_association(replacement):
+    history = MetricsHistory()
+    history.set_host_id("old")
+    history.record(None, point(NOW - 10))
+    history.set_host_id(replacement)
+    history.record(None, point(NOW - 5))
+    history.set_host_id("new")
+    history.record(None, point(NOW))
+    assert history.read("old", now=NOW)["points"] == []
+    assert history.read("new", now=NOW)["points"] == [point(NOW)._asdict()]
+
+
+@pytest.mark.parametrize("replacement", [{}, {"Self": {"ID": "bad..id"}}, {"Self": {"HostName": "old"}}])
+def test_fleet_identity_loss_detaches_live_host(client, monkeypatch, tmp_path, replacement):
+    monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(tmp_path / "absent.json"))
+    status = {"Self": {"ID": "old", "HostName": "old"}}
+    monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: status)
+    monkeypatch.setattr(telemetry.metrics, "collect", counters)
+    assert client.get("/api/fleet").is_success
+    assert client.get("/api/telemetry/host").is_success
+    assert client.get("/api/fleet/old/history").json()["points"]
+    status = replacement
+    devices = client.get("/api/fleet").json()["devices"]
+    assert all(not d["history_available"] for d in devices)
+    assert client.get("/api/telemetry/host").is_success
+    assert client.get("/api/fleet/old/history").json()["points"] == []
+
+
+def test_paired_hostname_cannot_substitute_for_missing_host_id(client, tmp_path, monkeypatch):
+    path = tmp_path / "devices.local.json"
+    pair = {"url": "http://127.0.0.1", "token": secrets.token_urlsafe(32)}
+    path.write_text(json.dumps({"helpers": {"box": pair}}))
+    monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(path))
+    monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: {"Self": {"HostName": "box"}})
+    monkeypatch.setattr(remote_helper.HelperStats, "_request", AsyncMock(return_value=counters()))
+    assert not client.get("/api/fleet").json()["devices"][0]["history_available"]
+    assert client.get("/api/fleet/helpers").json()["box"]["state"] == "live"
+    assert client.get("/api/fleet/box/history").json()["points"] == []
 
 
 @pytest.mark.parametrize(("window", "duration"), [("15m", 900), ("1h", 3600), ("6h", 21600)])
@@ -129,7 +210,11 @@ def test_live_host_sources_share_fleet_id_and_discard_metadata(client, monkeypat
     monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: {
         "Self": {"ID": "Node42", "HostName": "sample", "OS": "linux"},
     })
-    monkeypatch.setattr(telemetry.metrics, "collect", counters)
+    # Exercise three sources in distinct buckets, independent of wall-clock phase.
+    start = int(time.time()) - 20
+    clock = SimpleNamespace(time=lambda: start)
+    monkeypatch.setattr(metrics_history, "time", clock)
+    monkeypatch.setattr(telemetry.metrics, "collect", lambda: {**counters(), "timestamp": start + 10})
     monkeypatch.setattr("nodehq.main.get_windows_telemetry", lambda **kwargs: {
         "cpu_percent": 20, "memory_percent": 30, "disk_percent": 60, "top_processes": ["hidden"],
     })
@@ -138,7 +223,9 @@ def test_live_host_sources_share_fleet_id_and_discard_metadata(client, monkeypat
     }))
     assert client.get("/api/telemetry/windows").is_success
     assert client.get("/api/fleet").json()["devices"][0]["id"] == "node42"
+    clock.time = lambda: start + 5
     assert client.get("/api/local-ai").is_success
+    clock.time = lambda: start + 10
     native = client.get("/api/telemetry/host").json()
     assert native["disk_percent"] == 66.67
     response = client.get("/api/fleet/node42/history")
@@ -187,7 +274,8 @@ def test_helper_poll_records_once_and_removal_forgets_history(client, tmp_path, 
 
 
 @pytest.mark.anyio
-async def test_stale_failed_repeated_and_replaced_helper_results(monkeypatch):
+async def test_stale_failed_repeated_and_replaced_helper_results(monkeypatch, tmp_path):
+    monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(tmp_path / "absent.json"))
     history = MetricsHistory()
     helpers = remote_helper.HelperStats(history=history)
     pair = remote_helper.pairing({"url": "http://127.0.0.1", "token": secrets.token_urlsafe(32)})
@@ -215,6 +303,58 @@ async def test_stale_failed_repeated_and_replaced_helper_results(monkeypatch):
     helpers.next_poll = 0
     assert await helpers.poll() == {}
     assert history.read("peer")["points"] == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("recovery", ["unchanged", "removed", "rotated"])
+async def test_config_uncertainty_suspends_polling_without_forgetting(monkeypatch, tmp_path, recovery):
+    path = tmp_path / "devices.local.json"
+    monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(path))
+    pair = {"url": "http://127.0.0.1", "token": secrets.token_urlsafe(32)}
+    config = json.dumps({"helpers": {"peer": pair}})
+    path.write_text(config)
+    history = MetricsHistory()
+    helpers = remote_helper.HelperStats(history=history)
+    devices = [{"id": "peer", "hostname": "box"}]
+    sample = counters()
+    request = AsyncMock(return_value=sample)
+    monkeypatch.setattr(helpers, "_request", request)
+    await helpers.attach(devices)
+    assert (await helpers.poll())["peer"]["state"] == "live"
+    before = history.read("peer")["points"]
+    assert len(before) == 1
+
+    confirmed = helpers.targets.copy()
+    with monkeypatch.context() as patch:
+        patch.setattr(helpers, "_read", AsyncMock(side_effect=TimeoutError()))
+        await helpers.attach(devices)
+    assert "helper" not in devices[0] and helpers.suspended
+    assert helpers.targets == confirmed and set(confirmed) == {"peer"}
+    assert history.read("peer")["points"] == before
+    with monkeypatch.context() as patch:
+        patch.setattr(helpers, "_load", lambda: ({}, None))
+        assert await helpers.poll() == {}
+    path.write_text("{")
+    assert await helpers.poll() == {}
+    request.assert_awaited_once()
+    assert helpers.suspended and helpers.targets == confirmed
+    assert history.read("peer")["points"] == before
+
+    if recovery == "rotated":
+        pair["token"] = secrets.token_urlsafe(32)
+        config = json.dumps({"helpers": {"peer": pair}})
+    path.write_text("{}" if recovery == "removed" else config)
+    await helpers.attach(devices)
+    if recovery == "unchanged":
+        assert (await helpers.poll())["peer"]["state"] == "live"
+        assert request.await_count == 2
+        assert history.read("peer")["points"] == before
+    else:
+        assert history.read("peer")["points"] == []
+        if recovery == "rotated":
+            assert devices[0]["helper"] == {"state": "pending"}
+        else:
+            assert await helpers.poll() == {}
 
 
 @pytest.mark.parametrize("mode", ["server", "hosted", "query"])

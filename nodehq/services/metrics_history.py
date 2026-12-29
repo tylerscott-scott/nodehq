@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict, deque
+from bisect import bisect_left
+from collections import OrderedDict
 from math import fsum, sin
+from operator import attrgetter
 import re
 from threading import Lock
 import time
@@ -12,13 +14,14 @@ from typing import Any, NamedTuple
 from nodehq.helper.metrics import valid_value
 
 WINDOWS = {"15m": 900, "1h": 3600, "6h": 21600}
-MAX_POINTS = 4320  # Six hours at the Live view's five-second polling interval.
+HOST_INTERVAL = 5
+MAX_POINTS = WINDOWS["6h"] // HOST_INTERVAL
 MAX_DEVICES = 128
 DEVICE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 
 
-def valid_id(value: str) -> bool:
-    return bool(DEVICE_ID.fullmatch(value)) and ".." not in value
+def valid_id(value: object) -> bool:
+    return isinstance(value, str) and bool(DEVICE_ID.fullmatch(value)) and ".." not in value
 
 
 class Point(NamedTuple):
@@ -77,6 +80,41 @@ def _summary(points: list[Point]) -> dict[str, Any]:
     return summary
 
 
+def _bucket(ts: float) -> int:
+    return int(ts) // HOST_INTERVAL * HOST_INTERVAL
+
+
+class _Series:
+    """Keep timestamps sorted, even when concurrent requests finish out of order."""
+
+    def __init__(self, host: bool) -> None:
+        self.points: list[Point] = []
+        # Only host buckets combine sources. Track each metric independently
+        # so a late partial result cannot overwrite a newer value.
+        self._times: dict[float, list[float]] | None = {} if host else None
+
+    def add(self, point: Point, limit: int) -> None:
+        times = self._times
+        start = _bucket(point.ts) if times is not None else point.ts
+        index = bisect_left(self.points, start, key=attrgetter("ts"))
+        if times is not None:
+            if start in times:
+                previous = self.points[index]
+                values = list(previous[1:])
+                for i, value in enumerate(point[1:]):
+                    if value is not None and point.ts >= times[start][i]:
+                        values[i] = value
+                        times[start][i] = point.ts
+                self.points[index] = Point(max(previous.ts, point.ts), *values)
+                return
+            times[start] = [point.ts if v is not None else 0 for v in point[1:]]
+        self.points.insert(index, point)
+        if len(self.points) > limit:
+            oldest = self.points.pop(0)
+            if times is not None:
+                del times[_bucket(oldest.ts)]
+
+
 class MetricsHistory:
     def __init__(self, max_points: int = MAX_POINTS, max_devices: int = MAX_DEVICES) -> None:
         if not 1 <= max_points <= MAX_POINTS or not 1 <= max_devices <= MAX_DEVICES:
@@ -85,20 +123,22 @@ class MetricsHistory:
         self._max_devices = max_devices
         self._lock = Lock()
         # Hold early local readings under None until the fleet identifies this host.
-        self._rings: OrderedDict[str | None, deque[Point]] = OrderedDict()
+        self._rings: OrderedDict[str | None, _Series] = OrderedDict()
         self._host_id: str | None = None
+        self._awaiting_fleet = True
         self.demo_end = int(time.time() // 60) * 60
 
-    def set_host_id(self, device_id: str) -> None:
+    def set_host_id(self, device_id: str | None) -> None:
         if not valid_id(device_id):
-            return
+            device_id = None
         with self._lock:
-            if device_id == self._host_id:
+            if not self._awaiting_fleet and device_id == self._host_id:
                 return
             previous = self._rings.pop(self._host_id, None)
             self._rings.pop(device_id, None)
-            if self._host_id is None and previous:
+            if self._awaiting_fleet and device_id is not None and previous:
                 self._rings[device_id] = previous
+            self._awaiting_fleet = False
             self._host_id = device_id
 
     def forget(self, device_id: str) -> None:
@@ -112,11 +152,14 @@ class MetricsHistory:
             return
         with self._lock:
             key = self._host_id if device_id is None else device_id
+            if key is None and not self._awaiting_fleet:
+                # Never transfer readings from an unidentified host to a later fleet.
+                return
             if key not in self._rings:
                 if len(self._rings) >= self._max_devices:
                     self._rings.popitem(last=False)
-                self._rings[key] = deque(maxlen=self._max_points)
-            self._rings[key].append(point)
+                self._rings[key] = _Series(host=key == self._host_id)
+            self._rings[key].add(point, self._max_points)
             self._rings.move_to_end(key)
 
     def record_host(self, hardware: dict[str, Any]) -> None:
@@ -139,10 +182,9 @@ class MetricsHistory:
         else:
             end = time.time() if now is None else now
             with self._lock:
-                key = None if self._host_id is None and device_id == "host" and None in self._rings else device_id
-                snapshot = list(self._rings.get(key, ()))
-            # Concurrent polls and independent device clocks can finish out of order.
-            points = sorted((p for p in snapshot if end - seconds <= p.ts <= end),
-                            key=lambda p: p.ts)
+                key = None if self._awaiting_fleet and device_id == "host" and None in self._rings else device_id
+                series = self._rings.get(key)
+                snapshot = series.points.copy() if series else []
+            points = [p for p in snapshot if end - seconds <= p.ts <= end]
         return {"device_id": device_id, "window": window,
                 "points": [p._asdict() for p in points], "summary": _summary(points)}
