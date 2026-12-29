@@ -1,3 +1,4 @@
+import { remainingMs, startStatsRequest } from "./stats-request.js";
 import { showHealth } from "./hardware-health.js";
 
 // Live cards update in place so a poll never replaces focused actions or open menus.
@@ -62,10 +63,7 @@ function preserveLiveRows(grid, signal) {
   measure();
 }
 
-let sequence = 0;
-export function startStatsRequest() {
-  return {order: ++sequence, mono: performance.now(), wall: Date.now()};
-}
+export { startStatsRequest };
 
 // Both endpoints carry the same cached observations. Compare timestamps only
 // within one pairing, and count time in transit against both local clocks.
@@ -123,7 +121,7 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
     const {block, device} = card;
     if (device.helper.state === "live") {
       const deadline = observations.get(device.id);
-      const ms = Math.min(deadline.mono - performance.now(), deadline.wall - Date.now());
+      const ms = remainingMs(deadline);
       if (ms > 0) {
         card.expiry = setTimeout(() => showStatus(card), Math.ceil(ms));
       } else {

@@ -216,28 +216,30 @@ class LocalAITelemetryService:
         self._demo_history.clear()
         for i in range(28, 0, -1):
             ts = now - i * 1.5
-            point = self._simulate_point(ts, model)
+            point = self._simulate_point(ts, model, demo_hardware(ts))
             self._demo_history.append(point)
         self._demo_model_id = model["id"]
 
-    def _simulate_point(self, ts: float, model: dict[str, Any]) -> dict[str, Any]:
+    def _simulate_point(
+        self, ts: float, model: dict[str, Any], hardware: dict[str, Any],
+    ) -> dict[str, Any]:
         gen_tps = round(model["est_tps"] + 1.8 * math.sin(ts / 3.2) + 0.7 * math.cos(ts / 1.7), 1)
         prompt_tps = round(482.0 + 26.0 * math.sin(ts / 5.1) + 11.0 * math.cos(ts / 2.3), 1)
         ctx_used = int(11840 + 1850 * (0.5 + 0.5 * math.sin(ts / 9.0)))
-        gpu_pct = round(84.0 + 7.0 * math.sin(ts / 4.0), 1)
-        mem_used_gb = round(16.0 + 0.9 * math.sin(ts / 8.5), 1)
         draft_accept_pct = round(79.4 + 2.6 * math.sin(ts / 4.3), 1) if "Draft" in model["quant"] else None
         return {
             "ts": round(ts, 2),
             "gen_tps": gen_tps,
             "prompt_tps": prompt_tps,
             "ctx_used": ctx_used,
-            "gpu_pct": gpu_pct,
-            "mem_used_gb": mem_used_gb,
+            "gpu_pct": hardware["gpu_load_pct"],
+            "mem_used_gb": hardware["unified_mem_used_gb"],
             "draft_accept_pct": draft_accept_pct,
         }
 
-    def token_summary(self, mode: str, now: float) -> dict[str, Any]:
+    def token_summary(
+        self, mode: str, now: float, *, demo_delta: tuple[int, int] | None = None,
+    ) -> dict[str, Any]:
         store = self._demo_store if mode == "demo" else self.token_store
         if store is None:
             return {
@@ -252,10 +254,10 @@ class LocalAITelemetryService:
                 "output_usd_per_1m": self.cloud_output_usd_per_1m,
                 "samples_24h": 0,
             }
-        if mode == "demo":
-            store.ensure_demo_seed(now=now)
         return store.get_24h_summary(
             mode=mode,
+            simulate=mode == "demo",
+            demo_delta=demo_delta,
             input_usd_per_1m=self.cloud_input_usd_per_1m,
             output_usd_per_1m=self.cloud_output_usd_per_1m,
             now=now,
@@ -265,11 +267,12 @@ class LocalAITelemetryService:
         t = now if now is not None else time.time()
         model = model or DEMO_MODELS[0]
         self._ensure_demo_history(t, model)
-        point = self._simulate_point(t, model)
+        hardware = demo_hardware(t)
+        point = self._simulate_point(t, model, hardware)
+        delta = None
         if not self._demo_history or (t - self._demo_history[-1]["ts"]) >= 0.8:
             self._demo_history.append(point)
-            self._demo_store.ensure_demo_seed(now=t)
-            self._demo_store.record_delta("demo", 180, int(round(point["gen_tps"] * 1.5)), ts=t)
+            delta = (180, round(point["gen_tps"] * 1.5))
 
         ctx_total = model["ctx_total"]
         ctx_used = point["ctx_used"]
@@ -324,14 +327,14 @@ class LocalAITelemetryService:
                 "draft_accepted": draft_accepted,
                 "draft_total": draft_total,
             },
-            "token_usage_24h": self.token_summary("demo", t),
+            "token_usage_24h": self.token_summary("demo", t, demo_delta=delta),
             "slots": {
                 "active": 1,
                 "total": 2,
                 "queued": 0,
                 "items": slots,
             },
-            "hardware": demo_hardware(used=point["mem_used_gb"], gpu=point["gpu_pct"]),
+            "hardware": hardware,
             "history": list(self._demo_history),
         }
 

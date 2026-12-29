@@ -105,7 +105,10 @@ def test_assets_and_routes(client):
 
 def test_dashboard_and_charts_use_blue_or_neutral_colors():
     # Include both desktop and coarse pointer rules, and all chart themes.
-    for name in ("styles.css", "hardware-health.css", "helper-stats.css", "app.js"):
+    files = ["styles.css", "hardware-health.css", "helper-stats.css", "app.js"]
+    files.extend(path.relative_to(STATIC_DIR).as_posix() for path in STATIC_DIR.rglob("*.svg"))
+    assert "devices/ai-node.svg" in files
+    for name in files:
         source = (STATIC_DIR / name).read_text(encoding="utf-8")
         colors = [tuple(bytes.fromhex(rgb)) for rgb in re.findall(r"#([0-9a-f]{6})(?:[0-9a-f]{2})?\b", source, re.I)]
         colors.extend(tuple(map(int, match)) for match in

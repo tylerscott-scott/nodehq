@@ -3,7 +3,8 @@ import { liveDeviceSlug, showDeviceQR } from "./qr.js";
 import { initTransfers } from "./transfers.js";
 import { Sha256 } from "./sha256.js";
 import { helperStats, startStatsRequest, watchHelpers } from "./helper-stats.js";
-import { showHealth, watchHost } from "./hardware-health.js";
+import { requestHardware } from "./stats-request.js";
+import { createHostDisplay, watchHost } from "./hardware-health.js";
 
 const state = {
   activeTab: "connections",
@@ -714,17 +715,23 @@ function renderLocalAI(data) {
   const hw = data.hardware || {};
   qs("hw-host-label").textContent = hw.host || "Host telemetry";
   qs("hw-source-badge").textContent = hw.source === "demo" ? "Demo" : "Live";
-  showHealth(qs("hw-metrics"), hw, true);
 }
 
+let localHardware;
 async function fetchLocalAI() {
   if (state.localAIHidden || state.fetchingLocalAI) return;
   state.fetchingLocalAI = true;
+  localHardware ??= createHostDisplay(qs("hw-metrics"));
+  const started = startStatsRequest();
   try {
-    const res = await apiFetch(apiUrl("/api/local-ai"));
-    if (res.ok) renderLocalAI(await res.json());
-  } catch (e) { console.error(e); }
-  finally { state.fetchingLocalAI = false; }
+    const data = await requestHardware(signal => apiFetch(apiUrl("/api/local-ai"), {signal}), started);
+    renderLocalAI(data);
+    localHardware(data.hardware, started, data.mode === "demo");
+  } catch {
+    localHardware(null, started);
+  } finally {
+    state.fetchingLocalAI = false;
+  }
 }
 
 function revertModelSelects() {

@@ -215,9 +215,7 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
     t = now if now is not None else time.time()
     wave = math.sin(t / 7.0)
     wave2 = math.cos(t / 11.0)
-    hardware = demo_hardware(
-        cpu=round(34.0 + 6.0 * wave, 1), used=round(16.0 + 1.1 * wave2, 1), gpu=round(78.0 + 7.5 * wave, 1),
-    )
+    hardware = demo_hardware(t)
     win_tel = get_windows_telemetry(demo=True, hostname=windows_hostname)
     gen_tps = round(40.2 + 1.4 * wave, 1)
     ram_free = round(win_tel["memory_total_gb"] - win_tel["memory_used_gb"], 1) if (win_tel["memory_total_gb"] and win_tel["memory_used_gb"]) else 19.4

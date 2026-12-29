@@ -119,3 +119,55 @@ def test_demo_accounting_never_writes_live_database(client: TestClient) -> None:
     assert live._conn.total_changes == changes
     assert live.get_24h_summary("demo")["samples_24h"] == 0
     assert live.get_24h_summary("live")["total_tokens_24h"] == 12
+
+
+def test_demo_window_prunes_on_snapshots_and_summary_reads():
+    from nodehq.services.local_ai import LocalAITelemetryService
+    from nodehq.services.token_store import WINDOW_24H_SECONDS
+
+    service = LocalAITelemetryService("")
+    store = service._demo_store
+    now = 1_700_000_000.0
+    cutoff = now - WINDOW_24H_SECONDS
+    store.record_delta("demo", 1, 1, ts=cutoff - 1)
+    store.record_delta("demo", 3, 4, ts=cutoff)
+    store.record_delta("live", 5, 6, ts=cutoff - 1)
+    snapshot = service.get_demo_snapshot(now=now)
+    assert snapshot["token_usage_24h"]["samples_24h"] == 2
+    assert service.token_summary("demo", now) == snapshot["token_usage_24h"]
+    events = "SELECT mode, ts FROM token_events ORDER BY id"
+    assert store._conn.execute(events).fetchall() == [("demo", cutoff), ("live", cutoff - 1), ("demo", now)]
+    pruned = service.token_summary("demo", now + 1)
+    assert pruned["samples_24h"] == 1
+    assert pruned["total_tokens_24h"] == snapshot["token_usage_24h"]["total_tokens_24h"] - 7
+    assert store._conn.execute(events).fetchall() == [("live", cutoff - 1), ("demo", now)]
+    later = now + WINDOW_24H_SECONDS + 1
+    seeded = service.token_summary("demo", later)
+    assert seeded["samples_24h"] == 12
+    assert seeded == service.token_summary("demo", later)
+    assert not store._conn.in_transaction
+
+
+def test_demo_polls_do_not_rescan_events():
+    from nodehq.services.local_ai import LocalAITelemetryService
+
+    service = LocalAITelemetryService("")
+    store = service._demo_store
+    for ts in range(2000):
+        store.record_delta("demo", 2, 1, ts=ts)
+    # Limit SQLite VM work to a small indexed lookup. Recounting or summing
+    # the entire table will interrupt the query even for this modest window.
+    store._conn.set_progress_handler(lambda: 1, 1000)
+    try:
+        summary = service.token_summary("demo", 2001)
+    finally:
+        store._conn.set_progress_handler(None, 0)
+    assert summary["samples_24h"] == 2000
+    assert summary["total_tokens_24h"] == 6000
+
+
+def test_demo_simulation_refuses_persistent_storage(tmp_path):
+    store = TokenUsageStore(tmp_path / "usage.db")
+    with pytest.raises(ValueError, match="in-memory"):
+        store.get_24h_summary("demo", simulate=True, demo_delta=(3, 4))
+    assert store.get_24h_summary("demo")["samples_24h"] == 0

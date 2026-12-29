@@ -415,7 +415,7 @@ async function verifyHostExpiry(page) {
       if (polls === 2) return new Response(null, {status: 503});
       if (polls === 3) return new Promise((resolve, reject) =>
         options.signal.addEventListener("abort", () => reject(options.signal.reason), {once: true}));
-      return Response.json({source: "live", smart_status: "healthy", fresh_ms: polls === 1 ? 30000 : 2000});
+      return Response.json({source: "live", generation: Number.MAX_SAFE_INTEGER - 10 + polls, smart_status: "healthy", fresh_ms: polls === 1 ? 30000 : 2000});
     };
   });
   await view("live");
@@ -430,4 +430,53 @@ async function verifyHostExpiry(page) {
   await visibleText(page, host, /Healthy/);
   await page.clock.fastForward(2100);
   await visibleText(page, host, /Host readings unavailable/);
+}
+
+// Exercise the real Local AI poller, including recovery after an ignored abort.
+export async function verifyLocalHardware(browser, url) {
+  const page = await browser.newPage();
+  await page.clock.install();
+  await page.addInitScript(() => {
+    const fetch = window.fetch;
+    window.scenario = "healthy";
+    let generation = 0;
+    window.fetch = async (path, options) => {
+      if (!String(path).startsWith("/api/local-ai?")) return fetch(path, options);
+      if (window.scenario === "failed") return new Response(null, {status: 502});
+      if (window.scenario === "stalled") {
+        window.stalledSignal = options.signal;
+        return {ok: true, json: () => new Promise(() => {})};
+      }
+      return Response.json({
+        mode: "live", configured: true, reachable: true, model: {name: "Lab model"},
+        hardware: {source: "live", generation: ++generation, smart_status: "healthy",
+          fresh_ms: window.scenario === "short" ? 1000 : 30000},
+      });
+    };
+  });
+  await page.goto(url);
+  await page.click("#tab-btn-local-ai");
+  const healthy = () => visibleText(page, "#hw-metrics", /Healthy/);
+  const unavailable = () => visibleText(page, "#hw-metrics", /Host readings unavailable/);
+  const poll = async scenario => {
+    await page.evaluate(value => { window.scenario = value; }, scenario);
+    await page.clock.fastForward(2600);
+  };
+  await healthy();
+  await poll("failed");
+  await unavailable();
+  await poll("short");
+  await healthy();
+  await page.clock.fastForward(1100);
+  await unavailable();
+  await poll("healthy");
+  await healthy();
+  await poll("stalled");
+  await page.waitForFunction(() => !!window.stalledSignal);
+  await page.clock.fastForward(3100);
+  await unavailable();
+  assert.ok(await page.evaluate(() => window.stalledSignal.aborted));
+  await poll("healthy");
+  await healthy();
+  await page.close();
 }

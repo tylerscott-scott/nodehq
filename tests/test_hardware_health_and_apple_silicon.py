@@ -3,6 +3,7 @@
 from dataclasses import replace
 from io import BytesIO
 import json
+import os
 import secrets
 import subprocess
 import sys
@@ -187,7 +188,35 @@ def test_diskutil(label, expected):
 
 def test_diskutil_multiple_no_raw_identifier():
     data = smart.parse_diskutil("SMART Status: Verified\nDevice Identifier: hidden\nSMART Status: Failing")
-    assert data == {"smart_status": "failing", "smart_warnings": ["Disk 2 failing"]}
+    assert data == {"smart_status": "failing", "smart_warnings": ["Unidentified disk failing"]}
+
+
+def test_diskutil_partition_mapping():
+    records = """
+    Device Identifier: disk7
+    SMART Status: Verified
+    Device Identifier: disk7s1
+    Part of Whole: disk7
+    SMART Status: Failing
+    Device Identifier: disk7s2
+    S.M.A.R.T. Status: Warning
+    Part of Whole: disk7
+    Device Identifier: disk7s3
+    Part of Whole: disk7
+    SMART Status: Failing
+    Device Identifier: disk8s1
+    SMART Status: Warning
+    Part of Whole: disk8
+    """
+    assert smart.parse_diskutil(records) == {
+        "smart_status": "failing", "smart_warnings": ["disk7 failing", "disk8 warning"],
+    }
+    for mapping in ("", "Part of Whole: private", "Part of Whole: disk9s1"):
+        for state in ("warning", "failing"):
+            raw = f"Device Identifier: disk7s1\n{mapping}\nSMART Status: {state}"
+            data = smart.parse_diskutil(raw)
+            assert data == {"smart_status": state, "smart_warnings": [f"Unidentified disk {state}"]}
+            readings.validate_health(readings.empty_health() | data)
 
 
 @pytest.mark.parametrize("value,state", [(True, "healthy"), (False, "failing"), (1, "unknown"), ("false", "unknown")])
@@ -312,18 +341,47 @@ def test_diagnostic_stalled_pipe_uses_same_deadline(monkeypatch):
         stopped.set()
 
 
-def test_smart_cache_including_errors(monkeypatch):
-    clock = SimpleNamespace(monotonic=Mock(return_value=100))
+def test_inherited_stdout_blocks_replacement_until_eof(monkeypatch):
+    monkeypatch.setattr(commands, "os", SimpleNamespace(name="posix", path=os.path))
+    monkeypatch.setattr(commands.shutil, "which", Mock(return_value="/usr/bin/sysctl"))
+    read_fd, write_fd = os.pipe()
+    descendant = os.dup(write_fd)
+    stream = os.fdopen(read_fd, "rb", buffering=0)
+    child = Mock(stdout=stream, returncode=None)
+    child.kill.side_effect = lambda: os.close(write_fd)
+    launch = Mock(return_value=child)
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    try:
+        assert commands.diagnostic("chip", timeout=0.2) == ""
+        child.kill.assert_called_once()
+        child.wait.assert_called_once()
+        for _ in range(5):
+            assert commands.diagnostic("chip") == ""
+        launch.assert_called_once()
+    finally:
+        os.close(descendant)
+    slot = commands._reader_slots["chip"]
+    assert slot.acquire(timeout=2)
+    slot.release()
+    assert stream.closed
+    launch.return_value = Mock(stdout=BytesIO(b"recovered"), returncode=0)
+    assert commands.diagnostic("chip") == "recovered"
+
+
+@pytest.mark.parametrize("elapsed", ["monotonic", "time"])
+def test_smart_cache_including_errors(monkeypatch, elapsed):
+    clock = SimpleNamespace(monotonic=Mock(return_value=100), time=Mock(return_value=100))
     monkeypatch.setattr(smart, "time", clock)
     monkeypatch.setattr(smart, "_expires", 0)
+    monkeypatch.setattr(smart, "_wall_expires", 0)
     monkeypatch.setattr(smart, "_cached", {})
     probe = Mock(side_effect=[smart.parse_diskutil("SMART Status: Failing"), OSError("private")])
     monkeypatch.setattr(smart, "_probe", probe)
     smart.collect_smart()["smart_warnings"].clear()
-    clock.monotonic.return_value = 699
-    assert smart.collect_smart()["smart_warnings"] == ["Disk 1 failing"]
+    getattr(clock, elapsed).return_value = 699
+    assert smart.collect_smart()["smart_warnings"] == ["Unidentified disk failing"]
     probe.assert_called_once()
-    clock.monotonic.return_value = 700
+    getattr(clock, elapsed).return_value = 700
     assert smart.collect_smart() == {"smart_status": "unknown", "smart_warnings": []}
     assert smart.collect_smart()["smart_status"] == "unknown"
     assert probe.call_count == 2
@@ -419,8 +477,10 @@ def test_fleet_does_not_wait_for_host(client, monkeypatch):
         probe.assert_called_once()
     finally:
         release.set()
-    assert client.get("/api/telemetry/host").json()["smart_status"] == "healthy"
-    assert client.get("/api/fleet").json()["hardware"]["smart_status"] == "healthy"
+    direct = client.get("/api/telemetry/host").json()
+    fleet = client.get("/api/fleet").json()["hardware"]
+    assert fleet["smart_status"] == direct["smart_status"] == "healthy"
+    assert 0 < fleet["generation"] == direct["generation"] < 2**53
 
 
 @pytest.mark.parametrize("forced", [True, False])
@@ -462,18 +522,56 @@ def test_host_endpoint_requires_auth(settings, monkeypatch):
     forbidden.assert_not_called()
 
 
-def test_cached_host_freshness_runs_down(monkeypatch):
-    clock = SimpleNamespace(monotonic=Mock(return_value=100))
+@pytest.mark.parametrize("elapsed", ["monotonic", "time"])
+def test_cached_host_freshness_runs_down(monkeypatch, elapsed):
+    clock = SimpleNamespace(monotonic=Mock(return_value=100), time=Mock(return_value=100))
     monkeypatch.setattr(telemetry, "time", clock)
     readings = telemetry.HostReadings()
-    readings._updated = 100
+    readings._updated = readings._wall_updated = 100
     readings._sample = {"source": "live", "smart_status": "healthy"}
     readings._pending = threading.Event()  # A refresh is still running.
     first = readings.snapshot()
     assert first["fresh_ms"] == 30000
-    clock.monotonic.return_value = 129.5
+    getattr(clock, elapsed).return_value = 129.5
     assert readings.snapshot()["fresh_ms"] == 500
     assert first["fresh_ms"] == 30000 and "fresh_ms" not in readings._sample
-    clock.monotonic.return_value = 130
+    getattr(clock, elapsed).return_value = 130
     expired = readings.snapshot()
     assert expired["pending"] and expired["smart_status"] == "unknown"
+
+
+def test_host_generation_survives_clock_correction(monkeypatch):
+    clock = SimpleNamespace(monotonic=Mock(return_value=10), time=Mock(return_value=100))
+    monkeypatch.setattr(telemetry, "time", clock)
+    probe = Mock(side_effect=[{"smart_status": "healthy"}, {"smart_status": "failing"}])
+    monkeypatch.setattr(telemetry, "collect_host_telemetry", probe)
+    cache = telemetry.HostReadings()
+    first = cache.snapshot(wait=True)
+    assert cache.snapshot()["generation"] == first["generation"]
+    clock.time.return_value -= 80
+    clock.monotonic.return_value += 3
+    second = cache.snapshot(wait=True)
+    assert second["generation"] > first["generation"]
+    assert second["smart_status"] == "failing"
+
+
+def test_demo_routes_share_hardware_sample(client, monkeypatch):
+    from nodehq.services import fleet, local_ai
+
+    clock = SimpleNamespace(time=Mock())
+    for module in (fleet, local_ai, telemetry):
+        monkeypatch.setattr(module, "time", clock)
+    samples = []
+    for tick in (100, 110):
+        clock.time.return_value = tick
+        devices = client.get("/api/fleet?demo=1").json()
+        clock.time.return_value += 0.5
+        host = client.get("/api/telemetry/host?demo=1").json()
+        ai = client.get("/api/local-ai?demo=1").json()
+        assert devices["hardware"] == host == ai["hardware"]
+        card = next(d for d in devices["devices"] if d.get("is_self"))
+        assert card["cpu_pct"] == host["cpu_load_pct"]
+        assert card["gpu_pct"] == host["gpu_load_pct"] == ai["history"][-1]["gpu_pct"]
+        assert card["ram_used_gb"] == host["unified_mem_used_gb"] == ai["history"][-1]["mem_used_gb"]
+        samples.append(host["cpu_load_pct"])
+    assert samples[0] != samples[1]

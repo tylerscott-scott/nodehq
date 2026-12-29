@@ -16,11 +16,12 @@ from nodehq.hardware_commands import DISK_NAME, diagnostic
 TTL = 600
 BLOCK = Path("/sys/block")
 WARNING = re.compile(
-    r"Unidentified disk failing|"
+    r"Unidentified disk (?:warning|failing)|"
     rf"(?:Disk [1-9][0-9]?|disk[0-9]{{1,3}}|{DISK_NAME.pattern}) (?:warning|failing|offline|blocked)"
 )
 _lock = threading.Lock()
 _expires = 0.0
+_wall_expires = 0.0
 _cached: dict[str, Any] = {}
 
 
@@ -36,18 +37,26 @@ def _summary(rows: list[tuple[str, str]]) -> dict[str, Any]:
 
 
 def parse_diskutil(text: str) -> dict[str, Any]:
-    rows = []
-    name = None
-    for line in text.splitlines():
-        key, _, value = line.strip().partition(":")
-        value = value.strip()
-        if key == "Device Identifier":
-            name = value if re.fullmatch(r"disk[0-9]{1,3}", value) else None
-        elif key in ("SMART Status", "S.M.A.R.T. Status"):
-            state = {"verified": "healthy", "failing": "failing", "warning": "warning"}.get(value.lower())
-            if state:
-                rows.append((name or f"Disk {min(len(rows) + 1, 99)}", state))
-    return _summary(rows)
+    # A partition may repeat the whole disk's SMART status. Resolve each
+    # record independently, regardless of the order of its fields.
+    disks: dict[str, str] = {}
+    states = {"verified": "healthy", "warning": "warning", "failing": "failing"}
+    severity = {"healthy": 1, "warning": 2, "failing": 3}
+    for record in re.split(r"(?m)(?=^[ \t]*Device Identifier:)", text):
+        fields = {}
+        for line in record.splitlines():
+            key, _, value = line.strip().partition(":")
+            fields[key] = value.strip()
+        identifier = fields.get("Device Identifier", "")
+        if not re.fullmatch(r"disk[0-9]{1,3}", identifier):
+            identifier = fields.get("Part of Whole", "")
+        if not re.fullmatch(r"disk[0-9]{1,3}", identifier):
+            identifier = "Unidentified disk"
+        for key in ("SMART Status", "S.M.A.R.T. Status"):
+            state = states.get(fields.get(key, "").lower())
+            if state and severity[state] > severity.get(disks.get(identifier, ""), 0):
+                disks[identifier] = state
+    return _summary(list(disks.items()))
 
 
 def parse_smartctl(text: str) -> str:
@@ -100,16 +109,19 @@ def _probe() -> dict[str, Any]:
 
 def collect_smart() -> dict[str, Any]:
     """Only the single SMART worker probes. Cache unavailable results too."""
-    global _cached, _expires
+    global _cached, _expires, _wall_expires
     if not _lock.acquire(blocking=False):
         return _summary([])
     try:
-        if time.monotonic() >= _expires:
+        mono, wall = time.monotonic(), time.time()
+        if mono >= _expires or wall >= _wall_expires:
             try:
                 _cached = _probe()
             except (OSError, ValueError):
                 _cached = _summary([])
-            _expires = time.monotonic() + TTL
+            _expires, _wall_expires = mono + TTL, wall + TTL
+            if time.monotonic() >= _expires or time.time() >= _wall_expires:
+                return _summary([])
         return {**_cached, "smart_warnings": list(_cached["smart_warnings"])}
     finally:
         _lock.release()

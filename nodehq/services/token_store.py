@@ -50,6 +50,25 @@ class TokenUsageStore:
                 );
                 """
             )
+            if self._is_memory:
+                # Maintain the rolling demo totals in the same transaction as
+                # inserts and pruning. Polling never scans a day of events.
+                self._conn.executescript(
+                    """
+                    CREATE TABLE demo_totals (prompt INTEGER, gen INTEGER, samples INTEGER);
+                    INSERT INTO demo_totals VALUES (0, 0, 0);
+                    CREATE TRIGGER demo_insert AFTER INSERT ON token_events WHEN NEW.mode = 'demo'
+                    BEGIN
+                        UPDATE demo_totals SET prompt = prompt + NEW.prompt_delta,
+                            gen = gen + NEW.gen_delta, samples = samples + 1;
+                    END;
+                    CREATE TRIGGER demo_delete AFTER DELETE ON token_events WHEN OLD.mode = 'demo'
+                    BEGIN
+                        UPDATE demo_totals SET prompt = prompt - OLD.prompt_delta,
+                            gen = gen - OLD.gen_delta, samples = samples - 1;
+                    END;
+                    """
+                )
             self._conn.commit()
 
     def record_delta(self, mode: str, prompt_delta: int, gen_delta: int, ts: float | None = None) -> None:
@@ -124,35 +143,46 @@ class TokenUsageStore:
         return deltas["prompt"], deltas["gen"]
 
     def ensure_demo_seed(self, now: float | None = None) -> None:
-        """Seed realistic 24h demo token usage strictly under mode='demo'."""
-        t = now if now is not None else time.time()
-        with self._lock:
-            count = self._conn.execute(
-                "SELECT COUNT(*) FROM token_events WHERE mode = 'demo'"
-            ).fetchone()[0]
-            if count > 0:
-                return
-            # 12 realistic coding/review sessions over the past 20 hours (~1.42M prompt, ~368k gen)
-            samples = [
-                (19.5, 118000, 29400),
-                (17.2, 94000, 24100),
-                (15.0, 142000, 38200),
-                (12.8, 112000, 28900),
-                (10.5, 126000, 31500),
-                (8.4, 154000, 41200),
-                (6.2, 138000, 35600),
-                (4.5, 121000, 30800),
-                (3.0, 115000, 29500),
-                (1.8, 148000, 38400),
-                (0.7, 92000, 23200),
-                (0.15, 64000, 17400),
-            ]
-            for hours_ago, p_tok, g_tok in samples:
+        self._demo_window(now if now is not None else time.time(), None)
+
+    def _demo_window(self, t: float, delta: tuple[int, int] | None) -> tuple[int, int, int]:
+        """Maintain the demo window and append a simulated event in one transaction."""
+        if not self._is_memory:
+            raise ValueError("Simulated usage requires an in-memory store")
+        with self._lock, self._conn:
+            self._conn.execute(
+                "DELETE FROM token_events WHERE mode = 'demo' AND ts < ?", (t - WINDOW_24H_SECONDS,),
+            )
+            if self._conn.execute("SELECT samples FROM demo_totals").fetchone()[0] == 0:
+                self._seed_demo(t)
+            if delta is not None:
                 self._conn.execute(
                     "INSERT INTO token_events (mode, ts, prompt_delta, gen_delta) VALUES ('demo', ?, ?, ?)",
-                    (t - hours_ago * 3600.0, p_tok, g_tok),
+                    (t, *delta),
                 )
-            self._conn.commit()
+            return self._conn.execute("SELECT prompt, gen, samples FROM demo_totals").fetchone()
+
+    def _seed_demo(self, t: float) -> None:
+        # 12 realistic coding/review sessions over the past 20 hours (~1.42M prompt, ~368k gen)
+        samples = [
+            (19.5, 118000, 29400),
+            (17.2, 94000, 24100),
+            (15.0, 142000, 38200),
+            (12.8, 112000, 28900),
+            (10.5, 126000, 31500),
+            (8.4, 154000, 41200),
+            (6.2, 138000, 35600),
+            (4.5, 121000, 30800),
+            (3.0, 115000, 29500),
+            (1.8, 148000, 38400),
+            (0.7, 92000, 23200),
+            (0.15, 64000, 17400),
+        ]
+        for hours_ago, p_tok, g_tok in samples:
+            self._conn.execute(
+                "INSERT INTO token_events (mode, ts, prompt_delta, gen_delta) VALUES ('demo', ?, ?, ?)",
+                (t - hours_ago * 3600.0, p_tok, g_tok),
+            )
 
     def get_24h_summary(
         self,
@@ -160,21 +190,29 @@ class TokenUsageStore:
         input_usd_per_1m: float = 3.0,
         output_usd_per_1m: float = 15.0,
         now: float | None = None,
+        *,
+        simulate: bool = False,
+        demo_delta: tuple[int, int] | None = None,
     ) -> dict[str, Any]:
         t = now if now is not None else time.time()
         cutoff = t - WINDOW_24H_SECONDS
-        with self._lock:
-            row = self._conn.execute(
-                """
-                SELECT
-                    COALESCE(SUM(prompt_delta), 0),
-                    COALESCE(SUM(gen_delta), 0),
-                    COUNT(*)
-                FROM token_events
-                WHERE mode = ? AND ts >= ?
-                """,
-                (mode, cutoff),
-            ).fetchone()
+        if simulate:
+            if mode != "demo":
+                raise ValueError("Simulation requires demo mode")
+            row = self._demo_window(t, demo_delta)
+        else:
+            with self._lock:
+                row = self._conn.execute(
+                    """
+                    SELECT
+                        COALESCE(SUM(prompt_delta), 0),
+                        COALESCE(SUM(gen_delta), 0),
+                        COUNT(*)
+                    FROM token_events
+                    WHERE mode = ? AND ts >= ?
+                    """,
+                    (mode, cutoff),
+                ).fetchone()
 
         prompt_24h = int(row[0] or 0)
         gen_24h = int(row[1] or 0)

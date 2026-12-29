@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { createServer } from "node:net";
 import { once } from "node:events";
 import path from "node:path";
-import { verifyHelperCards, verifyLive, verifyReadOnly, verifyFeedback, verifyIdle } from "./regressions.mjs";
+import { verifyHelperCards, verifyLocalHardware, verifyLive, verifyReadOnly, verifyFeedback, verifyIdle } from "./regressions.mjs";
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const PROOF_DIR = path.resolve(process.env.NODEHQ_PROOF_DIR || path.join(ROOT, "proof"));
@@ -182,6 +182,7 @@ try {
 }
 
 async function verifyDemo(BASE_URL) {
+  await verifyLocalHardware(browser, BASE_URL);
   // 1. Desktop 1440x900 @ 2x
   const desktopCtx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2, permissions: ["clipboard-read", "clipboard-write"] });
   const page = await desktopCtx.newPage();

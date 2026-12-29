@@ -1,3 +1,5 @@
+import { remainingMs, requestHardware, startStatsRequest } from "./stats-request.js";
+
 // Native meters and plain text nodes keep probe data out of HTML and CSS.
 function element(tag, text, className) {
   const el = document.createElement(tag);
@@ -74,80 +76,95 @@ export function showHealth(target, hw, host = false) {
   target.append(list);
 }
 
-// Start the countdown even when the user first opens Library or Compact.
-// Re-rendering the same fleet must never renew a cached reading.
-const expires = new WeakMap();
-function rememberHost(hw, started) {
-  if (!hw || hw.pending || hw.unavailable || expires.has(hw)) return;
-  const remaining = numeric(hw.fresh_ms) ? Math.min(hw.fresh_ms, 30000) : 0;
-  expires.set(hw, started + remaining);
+// Keep the observation across view changes. Each panel has its own failure
+// state so an unrelated success cannot hide a failed or stalled refresh.
+export function createHostDisplay(target) {
+  let current, timer, lastOrder = 0;
+  const unavailable = {unavailable: true};
+  let sample = unavailable;
+
+  function display() {
+    clearTimeout(timer);
+    if (current && sample === current.hw) {
+      const ms = remainingMs(current);
+      if (ms > 0) {
+        timer = setTimeout(display, Math.ceil(ms));
+      } else {
+        current.mono = -Infinity; // Clock corrections cannot revive the sample.
+        sample = unavailable;
+      }
+    }
+    showHealth(target, sample, true);
+  }
+  document.addEventListener("visibilitychange", display);
+  window.addEventListener("pageshow", display);
+
+  return (hw, started, simulated = false) => {
+    if (simulated) {
+      current = null;
+      sample = hw || unavailable;
+    } else if (started) {
+      const generation = hw?.generation;
+      const numbered = Number.isSafeInteger(generation);
+      if (current && numbered && generation < current.generation) return display();
+      const newer = numbered && (!current || generation > current.generation);
+      const late = started.order < lastOrder;
+      if (late && !newer) {
+        if (numbered && numeric(hw.fresh_ms)) {
+          current.mono = Math.min(current.mono, started.mono + hw.fresh_ms);
+          current.wall = Math.min(current.wall, started.wall + hw.fresh_ms);
+        }
+        return display();
+      }
+      lastOrder = Math.max(lastOrder, started.order);
+      if (hw?.pending || hw?.unavailable || !numbered || !numeric(hw.fresh_ms)) {
+        sample = hw?.pending ? hw : unavailable;
+        if (newer) current = {generation, mono: -Infinity, wall: -Infinity};
+      } else {
+        const ms = Math.min(hw.fresh_ms, 30000);
+        // A cached repeat from either endpoint may shorten the deadline only.
+        current = {
+          generation, hw,
+          mono: Math.min(started.mono + ms, newer ? Infinity : current.mono),
+          wall: Math.min(started.wall + ms, newer ? Infinity : current.wall),
+        };
+        sample = hw;
+      }
+    }
+    display();
+  };
 }
 
-let stopHost;
-export function watchHost(panel, fleet, liveView, started = performance.now()) {
+let stopHost, liveDisplay;
+export function watchHost(panel, fleet, liveView, started) {
   stopHost?.();
-  if (fleet.mode === "live") rememberHost(fleet.hardware, started);
   panel.hidden = !liveView || !fleet.hardware;
-  if (panel.hidden) return;
-  const target = panel.querySelector(".hardware-health");
-  const heading = panel.querySelector("h2");
-  heading.textContent = fleet.mode === "demo" ? "Host hardware (simulated)" : "Host hardware";
-  if (fleet.mode !== "live") {
-    showHealth(target, fleet.hardware, true);
-    return;
-  }
+  if (!fleet.hardware) return;
+  liveDisplay ??= createHostDisplay(panel.querySelector(".hardware-health"));
+  const demo = fleet.mode === "demo";
+  panel.querySelector("h2").textContent = demo ? "Host hardware (simulated)" : "Host hardware";
+  // Redrawing the existing fleet must not restart its freshness window.
+  liveDisplay(fleet.hardware, started, demo);
+  if (panel.hidden || fleet.mode !== "live") return;
 
-  let timer, expiry, request, stopped = false;
-  function invalidate() {
-    clearTimeout(expiry);
-    fleet.hardware = {unavailable: true};
-    showHealth(target, fleet.hardware, true);
-  }
-  function display() {
-    clearTimeout(expiry);
-    const hw = fleet.hardware;
-    if (!hw.pending && !hw.unavailable) {
-      const remaining = expires.get(hw) - performance.now();
-      if (!(remaining > 0)) return invalidate();
-      expiry = setTimeout(invalidate, Math.ceil(remaining));
-    }
-    showHealth(target, hw, true);
-  }
+  let timer, request, stopped = false;
   stopHost = () => {
     stopped = true;
     clearTimeout(timer);
-    clearTimeout(expiry);
-    document.removeEventListener("visibilitychange", display);
     request?.abort();
   };
   async function refresh() {
-    if (stopped) return;
     if (!document.hidden && panel.getClientRects().length) {
       request = new AbortController();
-      const start = performance.now();
-      const deadline = setTimeout(() => {
-        if (stopped) return;
-        request.abort();
-        invalidate();
-      }, 3000);
+      const start = startStatsRequest();
       try {
-        const response = await fetch("/api/telemetry/host", {signal: request.signal});
-        if (!response.ok) throw new Error();
-        const hw = await response.json();
-        if (!stopped && !request.signal.aborted) {
-          rememberHost(hw, start);
-          fleet.hardware = hw;
-          display();
-        }
+        const hw = await requestHardware(signal => fetch("/api/telemetry/host", {signal}), start, request);
+        if (!stopped) liveDisplay(hw, start);
       } catch {
-        if (!stopped) invalidate();
-      } finally {
-        clearTimeout(deadline);
+        if (!stopped) liveDisplay(null, start);
       }
     }
     if (!stopped) timer = setTimeout(refresh, 5000);
   }
-  document.addEventListener("visibilitychange", display);
-  display();
   refresh();
 }

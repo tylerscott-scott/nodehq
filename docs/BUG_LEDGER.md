@@ -2,10 +2,20 @@
 
 ## 2026-12-28 · CC-390 · Hardware readings
 
-Local changes on `cc390-apple-silicon-temps-gpu-smart`. No pull request opened.
+PR #25 on `cc390-apple-silicon-temps-gpu-smart`.
 
 | Symptom | Cause and fix | Regression |
 | --- | --- | --- |
+| The hardware branch conflicted with the latest helper changes | Rebased onto `a2f1292`, preserving verified connections, request sequencing, device announcements and the hardware block in the helper fixture. | `tests/test_remote_helper.py::test_tunnel_change_during_final_config_read`, `tests/helper-stats.test.mjs::newestObservation`, `tests/helper-stats.test.mjs::statusTransitions` |
+| Host readings stayed healthy across sleep | Compare both client clocks on expiry, page restoration and visibility changes. Keep the earlier deadline on repeats. | `tests/helper-stats.test.mjs::hostSleep`, `tests/helper-stats.test.mjs::hostRepeat` |
+| Server caches could outlive their time limits during sleep | Count elapsed wall and monotonic time from the start of the host and SMART probes. | `tests/test_hardware_health_and_apple_silicon.py::test_cached_host_freshness_runs_down`, `tests/test_hardware_health_and_apple_silicon.py::test_smart_cache_including_errors` |
+| A delayed fleet reply hid a newer disk failure | Compare host sample generations across both endpoints. | `tests/helper-stats.test.mjs::hostOrder`, `tests/test_hardware_health_and_apple_silicon.py::test_host_generation_survives_clock_correction` |
+| Local AI retained old readings on failed or stalled refreshes | Share the Live expiry and request deadline through JSON decoding. | `tests/e2e/regressions.mjs::verifyLocalHardware`, `tests/helper-stats.test.mjs::hostTimeout` |
+| macOS partitions showed invented disk numbers | Use the whole disk identifier and highest severity per disk, or report an unidentified failure. | `tests/test_hardware_health_and_apple_silicon.py::test_diskutil_partition_mapping` |
+| Inherited stdout writers left blocked readers accumulating | Reserve one reader per diagnostic until the pipe closes. | `tests/test_hardware_health_and_apple_silicon.py::test_inherited_stdout_blocks_replacement_until_eof` |
+| Demo usage grew indefinitely and each poll counted all events | Prune expired demo events and update running totals within one in-memory transaction. | `tests/test_token_store.py::test_demo_window_prunes_on_snapshots_and_summary_reads`, `tests/test_token_store.py::test_demo_polls_do_not_rescan_events`, `tests/test_token_store.py::test_demo_simulation_refuses_persistent_storage` |
+| Demo CPU, GPU and memory varied between routes | Use the same time-based sample for Fleet, the host endpoint and Local AI. | `tests/test_hardware_health_and_apple_silicon.py::test_demo_routes_share_hardware_sample` |
+| The selectable AI icon used off-palette colors | Use blue highlights and include all shipped SVGs in the palette guard. | `tests/test_assets_and_routes.py::test_dashboard_and_charts_use_blue_or_neutral_colors` |
 | Missing macOS pressure data could appear normal | The parser defaulted to normal even on unrecognized output. Require a valid label, percentage or usable page counts. | `tests/test_hardware_health_and_apple_silicon.py::test_pressure_parser`, `tests/test_hardware_health_and_apple_silicon.py::test_pressure_precedence_and_vm_fallback` |
 | Host GPU always appeared unavailable | Host telemetry hardcoded a missing value and the UI only accepted demo utilization. Use the validated helper counters and render measured loads. | `tests/test_hardware_health_and_apple_silicon.py::test_extended_and_original_contracts`, `tests/test_local_ai_and_telemetry.py::test_macos_non_root_telemetry_parsers` |
 | Apple Silicon die temperatures were missing | Recognize PMU tdie and performance and efficiency core MTR sensor labels. | `tests/test_hardware_health_and_apple_silicon.py::test_apple_silicon_cpu_labels` |

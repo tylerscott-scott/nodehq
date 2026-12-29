@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import platform
 import re
 import threading
@@ -61,10 +62,14 @@ class HostReadings:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._updated = float("-inf")
+        self._wall_updated = float("-inf")
+        self._generation = 0
         self._sample: dict[str, Any] = {}
         self._pending: threading.Event | None = None
 
     def _refresh(self, ready: threading.Event) -> None:
+        # Charge collection time (including a suspended probe) to this sample.
+        mono, wall = time.monotonic(), time.time()
         try:
             sample = collect_host_telemetry()
         except Exception:
@@ -72,16 +77,21 @@ class HostReadings:
             sample = {**empty_health(), "source": "live", "unavailable": True}
         with self._lock:
             self._sample = sample
-            self._updated = time.monotonic()
+            self._updated, self._wall_updated = mono, wall
+            # Epoch microseconds stay JS-safe and comparable across restarts.
+            self._generation = max(self._generation + 1, int(wall * 1_000_000))
             self._pending = None
             ready.set()
 
+    def _age(self) -> float:
+        return max(time.monotonic() - self._updated, time.time() - self._wall_updated)
+
     def _cached(self, age: float) -> dict[str, Any]:
-        return {**self._sample, "fresh_ms": int((self.MAX_AGE - age) * 1000)}
+        return {**self._sample, "generation": self._generation, "fresh_ms": int((self.MAX_AGE - age) * 1000)}
 
     def snapshot(self, *, wait: bool = False) -> dict[str, Any]:
         with self._lock:
-            age = time.monotonic() - self._updated
+            age = self._age()
             if age < 2:
                 return self._cached(age)
             if self._pending is None:
@@ -95,13 +105,19 @@ class HostReadings:
         if wait:
             ready.wait(metrics.PROVIDER_TIMEOUT + 0.1)
         with self._lock:
-            age = time.monotonic() - self._updated
+            age = self._age()
             if age < self.MAX_AGE:
                 return self._cached(age)
         return {**empty_health(), "source": "live", "pending": True}
 
 
-def demo_hardware(*, cpu: float = 34.2, used: float = 16.0, gpu: float = 78.0) -> dict[str, Any]:
+def demo_hardware(now: float | None = None) -> dict[str, Any]:
+    """All demo projections use the same synthetic two-second sampling interval."""
+    tick = 2 * math.floor((time.time() if now is None else now) / 2)
+    wave = math.sin(tick / 7.0)
+    cpu = round(34.0 + 6.0 * wave, 1)
+    gpu = round(78.0 + 7.5 * wave, 1)
+    used = round(16.0 + 1.1 * math.cos(tick / 11.0), 1)
     return {
         **empty_health(), "source": "demo", "host": "Mac Studio · macOS",
         "chip": "Apple M2 Max", "gpu_memory_type": "unified",

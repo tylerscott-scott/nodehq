@@ -1,8 +1,8 @@
 # CC-390 · Hardware health
 
-Rebased the hardware feature onto `33952d7` and retained the verified helper socket and freshness checks. The review fixes cover sensor parsing, bounded diagnostics, GPU selection and history, Windows disk warnings, demo isolation, host expiry and theme colors. See the [regression ledger](docs/BUG_LEDGER.md).
+Rebased PR #25 onto `a2f1292`. Preserved helper socket verification and accessible status updates. Added sleep-aware expiry, host sample ordering, Local AI timeouts, physical disk mapping, bounded diagnostic readers, rolling demo accounting and a shared hardware simulation. The icon palette check now covers shipped SVGs. See the [regression ledger](docs/BUG_LEDGER.md).
 
-Mac verification covers Python and JavaScript syntax and static checks only. Next, run `REQUIRE_E2E=1 bash scripts/test.sh` on Linux and inspect the desktop and 390 px screenshots. Native Apple Silicon, Windows and GPU readings still need hardware verification.
+Mac verification is limited to syntax and Git diff checks. The Linux gate is `REQUIRE_E2E=1 bash scripts/test.sh`. Desktop and 390 px browser results and native Apple Silicon, Windows and GPU readings remain unverified. No push or merge.
 
 ## CC-382 · Live stats helper
 

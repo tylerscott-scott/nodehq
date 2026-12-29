@@ -33,6 +33,11 @@ _COMMANDS = {
 }
 
 
+# A descendant can keep stdout open after the command has been reaped.
+# Permit one reader per fixed diagnostic, including across timeouts.
+_reader_slots = {name: threading.Lock() for name in (*_COMMANDS, "temperature", "smart")}
+
+
 def _read_output(pipe: IO[bytes], result: Future[bytes], deadline: float) -> None:
     # Anonymous pipes cannot be selected on Windows. The reader owns the
     # unbuffered pipe so an inherited write handle cannot block cleanup.
@@ -53,12 +58,20 @@ def _read_output(pipe: IO[bytes], result: Future[bytes], deadline: float) -> Non
             result.set_exception(error)
 
 
-def _bounded_output(process: subprocess.Popen[bytes], deadline: float) -> bytes:
-    assert process.stdout is not None
+def _bounded_output(process: subprocess.Popen[bytes], deadline: float, name: str) -> bytes:
+    pipe = process.stdout
+    assert pipe is not None
     result: Future[bytes] = Future()
     # Reserve part of the same budget for killing and reaping a slow child.
     cutoff = deadline - min(0.05, max(0, deadline - time.monotonic()) / 10)
-    reader = threading.Thread(target=_read_output, args=(process.stdout, result, cutoff), daemon=True)
+
+    def read() -> None:
+        try:
+            _read_output(pipe, result, cutoff)
+        finally:
+            _reader_slots[name].release()
+
+    reader = threading.Thread(target=read, daemon=True)
     try:
         reader.start()
         output = result.result(timeout=max(0, cutoff - time.monotonic()))
@@ -73,7 +86,8 @@ def _bounded_output(process: subprocess.Popen[bytes], deadline: float) -> bytes:
                 # Even an OS-delayed exit must be reaped, without holding the worker.
                 threading.Thread(target=process.wait, daemon=True).start()
         if reader.ident is None:
-            process.stdout.close()
+            _reader_slots[name].release()
+            pipe.close()
         else:
             reader.join(timeout=max(0, deadline - time.monotonic()))
 
@@ -106,7 +120,7 @@ def diagnostic(name: str, *, disk: str | None = None, timeout: float = 0.2) -> s
         binary = args[0]
     else:
         binary = shutil.which(args[0], path=env["PATH"])
-    if not binary:
+    if not binary or not _reader_slots[name].acquire(blocking=False):
         return ""
     try:
         deadline = time.monotonic() + timeout
@@ -116,7 +130,11 @@ def diagnostic(name: str, *, disk: str | None = None, timeout: float = 0.2) -> s
             bufsize=0,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        output = _bounded_output(process, deadline)
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+        _reader_slots[name].release()
+        return ""
+    try:
+        output = _bounded_output(process, deadline, name)
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
         return ""
     # smartctl sets bit 3 when the drive explicitly reports failure.
