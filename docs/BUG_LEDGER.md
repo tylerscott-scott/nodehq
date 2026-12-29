@@ -1,5 +1,18 @@
 # Bug ledger
 
+## 2026-12-28 · CC-382 · Live stats review round 9
+
+Local fixes for draft PR #30 on `cc7-nodehq-live-stats-helper`.
+
+| Symptom | Cause and fix | Regression |
+| --- | --- | --- |
+| A late inventory erased a new pairing and stopped polling | The overlap check tracked removals only. Compare changes confirmed by the poll with both current and retained series. Fetch one fresh inventory on conflict, including for a newly paired plain card. | `tests/helper-stats.test.mjs::pairingRace`, `tests/helper-stats.test.mjs::firstPairing` |
+| A slow validation hid a config edit and reported a complete inventory | The read and its validation could both finish before the edit. Compare their generation with the current inventory's private file identity. A mismatch leaves helpers pending for retry. | `tests/test_remote_helper.py::test_completed_validation_must_match_current_inventory` |
+| A temporary config failure hid paired LAN devices | Retention depended on Tailscale being down. Keep missing paired cards offline without actions while config is inconclusive, then honor confirmed removal. | `tests/helper-stats.test.mjs::pendingLan` |
+| Keyboard focus disappeared with the Options button | The redraw only looked for the old action. If it is gone, focus the same card with `tabIndex = -1`. | `tests/helper-stats.test.mjs::retainedFocus` |
+| An offline card showed a removed or replaced helper's readings | Polls skipped retained cards before checking identity. Clear superseded values immediately and refresh inventory while ignoring ordinary metrics on retained cards. | `tests/helper-stats.test.mjs::retainedChange` |
+| Recovery switched Services back to Connections | An unresolved device link outlived the user's tab choice. Leaving Connections consumes the pending link. A new hash can still navigate and focus a device. | `tests/helper-stats.test.mjs::leaveConnections` |
+
 ## 2026-12-28 · CC-382 · Live stats review round 8
 
 Local fixes for draft PR #30 on `cc7-nodehq-live-stats-helper`.
@@ -109,6 +122,8 @@ Local fixes on `cc7-nodehq-live-stats-helper`. No pull request opened.
 
 ## Lessons learned
 
+- Test additions and removals in both response orders, including cards with no active metrics or actions.
+- Validate deferred work against the current request and respect navigation that happened while it waited.
 - Exercise shared recovery after the browser that saw the failure closes. Also test a second failure while recovery is in progress.
 - Order replacements at the server. A request's start time cannot establish which pairing it observed.
 - Test incomplete inventories on first load, during the outage and after recovery. Verify which device owns each pairing at every step.

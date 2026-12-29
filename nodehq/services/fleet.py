@@ -7,7 +7,7 @@ import re
 import time
 from typing import Any
 
-from nodehq.devices import device_inventory, load_wol_allowlist, local_devices as _local_config
+from nodehq.devices import Generation, device_inventory, load_wol_allowlist, local_devices as _local_config
 from nodehq.services.tailscale import read_status
 from nodehq.services.windows_telemetry import get_windows_telemetry
 
@@ -387,9 +387,14 @@ def parse_tailscale_status(
     Optional LAN devices from devices.local.json are auto-linked when a matching
     hostname joins Tailscale, and shown as "Not joined" until then.
     """
+    config, _ = device_inventory()
+    return _parse_status(raw_json, config, now, wol_allowlist)
+
+
+def _parse_status(raw_json: dict[str, Any], config: dict[str, Any] | None, now: float | None,
+                  wol_allowlist: tuple[tuple[str, str], ...] | None) -> dict[str, Any]:
     t = now if now is not None else time.time()
     devices: list[dict[str, Any]] = []
-    config = device_inventory()
     lan_devices = _lan_devices(config)
     linked_lan: set[str] = set()
 
@@ -487,18 +492,19 @@ def parse_tailscale_status(
 
 def get_fleet_status(
     demo: bool = False, windows_hostname: str = "Windows PC", *, wol_allowlist: tuple[tuple[str, str], ...] | None = None,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], Generation | None]:
+    """Keep the configuration generation separate from the public fleet payload."""
     if demo:
         data = _demo_fleet()
         assign_tiers(data["devices"], demo=True)
-        return data
+        return data, None
 
     status = read_status()
+    config, generation = device_inventory()
     if status is not None:
-        return parse_tailscale_status(status, wol_allowlist=wol_allowlist)
+        return _parse_status(status, config, None, wol_allowlist), generation
 
     # Live mode never falls back to simulated demo devices.
-    config = device_inventory()
     devices = [_lan_placeholder(lan, demo=False) for lan in _lan_devices(config)]
     _apply_live_wol(devices, wol_allowlist)
     assign_tiers(devices, demo=False)
@@ -516,4 +522,4 @@ def get_fleet_status(
             "not_joined": len(devices),
         },
         "devices": devices,
-    }
+    }, generation

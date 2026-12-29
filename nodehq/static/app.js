@@ -199,6 +199,8 @@ let syncTransfersMode;
 
 function switchTab(tabName) {
   if (tabName === "local-ai" && state.localAIHidden) tabName = "connections";
+  // Leaving cancels an unresolved link. A subsequent hashchange requests a new one.
+  if (state.activeTab === "connections" && tabName !== "connections") handledDeviceHash = location.hash;
   if (tabName !== state.activeTab) document.querySelector(".deck-body").scrollTop = 0;
   state.activeTab = tabName;
   document.querySelectorAll("[data-tab]").forEach((btn) => {
@@ -362,7 +364,7 @@ function deviceHashSlugs(device) {
   ).filter(Boolean));
 }
 
-let lastFocusedDeviceHash = null;
+let handledDeviceHash = null;
 let otherNodesOpen;
 
 function focusDeviceFromHash() {
@@ -371,7 +373,7 @@ function focusDeviceFromHash() {
   let slug = "";
   try { slug = decodeURIComponent(match[1]).toLowerCase(); } catch { return; }
   if (!slug) return;
-  if (location.hash === lastFocusedDeviceHash) return;
+  if (location.hash === handledDeviceHash) return;
   const device = (lastFleet.devices || []).find((item) => deviceHashSlugs(item).has(slug));
   if (!device) return;
   if (state.activeTab !== "connections") switchTab("connections");
@@ -390,7 +392,7 @@ function focusDeviceFromHash() {
   if (!card.hasAttribute("tabindex")) card.setAttribute("tabindex", "-1");
   card.scrollIntoView({ block: "center", behavior: "smooth" });
   card.focus({ preventScroll: true });
-  lastFocusedDeviceHash = location.hash;
+  handledDeviceHash = location.hash;
 }
 
 function fleetFocus(grid) {
@@ -401,15 +403,16 @@ function fleetFocus(grid) {
   if (!id) return;
   const action = [".hw-qr", "[data-star]", "[data-menu-device]", "[data-copy-ssh]", "[data-wol]",
     '[data-jump="terminal"]', '[data-jump="files"]'].find(selector => active.matches(selector));
+  if (!action && !active.dataset.deviceId) return;
+  const linked = active.dataset.deviceId && active.classList.contains("device-deeplink");
   return () => {
     const card = [...grid.querySelectorAll("[data-device-id]")].find(el => el.dataset.deviceId === id);
     if (!card) return;
-    if (action) card.querySelector(action)?.focus({preventScroll: true});
-    else if (active.dataset.deviceId) {
-      if (active.classList.contains("device-deeplink")) card.classList.add("device-deeplink");
-      card.tabIndex = -1;
-      card.focus({preventScroll: true});
-    }
+    const target = action && card.querySelector(action);
+    if (target) return target.focus({preventScroll: true});
+    if (linked) card.classList.add("device-deeplink");
+    card.tabIndex = -1;
+    card.focus({preventScroll: true});
   };
 }
 
@@ -440,7 +443,7 @@ function renderFleet(data, started) {
   });
 
   const stars = readStars();
-  const devices = (data.devices || []).filter(d => !d.retained || view === "live");
+  const devices = (data.devices || []).filter(d => !d.retained || (view === "live" && d.helper));
   const starred = (d) => stars.includes(d.id);
   const primary = devices.filter((d) => d.tier !== "other" || starred(d));
   const other = devices.filter((d) => d.tier === "other" && !starred(d));
@@ -520,11 +523,23 @@ function retryFleet() {
   fleetRetry = setTimeout(() => document.hidden ? retryFleet() : recoverFleet(), retryDelay);
 }
 
-function recoverFleet(removed) {
+function recoverFleet(changes) {
   if (!fleetRequest) return fetchFleet(true);
   fleetRequest.recovering = true;
-  if (removed) fleetRequest.removed = removed;
+  if (changes) fleetRequest.changes = changes;
   return fleetRequest.promise;
+}
+
+function conflictsWithPoll(fleet, changes) {
+  if (!changes || fleet.helpers_pending) return false;
+  const pairings = new Map(Object.entries(fleet.retained_helpers || {}));
+  for (const device of fleet.devices) {
+    if (device.helper) pairings.set(device.id, device.helper);
+  }
+  for (const [id, series] of changes) {
+    if (series === null ? pairings.has(id) : pairings.get(id)?.series !== series) return true;
+  }
+  return false;
 }
 
 function fetchFleet(recovering = false) {
@@ -553,13 +568,8 @@ async function loadFleet(request) {
     if (res.ok) {
       const fleet = await Promise.race([res.json(), cancelled]);
       if (!isCurrent()) return;
-      // A joined request may already have captured a now-removed pairing.
-      // If it contradicts the poll, fetch once after that snapshot finishes.
-      const removed = request.removed;
-      if (fleet.mode === "live" && removed && (fleet.devices.some(d => d.helper && removed.has(d.id))
-          || Object.keys(fleet.retained_helpers || {}).some(id => removed.has(id)))) {
-        return fetchFleet(true);
-      }
+      // Only an overlapping inventory can predate a change confirmed by the poll.
+      if (fleet.mode === "live" && conflictsWithPoll(fleet, request.changes)) return fetchFleet(true);
       if (fleet.mode === "live" && lastFleet?.mode === "live") retainOfflineCards(fleet, lastFleet);
       if (fleet.helpers_pending || fleet.discovery_pending) retryFleet();
       else retryDelay = 0;
@@ -591,8 +601,8 @@ function retainOfflineCards(fleet, previous) {
     const current = devices.get(id);
     if (current) {
       if (fleet.helpers_pending) current.helper = {...helper, state: "offline"};
-    } else if (fleet.tailnet === "unavailable") {
-      // Only a config timeout permits carrying the old sample forward.
+    } else {
+      // An unreadable config can hide LAN devices even with discovery online.
       // Otherwise use the server's still-paired series, even after rotation.
       const sample = fleet.helpers_pending ? helper : retained.get(id);
       if (sample) fleet.devices.push({
@@ -2120,5 +2130,5 @@ async function init() {
   }, 2500);
 }
 
-window.addEventListener("hashchange", () => { lastFocusedDeviceHash = null; focusDeviceFromHash(); });
+window.addEventListener("hashchange", () => { handledDeviceHash = null; focusDeviceFromHash(); });
 init();

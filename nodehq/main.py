@@ -400,7 +400,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def api_fleet(demo: bool | None = Query(default=None)) -> dict[str, Any]:
         simulated = _is_demo(demo)
         discovery = None if simulated else helpers.begin_discovery()
-        fleet = await asyncio.to_thread(
+        fleet, generation = await asyncio.to_thread(
             get_fleet_status,
             demo=simulated,
             windows_hostname=app.state.settings.windows_agent_hostname,
@@ -409,7 +409,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if discovery is not None and not fleet.get("helpers_pending"):
             fleet.update(await helpers.attach(
                 fleet["devices"], discovery_available=fleet.get("tailnet") != "unavailable",
-                discovery=discovery,
+                discovery=discovery, observed=generation,
             ))
         return fleet
 

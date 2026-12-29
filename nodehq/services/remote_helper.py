@@ -17,7 +17,7 @@ from uuid import uuid4
 
 import h11
 
-from nodehq.devices import devices_path, read_devices
+from nodehq.devices import Generation, device_generation as _generation, devices_path, read_devices
 from nodehq.helper import address, allowed, current_id, listed_ips, valid_token
 from nodehq.helper.metrics import valid_value
 from nodehq.services import fleet, tailscale
@@ -129,19 +129,6 @@ def _current_addresses() -> Ownership | None:
     return Ownership(local, unique, checked_at)
 
 
-Generation = tuple[Path, int, int, int, int, int]
-
-
-def _generation() -> Generation:
-    """Detect replacement, symlink retargeting and in-place changes during authorization."""
-    path = devices_path()
-    try:
-        info = path.stat()
-    except (FileNotFoundError, NotADirectoryError):
-        return path, 0, 0, 0, 0, 0
-    return path, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
-
-
 Verification = tuple[Generation | None, Ownership | None, Ownership | None]
 
 
@@ -221,12 +208,12 @@ class HelperStats:
             return
         self._next_discovery = time.monotonic() + REDISCOVERY_INTERVAL
         discovery = self._discovery
-        inventory = await asyncio.to_thread(fleet.get_fleet_status, wol_allowlist=())
+        inventory, generation = await asyncio.to_thread(fleet.get_fleet_status, wol_allowlist=())
         if inventory["tailnet"] != "unavailable" and not inventory.get("helpers_pending"):
-            await self.attach(inventory["devices"], discovery=discovery)
+            await self.attach(inventory["devices"], discovery=discovery, observed=generation)
 
     async def attach(self, devices: list[dict[str, Any]], *, discovery_available: bool = True,
-                     discovery: object | None = None) -> dict[str, Any]:
+                     discovery: object | None = None, observed: Generation | None = None) -> dict[str, Any]:
         """Attach readings and return the fleet's recovery metadata."""
         for device in devices:
             device.pop("helper", None)
@@ -243,7 +230,16 @@ class HelperStats:
                     self.samples[key] = {**self.samples[key], "state": "offline"}
         try:
             async with asyncio.timeout(ATTACH_TIMEOUT), self._config_lock:
+                # A completed validation can predate this inventory. Standalone
+                # callers without an inventory must take their own observation.
+                if observed is None and self._validation is not None and self._validation.done():
+                    try:
+                        observed = await asyncio.to_thread(_generation)
+                    except (OSError, RuntimeError):
+                        return {"helpers_pending": True}
                 entries, generation = await self._read(for_attachment=True)
+                if observed is not None and generation != observed:
+                    return {"helpers_pending": True}
                 # Another discovery may have started while waiting for the lock or disk.
                 if generation is not None and discovery is self._discovery:
                     if discovery_available and not self.discovery_available:

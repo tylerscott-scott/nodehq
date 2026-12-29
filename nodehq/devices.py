@@ -6,17 +6,22 @@ import os
 import stat
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from nodehq.services.v2_services import UnknownDeviceError, build_magic_packet, validate_device_id
 
 logger = logging.getLogger(__name__)
 
 
+class Generation(NamedTuple):
+    path: Path
+    identity: tuple[int, int, int, int, int] | None
+
+
 @lru_cache(maxsize=1)
-def _read_devices(path: Path, identity: tuple[int, int, int]) -> dict[str, Any]:
+def _read_devices(generation: Generation) -> dict[str, Any]:
     # Exceptions must leave the cache empty so this same file can be retried.
-    return read_devices(path)
+    return read_devices(generation.path)
 
 
 def read_devices(path: Path) -> dict[str, Any]:
@@ -37,25 +42,33 @@ def devices_path() -> Path:
     return Path(os.getenv("NODEHQ_DEVICES_FILE", "").strip() or "devices.local.json").absolute()
 
 
-def device_inventory() -> dict[str, Any] | None:
-    """An absent file is empty. A failed read leaves the inventory unknown."""
+def device_generation() -> Generation:
+    """Detect replacement, symlink retargeting and in-place changes."""
     path = devices_path()
     try:
         info = path.stat()
     except (FileNotFoundError, NotADirectoryError):
-        return {}
+        return Generation(path, None)
+    return Generation(path, (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+
+
+def device_inventory() -> tuple[dict[str, Any] | None, Generation | None]:
+    """Return the config and its private cache key. An absent file is empty."""
+    try:
+        generation = device_generation()
     except OSError:
         logger.warning("Cannot read devices.local.json configuration")
-        return None
+        return None, None
     try:
-        return _read_devices(path, (info.st_ino, info.st_mtime_ns, info.st_size))
+        return (_read_devices(generation) if generation.identity else {}), generation
     except (OSError, ValueError, RecursionError):
         logger.warning("Invalid devices.local.json configuration; expected a JSON object")
-        return None
+        return None, None
 
 
 def local_devices() -> dict[str, Any]:
-    return device_inventory() or {}
+    config, _ = device_inventory()
+    return config or {}
 
 
 def load_wol_allowlist() -> dict[str, str]:

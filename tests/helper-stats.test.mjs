@@ -84,6 +84,8 @@ function fixture(t, {legacy = false} = {}) {
 function dashboard(t, hash = "") {
   const {cards, responses, timers, grid, paint} = fixture(t);
   const elements = new Map([["fleet-grid", grid]]);
+  document.querySelector = () => ({});
+  grid.contains = () => false;
   document.querySelectorAll = () => [];
   document.getElementById = id => {
     if (["wol-device-btn", "other-nodes-toggle"].includes(id)) return elements.get(id) ?? null;
@@ -94,7 +96,10 @@ function dashboard(t, hash = "") {
     .replace(/^import .*$/gm, "").replace(/\ninit\(\);\s*$/, "");
   const requests = [];
   const location = {hash};
-  const fetchFleet = runInNewContext(source + "\nstate.demo = false; fetchFleet;", {
+  const controls = runInNewContext(source + `
+    state.demo = false;
+    fetchServices = fetchLocalAI = () => {};
+    ({fetchFleet, switchTab, state});`, {
     document, window, helperStats, startStatsRequest, setTimeout, clearTimeout, AbortController,
     watchHelpers(grid, fleet, ...args) {
       paint(fleet.devices);
@@ -110,8 +115,76 @@ function dashboard(t, hash = "") {
     timers.delete(timer);
     return timer.fn();
   }
-  return {fetchFleet, requests, grid, timers, elements, cards, responses, retry, location};
+  return {...controls, requests, grid, timers, elements, cards, responses, retry, location};
 }
+
+for (const change of ["replacement", "removal"]) {
+  test("a late inventory cannot reverse a confirmed " + change, async function pairingRace(t) {
+    const {fetchFleet, requests, cards, timers, responses} = dashboard(t);
+    const old = live(13, 100, "app:1");
+    const current = live(82, 80, "app:2");
+    const paired = change === "replacement";
+    const initial = fetchFleet();
+    responses.push({peer: old});
+    requests.shift().resolve(Response.json({mode: "live", devices: [{id: "peer", helper: old}]}));
+    await initial;
+    await setImmediate();
+    const refresh = fetchFleet();
+    const timer = [...timers].find(item => item.ms === 5000);
+    timers.delete(timer);
+    responses.push(paired ? {peer: current} : {});
+    const poll = timer.fn();
+    await setImmediate();
+    assert.doesNotMatch(cards[0].values.innerHTML, /13%/);
+    if (paired) assert.match(cards[0].values.innerHTML, /82%/);
+    const fleet = helper => Response.json({mode: "live", devices: [{id: "peer", helper}]});
+    requests.shift().resolve(fleet(paired ? undefined : old));
+    await setImmediate();
+    assert.equal(requests.length, 1, "reconcile the contradictory snapshot exactly once");
+    if (paired) {
+      assert.match(cards[0].values.innerHTML, /82%/);
+      responses.push({peer: live(87, 81, current.series)});
+    }
+    requests.shift().resolve(fleet(paired ? current : undefined));
+    await Promise.all([refresh, poll]);
+    await setImmediate();
+    if (paired) {
+      assert.match(cards[0].values.innerHTML, /87%/);
+      assert.equal([...timers].filter(item => item.ms === 5000).length, 1);
+    } else {
+      assert.equal(cards.length, 0);
+      assert.equal(timers.size, 0);
+    }
+  });
+}
+
+test("a poll can discover the first pairing on a plain card", async function firstPairing(t) {
+  const {fetchFleet, requests, cards, responses, timers} = dashboard(t);
+  const host = {id: "host", helper: live(17, 100, "app:1")};
+  const peer = {id: "peer", helper: live(82, 101, "app:2")};
+  const fleet = device => Response.json({mode: "live", devices: [host, device]});
+  const initial = fetchFleet();
+  responses.push({host: host.helper});
+  requests.shift().resolve(fleet({id: "peer"}));
+  await initial;
+  await setImmediate();
+  assert.equal(cards.length, 1);
+  const refresh = fetchFleet();
+  const timer = [...timers].find(item => item.ms === 5000);
+  timers.delete(timer);
+  responses.push({host: host.helper, peer: peer.helper});
+  const poll = timer.fn();
+  await setImmediate();
+  requests.shift().resolve(fleet({id: "peer"}));
+  await setImmediate();
+  assert.equal(requests.length, 1);
+  responses.push({host: host.helper, peer: peer.helper});
+  requests.shift().resolve(fleet(peer));
+  await Promise.all([refresh, poll]);
+  await setImmediate();
+  assert.match(cards[1].values.innerHTML, /82%/);
+  assert.equal(requests.length, 0);
+});
 
 test("a missing helper waits for its slow inventory reload", async function slowRemoval(t) {
   const {fetchFleet, requests, timers, cards, responses} = dashboard(t);
@@ -355,6 +428,128 @@ test("a paired fleet keeps read-only values during discovery loss", async functi
   await respond(retry(5000), {...outage, discovery_pending: false, retained_helpers: {}});
   assert.equal(cards.length, 0);
   assert.equal(timers.size, 0);
+});
+
+test("a config outage retains a missing LAN card until confirmed removal", async function pendingLan(t) {
+  const {fetchFleet, requests, grid, cards, responses, retry, timers} = dashboard(t);
+  const box = {id: "box", name: "LAN box", helper: live(45, 100), wol_eligible: true};
+  async function respond(request, devices, helpers_pending) {
+    requests.shift().resolve(Response.json({mode: "live", tailnet: "local-tailnet", devices, helpers_pending}));
+    await request;
+    await setImmediate();
+  }
+  responses.push({box: live(69, 101)});
+  await respond(fetchFleet(), [box], false);
+  await respond(fetchFleet(), [], true);
+  for (const delay of [5000, 10000]) {
+    assert.match(grid.innerHTML, /LAN box/);
+    assert.match(grid.innerHTML, /data-retained="true"/);
+    assert.doesNotMatch(grid.innerHTML, /<button/);
+    assert.equal(cards[0].note.textContent, "Helper offline");
+    assert.match(cards[0].values.innerHTML, /69%/);
+    await respond(retry(delay), [], delay === 5000);
+  }
+  assert.doesNotMatch(grid.innerHTML, /LAN box/);
+  assert.equal(timers.size, 0);
+});
+
+for (const change of ["removed", "replaced"]) {
+  test("a poll clears a " + change + " retained helper", async function retainedChange(t) {
+    const {fetchFleet, requests, cards, responses, timers} = dashboard(t);
+    const active = {id: "box", helper: live(19, 100, "app:1")};
+    const peer = {id: "peer", helper: live(71, 101, "app:2")};
+    const initial = fetchFleet();
+    responses.push({box: active.helper, peer: peer.helper});
+    requests.shift().resolve(Response.json({mode: "live", devices: [active, peer]}));
+    await initial;
+    await setImmediate();
+    const outage = fetchFleet();
+    const fallback = retained_helpers => Response.json({mode: "live", tailnet: "unavailable",
+      devices: [active], discovery_pending: true, retained_helpers});
+    const updated = change === "removed" ? {} : {peer: live(98, 102, "app:3")};
+    responses.push({box: live(27, 102, "app:1"), ...updated});
+    requests.shift().resolve(fallback({peer: peer.helper}));
+    await outage;
+    await setImmediate();
+    assert.match(cards[0].values.innerHTML, /27%/);
+    assert.doesNotMatch(cards[1].values.innerHTML, /71%|98%/);
+    assert.equal(cards[1].note.textContent, "Helper offline");
+    assert.equal(requests.length, 1);
+    assert.ok(![...timers].some(timer => timer.ms === 5000));
+    if (change === "removed") {
+      // A config timeout must not retain an already unpaired device.
+      requests.shift().resolve(Response.json({mode: "live", devices: [{id: "box"}], helpers_pending: true}));
+    } else {
+      responses.push({box: active.helper, ...updated});
+      requests.shift().resolve(fallback(updated));
+    }
+    await setImmediate();
+    assert.equal(cards.length, change === "removed" ? 1 : 2);
+    assert.equal(requests.length, 0);
+    if (change === "replaced") {
+      assert.doesNotMatch(cards[1].values.innerHTML, /71%/);
+      assert.equal(cards[1].note.textContent, "Helper offline");
+    }
+  });
+}
+
+test("Options focus falls back to the retained device", async function retainedFocus(t) {
+  const {fetchFleet, requests, grid} = dashboard(t);
+  let card, options;
+  const query = grid.querySelectorAll.bind(grid);
+  grid.contains = element => element === options || element === card;
+  grid.querySelectorAll = selector => selector === "[data-device-id]" ? [card] : query(selector);
+  Object.defineProperty(grid, "innerHTML", {set(html) {
+    document.activeElement = null;
+    card = {
+      dataset: {deviceId: "peer"}, addEventListener() {},
+      querySelector: selector => selector === "[data-menu-device]" ? options : null,
+      focus() { document.activeElement = this; },
+    };
+    options = html.includes("data-menu-device") ? {
+      dataset: {menuDevice: "peer"}, closest: () => card,
+      matches: selector => selector === "[data-menu-device]",
+      focus() { document.activeElement = this; },
+    } : null;
+  }});
+  const helper = live(12, 1);
+  const initial = fetchFleet();
+  requests.shift().resolve(Response.json({mode: "live", devices: [{id: "peer", helper}]}));
+  await initial;
+  options.focus();
+  const outage = fetchFleet();
+  requests.shift().resolve(Response.json({mode: "live", tailnet: "unavailable", devices: [],
+    discovery_pending: true, retained_helpers: {peer: helper}}));
+  await outage;
+  assert.equal(options, null);
+  assert.equal(document.activeElement, card);
+  assert.equal(card.tabIndex, -1);
+});
+
+test("recovery respects navigation until the next device link", async function leaveConnections(t) {
+  const {fetchFleet, requests, switchTab, state, retry, location} = dashboard(t, "#device=peer");
+  const services = {};
+  const card = {dataset: {deviceId: "peer"}, closest: () => null, classList: {add() {}},
+    hasAttribute: () => true, scrollIntoView() {}, focus() { document.activeElement = this; }};
+  document.querySelectorAll = selector => selector === "[data-device-id]" ? [card] : [];
+  const initial = fetchFleet();
+  requests.shift().resolve(Response.json({mode: "live", tailnet: "unavailable", devices: [], discovery_pending: true}));
+  await initial;
+  switchTab("services");
+  document.activeElement = services;
+  const recovery = retry(5000);
+  const restored = {mode: "live", devices: [{id: "peer", hostname: "box"}]};
+  requests.shift().resolve(Response.json(restored));
+  await recovery;
+  assert.equal(state.activeTab, "services");
+  assert.equal(document.activeElement, services);
+  assert.equal(requests.length, 0);
+  location.hash = "#device=box";
+  window.dispatchEvent(new Event("hashchange"));
+  assert.equal(state.activeTab, "connections");
+  assert.equal(document.activeElement, card);
+  requests.shift().resolve(Response.json(restored));
+  await setImmediate();
 });
 
 test("automatic fleet retries restore the same device action", async function retryFocus(t) {

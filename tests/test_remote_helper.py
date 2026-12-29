@@ -1147,6 +1147,50 @@ async def test_attachment_retains_slow_metadata_validation(monkeypatch):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("adding", [True, False])
+async def test_completed_validation_must_match_current_inventory(settings, monkeypatch, tmp_path, adding):
+    path = tmp_path / "devices.local.json"
+    monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(path))
+    monkeypatch.setattr(remote.fleet, "read_status", network_status)
+    pair = {"url": "http://127.0.0.1:8841", "token": secrets.token_urlsafe(32)}
+    paired = json.dumps({"helpers": {"peer": pair}})
+    path.write_text("{}" if adding else paired)
+    stats = remote.HelperStats()
+    monkeypatch.setattr("nodehq.main.HelperStats", lambda *args: stats)
+    generation = remote._generation
+
+    def slow():
+        time.sleep(0.06)
+        return generation()
+
+    try:
+        async with AsyncClient(transport=ASGITransport(app=create_app(settings)), base_url="http://localhost",
+                               headers={"X-API-Token": settings.api_token}) as client:
+            with monkeypatch.context() as stalled:
+                stalled.setattr(remote, "ATTACH_TIMEOUT", 0.02)
+                stalled.setattr(remote, "_generation", slow)
+                # Both deferred steps finish between requests, before the file changes.
+                for step in ("_reading", "_validation"):
+                    assert (await client.get("/api/fleet")).json()["helpers_pending"]
+                    await asyncio.wait_for(asyncio.shield(getattr(stats, step)), 1)
+                path.write_text(paired if adding else "{}")
+                # The inventory already observed the file. Another slow stat
+                # during attachment would time out on every retry.
+                stalled.setattr(remote, "_generation", Mock(side_effect=AssertionError("redundant stat")))
+                pending = (await client.get("/api/fleet")).json()
+            assert pending.get("helpers_pending") and "helper" not in pending["devices"][1]
+            assert not stats.targets
+            response = await client.get("/api/fleet")
+            assert str(path) not in response.text and pair["token"] not in response.text
+            current = response.json()
+            assert not current.get("helpers_pending")
+            assert ("helper" in current["devices"][1]) == adding
+            assert set(stats.targets) == ({"peer"} if adding else set())
+    finally:
+        await stats.close()
+
+
+@pytest.mark.anyio
 async def test_completed_validation_cannot_reverse_poll_removal(monkeypatch, tmp_path):
     path = tmp_path / "devices.local.json"
     monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(path))

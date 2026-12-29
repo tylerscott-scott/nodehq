@@ -19,7 +19,7 @@ function reading(label, value, capacity = false) {
   </div>`;
 }
 
-function rows(sample) {
+function rows(sample = {}) {
   return reading("CPU", sample.cpu_pct) + reading("GPU", sample.gpu_pct)
     + reading("RAM", sample.ram, true) + reading("Disk", sample.disk, true);
 }
@@ -130,7 +130,7 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
   function showStatus(card) {
     clearTimeout(card.expiry);
     const {block, device} = card;
-    if (device.helper.state === "live") {
+    if (device.helper?.state === "live") {
       const deadline = observations.get(device.id);
       const ms = Math.min(deadline.mono - performance.now(), deadline.wall - Date.now());
       if (ms > 0) {
@@ -140,7 +140,7 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
         device.helper.state = "stale";
       }
     }
-    const {state} = device.helper;
+    const state = device.helper?.state ?? "offline";
     if (state === card.state) return;
     block.querySelector(".helper-note").textContent = notes[state] || "";
     const message = state === "live" ? "Helper live" : notes[state];
@@ -158,7 +158,7 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
   }, {once: true});
 
   async function update() {
-    const removed = new Set();
+    const changes = new Map();
     try {
       if (document.hidden || !grid.getClientRects().length) return;
       request = new AbortController();
@@ -178,22 +178,31 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
       if (signal.aborted) return;
       for (const card of cards) {
         const {block, device} = card;
-        if (device.retained) continue;
+        const previous = device.helper.series;
         if (samples && !Object.prototype.hasOwnProperty.call(samples, device.id)) {
           observations.delete(device.id);
-          device.helper = {state: "offline"};
-          removed.add(device.id);
+          delete device.helper;
+          changes.set(device.id, null);
         } else {
-          device.helper = samples?.[device.id] ?? {...device.helper, state: "offline"};
+          const sample = samples?.[device.id];
+          // A retained card can lose its pairing, but cannot show new metrics
+          // until inventory confirms the device again.
+          if (device.retained && (!sample || sample.series === previous)) continue;
+          device.helper = device.retained ? {state: "offline", series: sample.series}
+            : sample ?? {...device.helper, state: "offline"};
           remember(device, started);
+          if (device.helper.series !== previous) changes.set(device.id, device.helper.series);
         }
         block.querySelector(".helper-values").innerHTML = rows(device.helper);
         showStatus(card);
       }
-      // Finish applying replacements, then hand retries to one inventory request.
-      if (removed.size) await reloadFleet(removed);
+      // A previously unpaired device has no metric block to update in place.
+      for (const [id, sample] of Object.entries(samples || {})) {
+        if (devices.has(id) && !devices.get(id).helper) changes.set(id, sample.series);
+      }
+      if (changes.size && reloadFleet) await reloadFleet(changes);
     } finally {
-      if (!signal.aborted && !removed.size) timer = setTimeout(update, 5000);
+      if (!signal.aborted && !(changes.size && reloadFleet)) timer = setTimeout(update, 5000);
     }
   }
   const refreshStatus = () => cards.forEach(showStatus);
