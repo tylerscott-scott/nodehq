@@ -198,6 +198,8 @@ class LocalAITelemetryService:
         # Identify this backend across restarts without persisting its private URL path.
         self._counter_source = hashlib.sha256(self.base_url.encode()).hexdigest()
         self.token_store = token_store
+        # Query-string demo requests can share this service with a live host.
+        self._demo_store = TokenUsageStore(":memory:")
         self.cloud_input_usd_per_1m = cloud_input_usd_per_1m
         self.cloud_output_usd_per_1m = cloud_output_usd_per_1m
         self._live_history: deque[dict[str, Any]] = deque(maxlen=history_size)
@@ -235,8 +237,9 @@ class LocalAITelemetryService:
             "draft_accept_pct": draft_accept_pct,
         }
 
-    def _token_summary(self, mode: str, now: float) -> dict[str, Any]:
-        if self.token_store is None:
+    def token_summary(self, mode: str, now: float) -> dict[str, Any]:
+        store = self._demo_store if mode == "demo" else self.token_store
+        if store is None:
             return {
                 "mode": mode,
                 "telemetry_label": "Demo" if mode == "demo" else "Live",
@@ -250,8 +253,8 @@ class LocalAITelemetryService:
                 "samples_24h": 0,
             }
         if mode == "demo":
-            self.token_store.ensure_demo_seed(now=now)
-        return self.token_store.get_24h_summary(
+            store.ensure_demo_seed(now=now)
+        return store.get_24h_summary(
             mode=mode,
             input_usd_per_1m=self.cloud_input_usd_per_1m,
             output_usd_per_1m=self.cloud_output_usd_per_1m,
@@ -265,9 +268,8 @@ class LocalAITelemetryService:
         point = self._simulate_point(t, model)
         if not self._demo_history or (t - self._demo_history[-1]["ts"]) >= 0.8:
             self._demo_history.append(point)
-            if self.token_store is not None:
-                self.token_store.ensure_demo_seed(now=t)
-                self.token_store.record_delta("demo", 180, int(round(point["gen_tps"] * 1.5)), ts=t)
+            self._demo_store.ensure_demo_seed(now=t)
+            self._demo_store.record_delta("demo", 180, int(round(point["gen_tps"] * 1.5)), ts=t)
 
         ctx_total = model["ctx_total"]
         ctx_used = point["ctx_used"]
@@ -322,7 +324,7 @@ class LocalAITelemetryService:
                 "draft_accepted": draft_accepted,
                 "draft_total": draft_total,
             },
-            "token_usage_24h": self._token_summary("demo", t),
+            "token_usage_24h": self.token_summary("demo", t),
             "slots": {
                 "active": 1,
                 "total": 2,
@@ -436,7 +438,7 @@ class LocalAITelemetryService:
             "gen_tps": gen_tps,
             "prompt_tps": prompt_tps,
             "ctx_used": ctx_used,
-            "gpu_pct": None,
+            "gpu_pct": hw.get("gpu_load_pct"),
             "mem_used_gb": hw.get("unified_mem_used_gb"),
             "draft_accept_pct": draft_accept_pct,
         }
@@ -471,7 +473,7 @@ class LocalAITelemetryService:
                 "draft_accepted": draft_accepted,
                 "draft_total": draft_total,
             },
-            "token_usage_24h": self._token_summary("live", t),
+            "token_usage_24h": self.token_summary("live", t),
             "slots": {
                 "active": active_slots,
                 "total": total_slots,
@@ -511,7 +513,7 @@ class LocalAITelemetryService:
             "gen_tps": None,
             "prompt_tps": None,
             "ctx_used": None,
-            "gpu_pct": None,
+            "gpu_pct": hw.get("gpu_load_pct"),
             "mem_used_gb": hw.get("unified_mem_used_gb"),
             "draft_accept_pct": None,
         }
@@ -555,7 +557,7 @@ class LocalAITelemetryService:
                 "draft_total": None,
                 "note": "Ollama reports speed per request; run the throughput test to measure tok/s.",
             },
-            "token_usage_24h": self._token_summary("live", t),
+            "token_usage_24h": self.token_summary("live", t),
             "slots": {"active": None, "total": len(running) if running is not None else None, "queued": None, "items": items},
             "hardware": hw,
             "history": list(self._live_history),
@@ -575,7 +577,7 @@ class LocalAITelemetryService:
             "error": "No local AI endpoint configured. Set LOCAL_LLM_URL in .env to enable this panel.",
             "model": {"name": "Not configured", "accelerator": "", "quant": "", "ctx_total": None, "ctx_used": None, "ctx_pct": None},
             "performance": {"gen_tps": None, "prompt_tps": None, "baseline_tps": None, "speedup_x": None, "ttft_ms": None, "draft_accept_pct": None, "draft_accepted": None, "draft_total": None},
-            "token_usage_24h": self._token_summary("live", t),
+            "token_usage_24h": self.token_summary("live", t),
             "slots": {"active": None, "total": None, "queued": None, "items": []},
             "hardware": {},
             "history": [],
@@ -658,7 +660,7 @@ class LocalAITelemetryService:
                     "draft_accepted": None,
                     "draft_total": None,
                 },
-                "token_usage_24h": self._token_summary("live", t),
+                "token_usage_24h": self.token_summary("live", t),
                 "slots": {"active": None, "total": None, "queued": None, "items": []},
                 "hardware": hw,
                 "history": list(self._live_history),

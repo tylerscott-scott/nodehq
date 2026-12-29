@@ -267,3 +267,19 @@ def test_llamacpp_speedtest_counts_final_empty_stop_event(settings, monkeypatch)
     assert benchmark["tokens_generated"] == 3
     assert benchmark["samples"]
     assert benchmark["peak_tps"] is not None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("load", [0, 42.5, None])
+async def test_measured_gpu_history_on_both_backends(monkeypatch, load):
+    service = LocalAITelemetryService("http://localhost:8080")
+    hardware = {"gpu_load_pct": load}
+    llama = service.build_live_snapshot({}, {}, [], None, host_telemetry=hardware)
+    assert llama["history"][-1]["gpu_pct"] == load
+
+    monkeypatch.setattr(service, "_hardware", lambda: hardware)
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json={"models": []}))
+    async with httpx.AsyncClient(transport=transport) as http:
+        ollama = await service._ollama_snapshot(http)
+    assert len(ollama["history"]) == 2
+    assert ollama["history"][-1]["gpu_pct"] == load

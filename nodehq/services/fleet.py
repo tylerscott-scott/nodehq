@@ -215,13 +215,16 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
     t = now if now is not None else time.time()
     wave = math.sin(t / 7.0)
     wave2 = math.cos(t / 11.0)
+    hardware = demo_hardware(
+        cpu=round(34.0 + 6.0 * wave, 1), used=round(16.0 + 1.1 * wave2, 1), gpu=round(78.0 + 7.5 * wave, 1),
+    )
     win_tel = get_windows_telemetry(demo=True, hostname=windows_hostname)
     gen_tps = round(40.2 + 1.4 * wave, 1)
     ram_free = round(win_tel["memory_total_gb"] - win_tel["memory_used_gb"], 1) if (win_tel["memory_total_gb"] and win_tel["memory_used_gb"]) else 19.4
 
     return {
         "mode": "demo",
-        "hardware": demo_hardware(used=round(16.0 + 1.1 * wave2, 1), gpu=round(78.0 + 7.5 * wave, 1)),
+        "hardware": hardware,
         "tailnet": "example.tailnet.ts.net",
         "updated_at": round(t, 2),
         "summary": {
@@ -244,10 +247,10 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
                 "footer": f"100.64.10.10 · This host · Local AI {gen_tps} tok/s",
                 "image": "/static/devices/mini-pc.png",
                 "latency_ms": round(1.2 + 0.3 * abs(wave), 1),
-                "cpu_pct": round(34.0 + 6.0 * wave, 1),
-                "ram_used_gb": round(16.0 + 1.1 * wave2, 1),
-                "ram_total_gb": 32.0,
-                "gpu_pct": round(78.0 + 7.5 * wave, 1),
+                "cpu_pct": hardware["cpu_load_pct"],
+                "ram_used_gb": hardware["unified_mem_used_gb"],
+                "ram_total_gb": hardware["unified_mem_total_gb"],
+                "gpu_pct": hardware["gpu_load_pct"],
                 "services": ["llama-server :8080", "tmux (3)"],
                 "actions": ["local-ai", "terminal", "files", "screen"],
                 "is_self": True,

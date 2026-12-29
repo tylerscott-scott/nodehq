@@ -104,3 +104,18 @@ def test_llama_speedtest_before_first_scrape_is_not_double_counted():
 
     assert scrape(100) == 0
     assert scrape(110) == 10
+
+
+def test_demo_accounting_never_writes_live_database(client: TestClient) -> None:
+    live = client.app.state.token_store
+    live.record_delta("live", 5, 7)
+    changes = live._conn.total_changes
+    before = client.get("/api/local-ai/tokens-24h?demo=1").json()
+    snapshot = client.get("/api/local-ai?demo=1").json()
+    after = client.get("/api/local-ai/tokens-24h?demo=1").json()
+    assert before["total_tokens_24h"] > 0
+    assert after == snapshot["token_usage_24h"]
+    assert after["samples_24h"] == before["samples_24h"] + 1
+    assert live._conn.total_changes == changes
+    assert live.get_24h_summary("demo")["samples_24h"] == 0
+    assert live.get_24h_summary("live")["total_tokens_24h"] == 12

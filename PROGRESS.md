@@ -1,8 +1,8 @@
 # CC-390 · Hardware health
 
-Added v1.4 host and paired hardware readings, cached disk health, demo examples and regression coverage. Verification on the Mac is limited to Python and JavaScript syntax.
+Rebased the hardware feature onto `33952d7` and retained the verified helper socket and freshness checks. The review fixes cover sensor parsing, bounded diagnostics, GPU selection and history, Windows disk warnings, demo isolation, host expiry and theme colors. See the [regression ledger](docs/BUG_LEDGER.md).
 
-Next, run the Python suite and desktop and 390 px browser checks on Linux. Native Apple Silicon, Windows and GPU readings need hardware verification. The tracked base advanced to `33952d7` during implementation. Preserve the hardware request header when integrating the updated helper transport.
+Mac verification covers Python and JavaScript syntax and static checks only. Next, run `REQUIRE_E2E=1 bash scripts/test.sh` on Linux and inspect the desktop and 390 px screenshots. Native Apple Silicon, Windows and GPU readings still need hardware verification.
 
 ## CC-382 · Live stats helper
 

@@ -164,3 +164,18 @@ def test_wol_ui_and_dispatch_share_validated_targets(tmp_path, monkeypatch, capl
     path.write_text("{", encoding="utf-8")
     assert load_settings(tmp_path / "missing.env").wol_allowlist == ()
     assert "Invalid devices.local.json configuration" in caplog.text
+
+
+def test_demo_host_and_card_share_one_sample():
+    from nodehq.services.fleet import _demo_fleet
+
+    loads = set()
+    for now in (0, 10, 30):
+        fleet = _demo_fleet(now=now)
+        host = next(device for device in fleet["devices"] if device.get("is_self"))
+        hw = fleet["hardware"]
+        assert host["cpu_pct"] == hw["cpu_load_pct"]
+        assert host["gpu_pct"] == hw["gpu_load_pct"]
+        assert host["ram_used_gb"] == hw["unified_mem_used_gb"]
+        loads.add(host["cpu_pct"])
+    assert len(loads) > 1

@@ -148,7 +148,7 @@ Edit the wizard’s `devices.local.json`, or copy `devices.local.example.json` f
 
 ### Hardware health in v1.4
 
-Open **Connections → Live** for the dashboard host and any paired devices. The host panel works without a Local AI endpoint. The same readings appear in **Local AI** when configured. Demo mode uses synthetic readings only. Look for normal pressure and low swap on the Mac Studio and a disk warning on Workstation PC.
+Open **Connections → Live** for the dashboard host and any paired devices. The host panel works without a Local AI endpoint. The same readings appear in **Local AI** when configured. Demo mode uses synthetic readings only. Simulated Local AI token usage stays in memory, including on a live server with `?demo=1`. Look for normal pressure and low swap on the Mac Studio and a disk warning on Workstation PC.
 
 | Platform | Available readings |
 | --- | --- |
@@ -160,11 +160,11 @@ NodeHQ prefers the macOS kernel pressure level. When that is unavailable, it use
 
 The Mac temperature probe uses IOKit in a short-lived isolated Python process. Sensor names and availability vary across chips and OS versions. The dashboard omits temperatures it cannot read.
 
-**Disk health** is cached in memory for ten minutes, including unavailable checks. macOS uses `diskutil info -all`. Linux checks up to 32 readable whole disks with `smartctl -H -j -n standby` when installed. A blocked or offline device can also trigger a warning from sysfs. Windows queries WMI PredictFailure through noninteractive PowerShell. Each command times out within two seconds. A slow check may first appear as **Unknown** and populate on the next refresh.
+**Disk health** is cached in memory for ten minutes, including unavailable checks. macOS uses `diskutil info -all`. Linux checks up to 32 readable whole disks with `smartctl -H -j -n standby` when installed. A blocked or offline device can also trigger a warning from sysfs. Windows queries WMI PredictFailure through noninteractive PowerShell. A failure appears as **Unidentified disk failing** because the query does not return a disk number. Diagnostics have a 512 KiB output limit and a timeout of at most two seconds. A slow check may first appear as **Unknown** and populate on the next refresh.
 
 **Healthy** means at least one disk reported a pass with no reported issues. Other disks may lack coverage. **Unknown** means no usable reading. **Warning** or **Failing** identifies an issue to investigate on the device. No elevation, repairs or disk self-tests are requested. Volume names, serial numbers, command output and errors stay off the wire.
 
-The authenticated `/api/fleet` response includes a cached host `hardware` object (initially `pending`) and any paired readings under `devices[].helper`. `/api/telemetry/host` refreshes the host independently. The dashboard requests optional hardware fields with `X-NodeHQ-Hardware: 1` on the existing authenticated helper request. Older helpers still supply the original readings. Requests without this header keep the original command-free v1 format.
+The authenticated `/api/fleet` response includes a cached host `hardware` object (initially `pending`) and any paired readings under `devices[].helper`. `/api/telemetry/host` refreshes the host independently. Live clears host readings on a failed refresh or after 30 seconds, including time spent in the cache and in transit. The dashboard requests optional hardware fields with `X-NodeHQ-Hardware: 1` on the existing authenticated helper request. Older helpers still supply the original readings. Requests without this header keep the original command-free v1 format.
 
 ### Optional live stats from other devices
 

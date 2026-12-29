@@ -56,6 +56,8 @@ def collect_host_telemetry() -> dict[str, Any]:
 class HostReadings:
     """Single flight per dashboard. Fleet responses never wait for native counters."""
 
+    MAX_AGE = 30
+
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._updated = float("-inf")
@@ -74,10 +76,14 @@ class HostReadings:
             self._pending = None
             ready.set()
 
+    def _cached(self, age: float) -> dict[str, Any]:
+        return {**self._sample, "fresh_ms": int((self.MAX_AGE - age) * 1000)}
+
     def snapshot(self, *, wait: bool = False) -> dict[str, Any]:
         with self._lock:
-            if time.monotonic() - self._updated < 2:
-                return self._sample
+            age = time.monotonic() - self._updated
+            if age < 2:
+                return self._cached(age)
             if self._pending is None:
                 self._pending = threading.Event()
                 try:
@@ -89,12 +95,13 @@ class HostReadings:
         if wait:
             ready.wait(metrics.PROVIDER_TIMEOUT + 0.1)
         with self._lock:
-            if time.monotonic() - self._updated < 30:
-                return self._sample
+            age = time.monotonic() - self._updated
+            if age < self.MAX_AGE:
+                return self._cached(age)
         return {**empty_health(), "source": "live", "pending": True}
 
 
-def demo_hardware(*, used: float = 16.0, gpu: float = 78.0) -> dict[str, Any]:
+def demo_hardware(*, cpu: float = 34.2, used: float = 16.0, gpu: float = 78.0) -> dict[str, Any]:
     return {
         **empty_health(), "source": "demo", "host": "Mac Studio · macOS",
         "chip": "Apple M2 Max", "gpu_memory_type": "unified",
@@ -102,7 +109,7 @@ def demo_hardware(*, used: float = 16.0, gpu: float = 78.0) -> dict[str, Any]:
         "unified_mem_pct": round(100 * used / 32, 1),
         "memory_pressure_level": "normal", "memory_pressure_free_pct": round(100 - 100 * used / 32, 1),
         "swap_used_gb": 0.25, "swap_total_gb": 2.0, "swap_percent": 12.5,
-        "thermal_state": "nominal", "cpu_temp_c": 52.5, "cpu_load_pct": 34.2,
+        "thermal_state": "nominal", "cpu_temp_c": 52.5, "cpu_load_pct": cpu,
         "gpu_load_pct": gpu, "gpu_temp_c": 49, "gpu_status": "Demo (simulated)",
         "ane_status": "Demo (simulated)", "metal_active": None, "smart_status": "healthy",
     }

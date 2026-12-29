@@ -74,43 +74,80 @@ export function showHealth(target, hw, host = false) {
   target.append(list);
 }
 
+// Start the countdown even when the user first opens Library or Compact.
+// Re-rendering the same fleet must never renew a cached reading.
+const expires = new WeakMap();
+function rememberHost(hw, started) {
+  if (!hw || hw.pending || hw.unavailable || expires.has(hw)) return;
+  const remaining = numeric(hw.fresh_ms) ? Math.min(hw.fresh_ms, 30000) : 0;
+  expires.set(hw, started + remaining);
+}
+
 let stopHost;
-export function watchHost(panel, fleet, liveView) {
+export function watchHost(panel, fleet, liveView, started = performance.now()) {
   stopHost?.();
+  if (fleet.mode === "live") rememberHost(fleet.hardware, started);
   panel.hidden = !liveView || !fleet.hardware;
   if (panel.hidden) return;
   const target = panel.querySelector(".hardware-health");
   const heading = panel.querySelector("h2");
   heading.textContent = fleet.mode === "demo" ? "Host hardware (simulated)" : "Host hardware";
-  showHealth(target, fleet.hardware, true);
-  if (fleet.mode !== "live") return;
+  if (fleet.mode !== "live") {
+    showHealth(target, fleet.hardware, true);
+    return;
+  }
 
-  let timer, request, stopped = false;
+  let timer, expiry, request, stopped = false;
+  function invalidate() {
+    clearTimeout(expiry);
+    fleet.hardware = {unavailable: true};
+    showHealth(target, fleet.hardware, true);
+  }
+  function display() {
+    clearTimeout(expiry);
+    const hw = fleet.hardware;
+    if (!hw.pending && !hw.unavailable) {
+      const remaining = expires.get(hw) - performance.now();
+      if (!(remaining > 0)) return invalidate();
+      expiry = setTimeout(invalidate, Math.ceil(remaining));
+    }
+    showHealth(target, hw, true);
+  }
   stopHost = () => {
     stopped = true;
     clearTimeout(timer);
+    clearTimeout(expiry);
+    document.removeEventListener("visibilitychange", display);
     request?.abort();
   };
   async function refresh() {
     if (stopped) return;
     if (!document.hidden && panel.getClientRects().length) {
       request = new AbortController();
-      const deadline = setTimeout(() => request.abort(), 3000);
+      const start = performance.now();
+      const deadline = setTimeout(() => {
+        if (stopped) return;
+        request.abort();
+        invalidate();
+      }, 3000);
       try {
         const response = await fetch("/api/telemetry/host", {signal: request.signal});
         if (!response.ok) throw new Error();
         const hw = await response.json();
-        if (!stopped) {
+        if (!stopped && !request.signal.aborted) {
+          rememberHost(hw, start);
           fleet.hardware = hw;
-          showHealth(target, hw, true);
+          display();
         }
       } catch {
-        if (!stopped) target.textContent = "Host readings unavailable";
+        if (!stopped) invalidate();
       } finally {
         clearTimeout(deadline);
       }
     }
     if (!stopped) timer = setTimeout(refresh, 5000);
   }
+  document.addEventListener("visibilitychange", display);
+  display();
   refresh();
 }

@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes as ct
 import sys
 import time
+from collections.abc import Iterable, Iterator
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
@@ -120,15 +121,20 @@ def _adapter(load: object, used: object, total: object, temp: object) -> dict[st
             "gpu_memory_type": "dedicated" if total_mb else None}
 
 
+def _prefer_utilization(adapters: Iterable[dict[str, Any]]) -> dict[str, Any]:
+    # Never combine measurements from adapters we cannot positively match.
+    partial = {}
+    for data in adapters:
+        if data["gpu_pct"] is not None:
+            return data
+        if not partial and any(value is not None for value in data.values()):
+            partial = data
+    return partial
+
+
 def parse_nvidia_smi(text: str) -> dict[str, Any]:
-    # Keep utilization, temperature and VRAM on the same adapter.
-    for row in text.splitlines():
-        fields = row.split(",")
-        if len(fields) == 4:
-            data = _adapter(*fields)
-            if any(value is not None for value in data.values()):
-                return data
-    return {}
+    rows = (row.split(",") for row in text.splitlines())
+    return _prefer_utilization(_adapter(*fields) for fields in rows if len(fields) == 4)
 
 
 def _counter(path: Path, divisor: int = 1) -> float | None:
@@ -138,24 +144,31 @@ def _counter(path: Path, divisor: int = 1) -> float | None:
         return None
 
 
+def _drm_adapters() -> Iterator[dict[str, Any]]:
+    for device in sorted(Path("/sys/class/drm").glob("card[0-9]*/device")):
+        if not device.parent.name[4:].isdigit():
+            continue
+        temp = next(iter(sorted(device.glob("hwmon/hwmon*/temp1_input"))), None)
+        yield _adapter(_counter(device / "gpu_busy_percent"),
+                       _counter(device / "mem_info_vram_used", 2**20),
+                       _counter(device / "mem_info_vram_total", 2**20),
+                       _counter(temp, 1000) if temp else None)
+
+
 def gpu_details() -> dict[str, Any]:
     if sys.platform == "darwin":
         return {"gpu_pct": number(_mac_gpu())}
-    if sys.platform == "win32" or sys.platform.startswith("linux"):
-        nvidia = parse_nvidia_smi(diagnostic("nvidia", timeout=0.35))
-        if nvidia:
-            return nvidia
+    if sys.platform != "win32" and not sys.platform.startswith("linux"):
+        return {}
+    nvidia = parse_nvidia_smi(diagnostic("nvidia", timeout=0.35))
+    if nvidia.get("gpu_pct") is not None:
+        return nvidia
     if sys.platform == "win32":
-        return {"gpu_pct": number(_windows_gpu())}
-    if sys.platform.startswith("linux"):
-        for device in sorted(Path("/sys/class/drm").glob("card[0-9]*/device")):
-            if not device.parent.name[4:].isdigit():
-                continue
-            temp = next(iter(sorted(device.glob("hwmon/hwmon*/temp1_input"))), None)
-            data = _adapter(_counter(device / "gpu_busy_percent"),
-                            _counter(device / "mem_info_vram_used", 2**20),
-                            _counter(device / "mem_info_vram_total", 2**20),
-                            _counter(temp, 1000) if temp else None)
-            if any(value is not None for value in data.values()):
-                return data
-    return {}
+        # PDH reports the busiest engine, possibly on a different adapter.
+        try:
+            load = number(_windows_gpu())
+        except (OSError, AttributeError):
+            load = None
+        return nvidia if load is None and nvidia else {"gpu_pct": load}
+    drm = _prefer_utilization(_drm_adapters())
+    return nvidia if drm.get("gpu_pct") is None and nvidia else drm

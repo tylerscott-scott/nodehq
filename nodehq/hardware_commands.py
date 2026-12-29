@@ -7,6 +7,12 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
+import time
+from concurrent.futures import Future
+from typing import IO
+
+MAX_OUTPUT_BYTES = 512 * 1024
 
 DISK_NAME = re.compile(r"(?:sd[a-z]{1,3}|hd[a-z]|nvme[0-9]{1,3}n[0-9]{1,3}|mmcblk[0-9]{1,3})")
 _COMMANDS = {
@@ -25,6 +31,51 @@ _COMMANDS = {
                 r"Get-CimInstance -Namespace root\wmi -ClassName MSStorageDriver_FailurePredictStatus "
                 r"-ErrorAction Stop | Select-Object -ExpandProperty PredictFailure"),
 }
+
+
+def _read_output(pipe: IO[bytes], result: Future[bytes], deadline: float) -> None:
+    # Anonymous pipes cannot be selected on Windows. The reader owns the
+    # unbuffered pipe so an inherited write handle cannot block cleanup.
+    try:
+        with pipe:
+            data = bytearray()
+            while len(data) <= MAX_OUTPUT_BYTES:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError
+                chunk = pipe.read(min(65536, MAX_OUTPUT_BYTES + 1 - len(data)))
+                if not chunk:
+                    result.set_result(bytes(data))
+                    return
+                data.extend(chunk)
+            result.set_exception(ValueError("Diagnostic output exceeds the byte limit"))
+    except (OSError, ValueError) as error:
+        if not result.done():
+            result.set_exception(error)
+
+
+def _bounded_output(process: subprocess.Popen[bytes], deadline: float) -> bytes:
+    assert process.stdout is not None
+    result: Future[bytes] = Future()
+    # Reserve part of the same budget for killing and reaping a slow child.
+    cutoff = deadline - min(0.05, max(0, deadline - time.monotonic()) / 10)
+    reader = threading.Thread(target=_read_output, args=(process.stdout, result, cutoff), daemon=True)
+    try:
+        reader.start()
+        output = result.result(timeout=max(0, cutoff - time.monotonic()))
+        process.wait(timeout=max(0, cutoff - time.monotonic()))
+        return output
+    finally:
+        if process.returncode is None:
+            process.kill()
+            try:
+                process.wait(timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                # Even an OS-delayed exit must be reaped, without holding the worker.
+                threading.Thread(target=process.wait, daemon=True).start()
+        if reader.ident is None:
+            process.stdout.close()
+        else:
+            reader.join(timeout=max(0, deadline - time.monotonic()))
 
 
 def diagnostic(name: str, *, disk: str | None = None, timeout: float = 0.2) -> str:
@@ -58,15 +109,17 @@ def diagnostic(name: str, *, disk: str | None = None, timeout: float = 0.2) -> s
     if not binary:
         return ""
     try:
-        result = subprocess.run(
+        deadline = time.monotonic() + timeout
+        process = subprocess.Popen(
             [binary, *args[1:]], shell=False, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL, env=env, cwd=os.path.dirname(binary),
-            timeout=timeout, check=False, encoding="utf-8", errors="replace",
+            bufsize=0,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-    except (OSError, subprocess.TimeoutExpired):
+        output = _bounded_output(process, deadline)
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
         return ""
     # smartctl sets bit 3 when the drive explicitly reports failure.
-    if result.returncode and not (name == "smart" and result.returncode > 0 and result.returncode & 8):
+    if process.returncode and not (name == "smart" and process.returncode > 0 and process.returncode & 8):
         return ""
-    return result.stdout.strip() if len(result.stdout) <= 512 * 1024 else ""
+    return output.decode("utf-8", errors="replace").strip()

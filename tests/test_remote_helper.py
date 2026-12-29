@@ -305,6 +305,7 @@ async def test_only_current_device_addresses_receive_auth(monkeypatch, device_id
     async def send(host, request):
         requests.append(host)
         assert authorized(request, config[device_id]["token"])
+        assert request.lower().split(b"\r\n").count(b"x-nodehq-hardware: 1") == 1
         return reply()
 
     network(monkeypatch, send)

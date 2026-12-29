@@ -11,22 +11,31 @@ from nodehq.helper.readings import CHIP, STATES, number
 
 
 PAGE_SIZE_RE = re.compile(r"page size of (\d+) bytes")
-VM_STAT_LINE_RE = re.compile(r"^([^:]+):\s+(\d+)\.?$")
+PRESSURE_PAGES = {"pages free", "pages inactive", "pages active", "pages wired down"}
+VM_PAGES = PRESSURE_PAGES | {"pages occupied by compressor"}
+VM_COUNT_RE = re.compile(r"([0-9]{1,20})\.?")
 MEM_PRESSURE_FREE_RE = re.compile(r"System-wide memory free percentage:\s*(\d+(?:\.\d+)?)%")
+
+
+def _page_counts(text: str) -> dict[str, int]:
+    pages: dict[str, int] = {}
+    for line in text.splitlines():
+        label, _, raw = line.partition(":")
+        key = label.strip().lower()
+        if key not in VM_PAGES:
+            continue
+        match = VM_COUNT_RE.fullmatch(raw.strip())
+        if not match or key in pages:
+            return {}
+        pages[key] = int(match[1])
+    return pages
 
 
 def parse_vm_stat(text: str) -> dict[str, Any]:
     """Parse macOS vm_stat output into GB breakdown without root."""
-    page_size = 16384
     m_ps = PAGE_SIZE_RE.search(text)
-    if m_ps:
-        page_size = int(m_ps.group(1))
-
-    pages: dict[str, int] = {}
-    for raw in text.splitlines():
-        m = VM_STAT_LINE_RE.match(raw.strip())
-        if m:
-            pages[m.group(1).strip().lower()] = int(m.group(2))
+    page_size = int(m_ps[1]) if m_ps else 16384
+    pages = _page_counts(text)
 
     def gb(key: str) -> float:
         return round((pages.get(key, 0) * page_size) / (1024.0**3), 2)
@@ -67,14 +76,12 @@ def mac_memory() -> dict[str, Any]:
     level = {"1": "normal", "2": "warn", "4": "critical"}.get(diagnostic("pressure"))
     info = parse_memory_pressure(diagnostic("memory"))
     if not level and not info["level"]:
-        raw = diagnostic("vm")
-        if all(key in raw for key in ("Pages free:", "Pages inactive:", "Pages active:", "Pages wired down:")):
-            vm = parse_vm_stat(raw)
-            available = vm["free_gb"] + vm["inactive_gb"]
-            total = vm["used_gb"] + available
-            if total > 0:
-                info["free_pct"] = round(100 * available / total, 1)
-                info["level"] = _pressure(info["free_pct"])
+        pages = _page_counts(diagnostic("vm"))
+        if PRESSURE_PAGES <= pages.keys() and (total := sum(pages.values())):
+            # Page size cancels out. Rounding GB first loses small counts.
+            free = 100 * (pages["pages free"] + pages["pages inactive"]) / total
+            info["level"] = _pressure(free)
+            info["free_pct"] = round(free, 1)
     return {"memory_pressure_level": level or info["level"], "memory_pressure_free_pct": info["free_pct"]}
 
 

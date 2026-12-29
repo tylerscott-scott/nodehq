@@ -11,7 +11,10 @@ import re
 
 
 def cpu_sensor(label: str) -> bool:
-    return bool(re.match(r"^(?:tdie[0-9]+|[pe]acc.*die|cpu.*(?:core|die|temp)|soc.*die)", label, re.I))
+    return bool(re.match(
+        r"^(?:(?:PMU\s+)?tdie[0-9]+\b|[pe]ACC\s+MTR\s+Temp\s+Sensor[0-9]+\b"
+        r"|[pe]acc.*die|cpu.*(?:core|die|temp)|soc.*die)", label.strip(), re.I,
+    ))
 
 
 def die_temperature() -> float | None:

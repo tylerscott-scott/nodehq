@@ -1,6 +1,7 @@
 """Synthetic host and wire fixtures. No physical disk, GPU or platform tools needed."""
 
 from dataclasses import replace
+from io import BytesIO
 import json
 import secrets
 import subprocess
@@ -48,6 +49,32 @@ Pages occupied by compressor: 0."""}
     assert sensors.mac_memory() == {"memory_pressure_level": "normal", "memory_pressure_free_pct": 20}
     outputs["vm"] = ""
     assert sensors.mac_memory()["memory_pressure_level"] is None
+
+
+@pytest.mark.parametrize("label", ["free", "inactive", "active", "wired down", "occupied by compressor"])
+def test_vm_pressure_needs_parsed_counts(monkeypatch, label):
+    pages = {"free": 65536, "inactive": 0, "active": 131072, "wired down": 65536, "occupied by compressor": 0}
+    pages[label] = "invalid"
+    vm = "\n".join(f"Pages {key}: {value}." for key, value in pages.items())
+    monkeypatch.setattr(sensors, "diagnostic", {"vm": vm, "pressure": "", "memory": ""}.get)
+    assert sensors.mac_memory() == {"memory_pressure_level": None, "memory_pressure_free_pct": None}
+
+
+@pytest.mark.parametrize("free,level,display", [
+    (499, "critical", 5.0), (500, "warn", 5.0), (1499, "warn", 15.0), (1500, "normal", 15.0),
+])
+def test_vm_pressure_before_rounding(monkeypatch, free, level, display):
+    vm = (f"Pages free: {free}.\nPages inactive: 0.\nPages active: {9000 - free}.\n"
+          "Pages wired down: 500.\nPages occupied by compressor: 500.")
+    monkeypatch.setattr(sensors, "diagnostic", {"vm": vm, "pressure": "", "memory": ""}.get)
+    assert sensors.mac_memory() == {"memory_pressure_level": level, "memory_pressure_free_pct": display}
+
+
+@pytest.mark.parametrize("label", ["PMU tdie1", "PMU tdie10", "pACC MTR Temp Sensor0", "eACC MTR Temp Sensor0"])
+def test_apple_silicon_cpu_labels(label):
+    assert cpu_sensor(label)
+    for other in ("PMU tdev1", "GPU MTR Temp Sensor0", "PMU tdie", "pACC MTR Temp SensorX"):
+        assert not cpu_sensor(other)
 
 
 def test_mac_swap_and_chip(monkeypatch):
@@ -107,6 +134,23 @@ def test_nvidia_partial_and_multiple_adapters():
     assert gpu.parse_nvidia_smi("NaN, 0, 0, inf") == {}
     assert gpu.parse_nvidia_smi("25, [Not Supported], [N/A], -30")["gpu_pct"] == 25
     assert gpu.parse_nvidia_smi("25, 1, 2, 39, hostname") == {}
+
+
+def test_partial_nvidia_prefers_measured_adapter_or_native_load(monkeypatch):
+    partial = "N/A, 1024, 8192, 44"
+    monkeypatch.setattr(gpu, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(gpu, "diagnostic", Mock(return_value=partial + "\n0, 300, 4096, 34"))
+    native = Mock(return_value=73)
+    monkeypatch.setattr(gpu, "_windows_gpu", native)
+    assert gpu.gpu_details() == {"gpu_pct": 0, "vram_used_mb": 300, "vram_total_mb": 4096,
+                                 "gpu_temp_c": 34, "gpu_memory_type": "dedicated"}
+    native.assert_not_called()
+    gpu.diagnostic.return_value = partial
+    assert gpu.gpu_details() == {"gpu_pct": 73}
+    native.return_value = 0
+    assert gpu.gpu_details() == {"gpu_pct": 0}
+    native.return_value = None
+    assert gpu.gpu_details() == gpu.parse_nvidia_smi(partial)
 
 
 def test_amd_sysfs_fallback(monkeypatch, tmp_path):
@@ -173,7 +217,14 @@ def test_linux_block_state_is_not_a_smart_pass(tmp_path, monkeypatch):
 def test_windows_predict_failure(monkeypatch):
     monkeypatch.setattr(smart, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.setattr(smart, "diagnostic", Mock(return_value="False\r\nTrue\r\n"))
-    assert smart._probe() == {"smart_status": "failing", "smart_warnings": ["Disk 2 failing"]}
+    failure = {"smart_status": "failing", "smart_warnings": ["Unidentified disk failing"]}
+    assert smart._probe() == failure
+    smart.diagnostic.return_value = "True\nFalse\nTrue"
+    assert smart._probe() == failure
+    validated = remote_helper.validate(legacy_sample() | readings.empty_health() | failure)
+    assert validated["smart_warnings"] == failure["smart_warnings"]
+    smart.diagnostic.return_value = "False"
+    assert smart._probe()["smart_status"] == "healthy"
     smart.diagnostic.return_value = "Access denied"
     assert smart._probe()["smart_status"] == "unknown"
 
@@ -181,26 +232,84 @@ def test_windows_predict_failure(monkeypatch):
 def test_diagnostics_allowlist_timeout_and_missing_binary(monkeypatch):
     monkeypatch.setattr(commands, "os", SimpleNamespace(name="posix", path=commands.os.path))
     monkeypatch.setattr(commands.shutil, "which", Mock(return_value=None))
-    run = Mock(side_effect=subprocess.TimeoutExpired("private", 1))
-    monkeypatch.setattr(subprocess, "run", run)
+    launch = Mock()
+    monkeypatch.setattr(subprocess, "Popen", launch)
     assert commands.diagnostic("disk") == ""
     commands.shutil.which.return_value = "/usr/sbin/smartctl"
     for name, disk in [("unknown", None), ("disk", "sda"), ("smart", "../../file"), ("smart", "-t")]:
         assert commands.diagnostic(name, disk=disk) == ""
     assert commands.diagnostic("disk", timeout=2.1) == ""
-    run.assert_not_called()
+    launch.assert_not_called()
     monkeypatch.setenv("NODEHQ_HELPER_TOKEN", "private-fixture")
+    child = Mock(stdout=BytesIO(b"partial"), returncode=None)
+    child.wait.side_effect = [subprocess.TimeoutExpired("private", 1), -9]
+    launch.return_value = child
     assert commands.diagnostic("smart", disk="sda") == ""
-    argv = run.call_args.args[0]
-    opts = run.call_args.kwargs
+    argv = launch.call_args.args[0]
+    opts = launch.call_args.kwargs
     assert argv == ["/usr/sbin/smartctl", "-H", "-j", "-n", "standby", "/dev/sda"]
-    assert opts["shell"] is False and 0 < opts["timeout"] <= 2
+    assert opts["shell"] is False and opts["stdout"] == subprocess.PIPE
     assert "NODEHQ_HELPER_TOKEN" not in opts["env"]
-    run.side_effect = None
-    run.return_value = subprocess.CompletedProcess(argv, 8, '{"smart_status":{"passed":false}}')
+    child.kill.assert_called_once()
+    assert child.wait.call_count == 2
+    assert all(0 <= call.kwargs["timeout"] <= 0.2 for call in child.wait.call_args_list)
+    launch.return_value = Mock(stdout=BytesIO(b'{"smart_status":{"passed":false}}'), returncode=8)
     assert smart.parse_smartctl(commands.diagnostic("smart", disk="sda")) == "failing"
-    run.return_value = subprocess.CompletedProcess(argv, 2, "private")
+    launch.return_value = Mock(stdout=BytesIO(b"private"), returncode=2)
     assert commands.diagnostic("smart", disk="sda") == ""
+
+
+def test_diagnostic_byte_limit_stops_and_reaps_writer(monkeypatch):
+    monkeypatch.setattr(commands, "os", SimpleNamespace(name="posix", path=commands.os.path))
+    monkeypatch.setattr(commands.shutil, "which", Mock(return_value="/usr/bin/sysctl"))
+    limit = 512 * 1024
+    exact = "é" * (limit // 2)
+    child = Mock(stdout=BytesIO(exact.encode()), returncode=0)
+    launch = Mock(return_value=child)
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    assert commands.diagnostic("chip") == exact
+    child.kill.assert_not_called()
+
+    class Writer(BytesIO):
+        consumed = 0
+
+        def read(self, size=-1):
+            if size <= 0 or size > limit + 1 - self.consumed:
+                raise ValueError("unbounded read")
+            data = super().read(min(size, 4095))
+            self.consumed += len(data)
+            return data
+
+    stream = Writer(exact.encode() + b"more bytes")
+    child = Mock(stdout=stream, returncode=None)
+    launch.return_value = child
+    assert commands.diagnostic("chip") == ""
+    assert stream.consumed == limit + 1 and stream.closed
+    child.kill.assert_called_once()
+    child.wait.assert_called_once()
+    assert 0 < child.wait.call_args.kwargs["timeout"] <= 0.2
+
+
+def test_diagnostic_stalled_pipe_uses_same_deadline(monkeypatch):
+    monkeypatch.setattr(commands, "os", SimpleNamespace(name="posix", path=commands.os.path))
+    monkeypatch.setattr(commands.shutil, "which", Mock(return_value="/usr/bin/sysctl"))
+    stopped = threading.Event()
+
+    class StalledPipe(BytesIO):
+        def read(self, size=-1):
+            stopped.wait(2)
+            return b""
+
+    child = Mock(stdout=StalledPipe(), returncode=None)
+    child.kill.side_effect = stopped.set
+    monkeypatch.setattr(subprocess, "Popen", Mock(return_value=child))
+    try:
+        assert commands.diagnostic("chip", timeout=0.1) == ""
+        child.kill.assert_called_once()
+        child.wait.assert_called_once()
+        assert 0 <= child.wait.call_args.kwargs["timeout"] <= 0.1
+    finally:
+        stopped.set()
 
 
 def test_smart_cache_including_errors(monkeypatch):
@@ -320,9 +429,12 @@ def test_demo_isolated(settings, monkeypatch, forced):
     monkeypatch.setattr(metrics, "collect", forbidden)
     monkeypatch.setattr(telemetry.HostReadings, "snapshot", forbidden)
     monkeypatch.setattr(subprocess, "run", forbidden)
+    monkeypatch.setattr(subprocess, "Popen", forbidden)
     cfg = replace(settings, demo_mode=forced)
     params = {"demo": int(not forced)}
     with TestClient(create_app(cfg), base_url="http://localhost", headers={"X-API-Token": cfg.api_token}) as client:
+        if forced:
+            assert not cfg.fleet_db_path.exists()
         fleet = client.get("/api/fleet", params=params).json()
         local = client.get("/api/local-ai", params=params).json()
         host = client.get("/api/telemetry/host", params=params).json()
@@ -335,6 +447,9 @@ def test_demo_isolated(settings, monkeypatch, forced):
         assert peer["smart_status"] == "warning" and peer["state"] == "simulated"
         assert peer["smart_warnings"] == ["Disk 2 warning"]
         assert client.get("/api/fleet/helpers", params=params).json() == {}
+        assert client.get("/api/local-ai/tokens-24h", params=params).json() == local["token_usage_24h"]
+        if forced:
+            assert not cfg.fleet_db_path.exists()
     forbidden.assert_not_called()
 
 
@@ -345,3 +460,20 @@ def test_host_endpoint_requires_auth(settings, monkeypatch):
     client = TestClient(create_app(cfg), base_url="http://localhost")
     assert client.get("/api/telemetry/host").status_code in (401, 403)
     forbidden.assert_not_called()
+
+
+def test_cached_host_freshness_runs_down(monkeypatch):
+    clock = SimpleNamespace(monotonic=Mock(return_value=100))
+    monkeypatch.setattr(telemetry, "time", clock)
+    readings = telemetry.HostReadings()
+    readings._updated = 100
+    readings._sample = {"source": "live", "smart_status": "healthy"}
+    readings._pending = threading.Event()  # A refresh is still running.
+    first = readings.snapshot()
+    assert first["fresh_ms"] == 30000
+    clock.monotonic.return_value = 129.5
+    assert readings.snapshot()["fresh_ms"] == 500
+    assert first["fresh_ms"] == 30000 and "fresh_ms" not in readings._sample
+    clock.monotonic.return_value = 130
+    expired = readings.snapshot()
+    assert expired["pending"] and expired["smart_status"] == "unknown"

@@ -395,7 +395,39 @@ export async function verifyHelperCards(browser, url, screenshot, checkWidth) {
     await page.evaluate(() => window.releaseFleet());
     await page.waitForSelector('meter[aria-label="CPU usage"][value="43"]', {timeout: 2000});
     assert.equal(await page.textContent(".helper-note"), "Stale", "Fleet refresh reset the deadline");
+    await verifyHostExpiry(page);
     await page.close();
     console.log("Mixed cards, timed-out poll, recovery and delayed responses passed at " + width + "px.");
   }
+}
+
+// Run under the mixed fleet's controlled clock, at desktop and phone widths.
+async function verifyHostExpiry(page) {
+  const host = "#live-hardware .hardware-health";
+  const view = name => page.click(`.view-switch-btn[data-view="${name}"]`);
+  await view("library");
+  await page.evaluate(() => {
+    const fetch = window.fetch;
+    let polls = 0;
+    window.fetch = async (url, options) => {
+      if (url !== "/api/telemetry/host") return fetch(url, options);
+      polls++;
+      if (polls === 2) return new Response(null, {status: 503});
+      if (polls === 3) return new Promise((resolve, reject) =>
+        options.signal.addEventListener("abort", () => reject(options.signal.reason), {once: true}));
+      return Response.json({source: "live", smart_status: "healthy", fresh_ms: polls === 1 ? 30000 : 2000});
+    };
+  });
+  await view("live");
+  await visibleText(page, host, /Healthy/);
+  await page.clock.fastForward(5100);
+  await visibleText(page, host, /Host readings unavailable/);
+  await view("compact");
+  await view("live");
+  assert.doesNotMatch(await page.innerText(host), /Healthy/, "Reopened Live revived a failed sample");
+  await page.clock.fastForward(3100);
+  await page.clock.fastForward(5100);
+  await visibleText(page, host, /Healthy/);
+  await page.clock.fastForward(2100);
+  await visibleText(page, host, /Host readings unavailable/);
 }

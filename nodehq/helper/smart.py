@@ -16,6 +16,7 @@ from nodehq.hardware_commands import DISK_NAME, diagnostic
 TTL = 600
 BLOCK = Path("/sys/block")
 WARNING = re.compile(
+    r"Unidentified disk failing|"
     rf"(?:Disk [1-9][0-9]?|disk[0-9]{{1,3}}|{DISK_NAME.pattern}) (?:warning|failing|offline|blocked)"
 )
 _lock = threading.Lock()
@@ -88,9 +89,12 @@ def _probe() -> dict[str, Any]:
     if sys.platform.startswith("linux"):
         return _linux()
     if sys.platform == "win32":
-        lines = diagnostic("predict", timeout=1.8).lower().splitlines()
-        return _summary([(f"Disk {index}", "failing" if line == "true" else "healthy")
-                         for index, line in enumerate(lines[:99], 1) if line in ("true", "false")])
+        # WMI enumeration order has no relationship to Windows disk numbers.
+        flags = {line.strip().lower() for line in diagnostic("predict", timeout=1.8).splitlines() if line.strip()}
+        if "true" in flags:
+            return _summary([("Unidentified disk", "failing")])
+        if flags == {"false"}:
+            return _summary([("Unidentified disk", "healthy")])
     return _summary([])
 
 

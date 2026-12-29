@@ -8,6 +8,17 @@ Local changes on `cc390-apple-silicon-temps-gpu-smart`. No pull request opened.
 | --- | --- | --- |
 | Missing macOS pressure data could appear normal | The parser defaulted to normal even on unrecognized output. Require a valid label, percentage or usable page counts. | `tests/test_hardware_health_and_apple_silicon.py::test_pressure_parser`, `tests/test_hardware_health_and_apple_silicon.py::test_pressure_precedence_and_vm_fallback` |
 | Host GPU always appeared unavailable | Host telemetry hardcoded a missing value and the UI only accepted demo utilization. Use the validated helper counters and render measured loads. | `tests/test_hardware_health_and_apple_silicon.py::test_extended_and_original_contracts`, `tests/test_local_ai_and_telemetry.py::test_macos_non_root_telemetry_parsers` |
+| Apple Silicon die temperatures were missing | Recognize PMU tdie and performance and efficiency core MTR sensor labels. | `tests/test_hardware_health_and_apple_silicon.py::test_apple_silicon_cpu_labels` |
+| The hardware request conflicted with the verified helper transport | Negotiate hardware on the verified h11 socket and retain request start times for freshness checks. | `tests/test_remote_helper.py::test_only_current_device_addresses_receive_auth`, `tests/test_remote_helper.py::test_connected_route_must_match_self_and_peer`, `tests/e2e/regressions.mjs::verifyHelperCards` |
+| Simulated Local AI activity wrote to the host database | Route demo events and both summary reads through the same in-memory store. | `tests/test_token_store.py::test_demo_accounting_never_writes_live_database`, `tests/test_hardware_health_and_apple_silicon.py::test_demo_isolated` |
+| A diagnostic could buffer unlimited output | Cap the pipe read in bytes before decoding and stop and reap the writer on overflow or timeout. | `tests/test_hardware_health_and_apple_silicon.py::test_diagnostic_byte_limit_stops_and_reaps_writer`, `tests/test_hardware_health_and_apple_silicon.py::test_diagnostic_stalled_pipe_uses_same_deadline` |
+| Invalid page counts or rounding could change the pressure level | Require parsed counters and classify the raw page ratio before rounding. | `tests/test_hardware_health_and_apple_silicon.py::test_vm_pressure_needs_parsed_counts`, `tests/test_hardware_health_and_apple_silicon.py::test_vm_pressure_before_rounding` |
+| Partial NVIDIA data hid GPU utilization | Prefer an adapter with a measured load and keep native fallback readings separate. | `tests/test_hardware_health_and_apple_silicon.py::test_partial_nvidia_prefers_measured_adapter_or_native_load` |
+| Windows could name the wrong failing drive | WMI prediction order is unreliable. Report an unidentified disk failure. | `tests/test_hardware_health_and_apple_silicon.py::test_windows_predict_failure` |
+| Reopening Live could show an obsolete healthy host | Invalidate failed refreshes and count server cache age and request time toward the host deadline. | `tests/test_hardware_health_and_apple_silicon.py::test_cached_host_freshness_runs_down`, `tests/e2e/regressions.mjs::verifyHostExpiry` |
+| Measured GPU utilization disappeared from Local AI history | Save the hardware load in llama.cpp and Ollama samples, including measured zero. | `tests/test_local_ai_and_telemetry.py::test_measured_gpu_history_on_both_backends` |
+| The demo host and its device card disagreed | Read CPU, GPU and memory from the same simulated sample. | `tests/test_fleet.py::test_demo_host_and_card_share_one_sample` |
+| Status dots, touch surfaces and charts used inconsistent colors | Use blue and neutral theme colors with a hollow idle indicator. | `tests/test_assets_and_routes.py::test_dashboard_and_charts_use_blue_or_neutral_colors` |
 
 ## 2026-12-28 · CC-382 · Live stats review round 5
 
@@ -79,6 +90,8 @@ Local fixes on `cc7-nodehq-live-stats-helper`. No pull request opened.
 
 - Count connection attempts separately from credential writes in authorization tests.
 - Treat a failed config read as inconclusive. Only a confirmed pairing change invalidates its readings.
+- Keep simulated data separate at the storage boundary.
+- Check raw counters before rounding and expire cached readings even when a refresh stalls.
 - Recheck authorization after connection setup, on the socket that will carry the credentials.
 - Apply one filename policy when accepting, publishing and reading files on each platform.
 - Test every route to a private file, including aliases and collision names.

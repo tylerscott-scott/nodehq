@@ -134,37 +134,37 @@ function chartPalette() {
       baseline: "#0369A1",
       baselineText: "#075985",
       direct: "#0066D6",
-      relay: "#0284C7",
+      relay: "#0369A1",
       labelBg: "rgba(255,255,255,0.92)",
       labelText: "#0B1B33",
       unlinked: "rgba(11,27,51,0.35)",
       nodeFill: "rgba(255,255,255,0.88)",
       nodeText: "#0B1B33",
       nodeSub: "#334155",
-      online: "#10B981",
-      idle: "#0284C7",
+      online: "var(--accent)",
+      idle: "var(--status-idle)",
       offline: "#64748B",
     };
   }
   return {
-    line: "#6ee7b7",
-    fill: "#6ee7b7",
-    dotStroke: "#1b1428",
+    line: "var(--accent)",
+    fill: "var(--accent)",
+    dotStroke: "#10243a",
     grid: "rgba(255,255,255,0.12)",
-    axis: "rgba(255,255,255,0.55)",
-    waiting: "rgba(255,255,255,0.6)",
-    baseline: "#fcd34d",
-    baselineText: "#fef3c7",
-    direct: "#6ee7b7",
-    relay: "#fcd34d",
-    labelBg: "rgba(16,12,28,0.82)",
+    axis: "#d1e0ef",
+    waiting: "#d1e0ef",
+    baseline: "var(--status-idle)",
+    baselineText: "#e7f1ff",
+    direct: "var(--accent)",
+    relay: "var(--status-idle)",
+    labelBg: "rgba(9,24,41,0.92)",
     labelText: "#fff",
     unlinked: "rgba(255,255,255,0.25)",
     nodeFill: "rgba(255,255,255,0.14)",
     nodeText: "#fff",
     nodeSub: "rgba(255,255,255,0.65)",
-    online: "#4ade80",
-    idle: "#fbbf24",
+    online: "var(--accent)",
+    idle: "var(--status-idle)",
     offline: "#9ca3af",
   };
 }
@@ -438,7 +438,7 @@ function renderFleet(data, started) {
     html = '<p class="glass-card empty-state">' + escapeHtml(data.notice || "No devices found. Check Tailscale on this host.") + "</p>" + html;
   }
   grid.innerHTML = html;
-  watchHost(qs("live-hardware"), data, view === "live");
+  watchHost(qs("live-hardware"), data, view === "live", started);
   watchHelpers(grid, data, fetchFleet, started);
   grid.querySelectorAll("[data-copy-ssh]").forEach((btn) => {
     btn.addEventListener("click", () => copySSH(findFleetDevice(btn.dataset.copySsh)));

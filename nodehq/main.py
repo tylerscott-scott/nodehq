@@ -301,7 +301,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                   lifespan=lifespan)
     app.state.audit = audit
     app.state.settings = cfg
-    app.state.token_store = TokenUsageStore(":memory:" if cfg.demo_mode else cfg.fleet_db_path)
+    app.state.token_store = None if cfg.demo_mode or cfg.hosted_demo else TokenUsageStore(cfg.fleet_db_path)
     host_readings = HostReadings()
     app.state.local_ai = LocalAITelemetryService(
         cfg.llama_server_url,
@@ -478,13 +478,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/local-ai/tokens-24h")
     def api_local_ai_tokens_24h(demo: bool | None = Query(default=None)) -> dict[str, Any]:
         mode = "demo" if _is_demo(demo) else "live"
-        if mode == "demo":
-            app.state.token_store.ensure_demo_seed()
-        return app.state.token_store.get_24h_summary(
-            mode=mode,
-            input_usd_per_1m=app.state.settings.cloud_input_usd_per_1m,
-            output_usd_per_1m=app.state.settings.cloud_output_usd_per_1m,
-        )
+        return app.state.local_ai.token_summary(mode, time.time())
 
     @app.get("/api/local-ai/models")
     async def api_local_ai_models(demo: bool = False) -> dict[str, Any]:
