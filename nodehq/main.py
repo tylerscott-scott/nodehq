@@ -14,7 +14,7 @@ from collections.abc import Iterator
 from contextlib import ExitStack, asynccontextmanager, contextmanager, suppress
 from urllib.parse import quote
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Annotated, Any, BinaryIO
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
@@ -402,8 +402,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     discovery_retry = asyncio.Lock()
 
     @app.get("/api/fleet")
-    async def api_fleet(demo: bool | None = Query(default=None),
-                        points: int = Query(default=24, ge=1, le=MAX_SPARK_POINTS)) -> dict[str, Any]:
+    async def api_fleet(
+        demo: Annotated[bool | None, Query()] = None,
+        points: Annotated[int, Query(ge=1, le=MAX_SPARK_POINTS)] = 24,
+    ) -> dict[str, Any]:
         nonlocal last_fleet_start
         started = time.monotonic_ns()
         simulated = _is_demo(demo)
