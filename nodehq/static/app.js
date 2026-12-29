@@ -1,5 +1,6 @@
 import { initClipboard } from "./clipboard.js";
 import { liveDeviceSlug, showDeviceQR } from "./qr.js";
+import { initSettingsSheet } from "./settings-sheet.js";
 import { initTransfers } from "./transfers.js";
 import { Sha256 } from "./sha256.js";
 
@@ -1876,6 +1877,7 @@ async function init() {
   qs("cmd-filter-input").addEventListener("input", () => { cmdState.selectedIdx = 0; renderCmdList(); });
   document.addEventListener("keydown", (e) => {
     if (qs("clipboard-editor")?.open) return;
+    if (qs("settings-dialog")?.open) return;
     if (document.querySelector(".qr-sheet[open]")) return;
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
@@ -1968,6 +1970,16 @@ async function init() {
   syncClipboardVisibility = initClipboard({ state, apiFetch, apiUrl, showDeckToast });
   syncTransfersMode = initTransfers({ state, apiUrl, onDelivered: () => fetchFiles(state.currentPath) });
   syncTransfersMode();
+  initSettingsSheet({
+    state,
+    apiFetch,
+    apiUrl,
+    showDeckToast,
+    onSaved: async () => {
+      await fetchFleet();
+      if (state.activeTab === "constellation") await fetchTopology();
+    },
+  });
 
   // Screen & Touch Trackpad
   qs("screen-refresh-btn").addEventListener("click", refreshScreenFrame);

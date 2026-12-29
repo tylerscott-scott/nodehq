@@ -17,6 +17,7 @@ CONTENT = b"contract"
 # exercise the actual ID issued by init, including checksum and publication.
 MUTATING_ROUTES = {
     ("POST", "/api/fleet/wol"): {"json": {"device_id": "windows-pc"}},
+    ("PUT", "/api/settings/devices"): {"json": {"aliases": {"mini-pc": "Contract Box"}, "icons": {}, "primary": [], "groups": {}}},
     ("POST", "/api/local-ai/switch"): {"json": {"model_id": "demo-model-b"}},
     ("POST", "/api/local-ai/speedtest"): {},
     ("POST", "/api/services/{service_id}/action"): {"json": {"action": "restart"}},
@@ -121,6 +122,7 @@ def test_mutation_boundaries(settings, mode, monkeypatch):
             elif path == "/api/terminal/key":
                 assert response.status_code == 403 and body["detail"] == "Terminal keys require live tmux"
             elif template in {
+                "/api/settings/devices",
                 "/api/clipboard/{clip_id}",
                 "/api/clipboard/{clip_id}/pin",
                 "/api/clipboard/{clip_id}/unpin",

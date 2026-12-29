@@ -28,6 +28,12 @@ from nodehq.audit import configure_audit, record
 from nodehq.config import Settings, enabled, load_settings, validate_bind
 from nodehq.security import PathTraversalError, is_denied_path_segment, verify_host, verify_mutating_origin, verify_request_access, verify_ws_access
 from nodehq.services.clipboard import ClipNotFound, Kind
+from nodehq.services.device_settings import (
+    DeviceSettingsConflictError,
+    DeviceSettingsValidationError,
+    get_device_settings,
+    save_device_settings,
+)
 from nodehq.services.files import list_directory, preview_file, open_shared_file
 from nodehq.services.fleet import get_fleet_status
 from nodehq.services.local_ai import LocalAITelemetryService
@@ -263,7 +269,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         mutating = request.method not in {"GET", "HEAD", "OPTIONS"}
         # Enforce read-only before body validation, including an empty PUT.
         # Keep the original collection POST available to the local demo.
-        readonly_clip = mutating and path.startswith("/api/clipboard/") and _is_demo(
+        readonly_clip = mutating and (
+            path.startswith("/api/clipboard/") or path == "/api/settings/devices"
+        ) and _is_demo(
             any(v.lower() in {"1", "true", "yes", "on", "t", "y"} for v in request.query_params.getlist("demo"))
         )
         try:
@@ -326,6 +334,47 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "local_llm_label": "Local AI" if cfg.hosted_demo else cfg.local_llm_label,
                 "screen_control_enabled": cfg.screen_control_enabled and not cfg.allow_no_auth and not cfg.hosted_demo,
                 "read_only": cfg.hosted_demo}
+
+    # --- Device Settings (names, icons, primary/groups) ---
+    @app.get("/api/settings/devices")
+    def api_settings_devices_get(demo: bool | None = Query(default=None)) -> dict[str, Any]:
+        return get_device_settings(
+            demo=_is_demo(demo),
+            windows_hostname=app.state.settings.windows_agent_hostname,
+            wol_allowlist=cfg.wol_allowlist,
+        )
+
+    @app.put("/api/settings/devices")
+    async def api_settings_devices_put(request: Request, demo: bool | None = Query(default=None)):
+        blocked = _demo_readonly(bool(demo))
+        if blocked is not None:
+            return blocked
+        actor = getattr(request.state, "actor", None)
+        if cfg.allow_no_auth or not actor or actor in {"no-auth", "hosted-demo"}:
+            raise HTTPException(403, "Authenticated admin access required")
+        try:
+            payload = await request.json()
+        except ValueError:
+            record(request, "settings.devices.save", "rejected")
+            raise HTTPException(400, "Invalid JSON payload") from None
+        try:
+            save_device_settings(payload)
+        except DeviceSettingsValidationError as exc:
+            record(request, "settings.devices.save", "rejected")
+            raise HTTPException(400, str(exc)) from exc
+        except DeviceSettingsConflictError as exc:
+            record(request, "settings.devices.save", "failed")
+            raise HTTPException(409, str(exc)) from exc
+        except OSError:
+            record(request, "settings.devices.save", "failed")
+            raise HTTPException(500, "Could not save device settings") from None
+        record(request, "settings.devices.save", "ok")
+        result = get_device_settings(
+            demo=False,
+            windows_hostname=app.state.settings.windows_agent_hostname,
+            wol_allowlist=cfg.wol_allowlist,
+        )
+        return {"ok": True, "saved": True, **result}
 
     # --- Fleet & Constellation & WoL ---
     @app.get("/api/fleet")

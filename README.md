@@ -142,9 +142,11 @@ Drag and drop files onto the Transfers drop zone, or choose files there. Uploads
 
 Uploads accept up to **256 MiB per file** and up to 4 MiB per chunk. Each share has a 1 GiB staging quota, including space reserved for assembly and chunk overhead. A concurrent upload may leave insufficient space for a new one. NodeHQ checks the full-file SHA-256 before publishing and keeps existing files when names collide.
 
-### Devices and Wake-on-LAN
+### Devices, Settings Screen, and Wake-on-LAN
 
-Edit the wizard’s `devices.local.json`, or copy `devices.local.example.json` for manual setup, to customize names, icons, and the primary device group. Add a LAN device under `lan_devices` with a stable `id`, exact hostname matches (case-insensitive), and its MAC address to allow Wake-on-LAN for that device. You can also supply a device-ID-to-MAC map in `WOL_ALLOWLIST_JSON` or `WOL_DEVICES_JSON`. The server loads these targets at startup. Clients request a wake by ID. The server looks up the destination in its own allowlist. Replace the example’s documentation-only address and placeholder MAC with the device’s actual LAN settings. Keep the local device file private. [Example device file](devices.local.example.json)
+Open the **Device Settings** sheet from the top bar (sliders icon) to edit friendly display names (`aliases`), hardware icons (`icons` from the shipped set in `nodehq/static/devices/`), and Primary / Secondary or custom group labels (`primary`, `groups`) directly in the browser without hand-editing `devices.local.json`. Saving via `PUT /api/settings/devices` requires authenticated live access, writes `devices.local.json` atomically with `0600` permissions, preserves untouched sections such as `lan_devices` and Wake-on-LAN allowlists, logs an audit entry, and updates `/api/fleet` immediately without restarting the server. In Demo mode, the Settings sheet opens as a read-only preview and `PUT /api/settings/devices` returns `403`.
+
+You can also edit `devices.local.json` directly (or copy `devices.local.example.json` for manual setup) to customize names, icons, groups, and LAN devices. Add a LAN device under `lan_devices` with a stable `id`, exact hostname matches (case-insensitive), and its MAC address to allow Wake-on-LAN for that device. You can also supply a device-ID-to-MAC map in `WOL_ALLOWLIST_JSON` or `WOL_DEVICES_JSON`. The server loads Wake-on-LAN targets at startup. Clients request a wake by ID. The server looks up the destination in its own allowlist. Replace the example’s documentation-only address and placeholder MAC with the device’s actual LAN settings. Keep the local device file private. [Example device file](devices.local.example.json)
 
 ### Host and model telemetry
 

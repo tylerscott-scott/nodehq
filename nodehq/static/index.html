@@ -19,6 +19,7 @@
   <meta property="og:image:height" content="630" />
   <meta name="twitter:card" content="summary_large_image" />
   <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/settings-sheet.css" />
 </head>
 <body class="theme-glacier">
   <div class="wallpaper-layer" aria-hidden="true"></div>
@@ -43,6 +44,14 @@
           <span>Tailscale</span>
         </span>
         <button type="button" class="top-pill mob-only-btn" id="mob-theme-btn">Theme</button>
+        <button type="button" class="top-icon-btn" id="settings-open-btn" aria-haspopup="dialog" aria-controls="settings-dialog" aria-label="Device settings" title="Device settings">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="4" y1="7" x2="20" y2="7" />
+            <circle cx="9" cy="7" r="2.2" fill="currentColor" />
+            <line x1="4" y1="17" x2="20" y2="17" />
+            <circle cx="15" cy="17" r="2.2" fill="currentColor" />
+          </svg>
+        </button>
         <span class="top-clock mono" id="top-clock">--:--</span>
       </div>
     </header>
@@ -624,6 +633,45 @@
       </div>
     </div>
   </div>
+
+  <!-- Device Settings Sheet (Names, Icons & Groups) -->
+  <dialog class="settings-dialog" id="settings-dialog" aria-labelledby="settings-title" aria-describedby="settings-sub">
+    <div class="settings-head">
+      <div class="settings-title-wrap">
+        <h2 class="settings-title" id="settings-title">Device Settings</h2>
+        <p class="settings-sub" id="settings-sub">Edit display names, hardware icons, and groups without editing devices.local.json.</p>
+      </div>
+      <button type="button" class="settings-close-btn" id="settings-close-btn" aria-label="Close settings">&times;</button>
+    </div>
+
+    <div class="settings-body" id="settings-body">
+      <div class="settings-banner" id="settings-demo-banner" role="status" hidden>
+        <span><strong>Demo mode preview</strong> — settings are read-only here. Switch to Live mode on your tailnet to save changes.</span>
+      </div>
+      <div class="settings-banner settings-banner-error" id="settings-error-banner" role="alert" hidden></div>
+      <div class="settings-loading" id="settings-loading" role="status" hidden>Loading device settings…</div>
+      <div class="settings-list" id="settings-device-list"></div>
+
+      <div class="stg-add-box" id="settings-add-box" hidden>
+        <label class="stg-label" for="settings-add-key">Add device override by hostname</label>
+        <div class="stg-add-row">
+          <input type="text" id="settings-add-key" class="stg-input mono" placeholder="e.g. build-node" maxlength="128" autocomplete="off" />
+          <button type="button" class="stg-btn" id="settings-add-btn">Add Device</button>
+        </div>
+        <p class="stg-field-error" id="settings-add-error" hidden></p>
+      </div>
+    </div>
+
+    <div class="settings-foot">
+      <div class="settings-foot-left">
+        <button type="button" class="stg-btn" id="settings-reset-btn" disabled>Reset</button>
+        <button type="button" class="stg-btn" id="settings-cancel-btn">Cancel</button>
+      </div>
+      <div class="settings-foot-right">
+        <button type="button" class="stg-btn stg-btn-primary" id="settings-save-btn" disabled>Save Changes</button>
+      </div>
+    </div>
+  </dialog>
 
   <div class="deck-toast mono hidden" id="deck-toast" role="status" aria-live="polite"></div>
 
