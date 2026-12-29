@@ -9,23 +9,55 @@ export async function verifyFeedback(page) {
   const active = await model.inputValue();
   const other = (await model.locator("option").evaluateAll(opts => opts.map(o => o.value))).find(id => id !== active);
   assert.ok(active && other);
-  await page.route("**/api/local-ai/switch?*", route =>
+  const switchUrl = "**/api/local-ai/switch?*";
+  await page.route(switchUrl, route =>
     route.fulfill({status: 409, json: {detail: "Model busy"}}), {times: 1});
   await model.selectOption(other);
   await toast(page, /Model switch failed.*Model busy/);
   assert.equal(await model.inputValue(), active);
   assert.equal(await page.inputValue("#side-model-select"), active);
 
-  // Hold a second run open so a fast server cannot hide the pending state.
+  await page.route(switchUrl, route => route.abort(), {times: 1});
+  await model.selectOption(other);
+  await toast(page, /Model switch failed.*connection.*try again/);
+  assert.equal(await model.inputValue(), active);
+  assert.equal(await page.inputValue("#side-model-select"), active);
+  for (const id of [other, active]) {
+    const [response] = await Promise.all([page.waitForResponse(switchUrl), model.selectOption(id)]);
+    assert.ok(response.ok());
+    assert.equal((await response.json()).active_model.id, id);
+    await page.waitForFunction(value => document.querySelector("#side-model-select").value === value, id);
+  }
+
+  // Disconnect after a successful run, then retry before checking HTTP errors.
   const speed = "**/api/local-ai/speedtest?*";
+  const buttons = ["#run-speedtest-btn", "#side-speedtest-btn"];
+  const labels = await Promise.all(buttons.map(id => page.textContent(id)));
+  async function checkSpeedFailure(message) {
+    await visibleText(page, "#speedtest-badge", "Failed");
+    assert.equal(await page.textContent("#speedtest-headline"), "Throughput test failed");
+    assert.equal(await page.locator("#speedtest-bars > *").count(), 0);
+    for (const id of ["#speedtest-meta", "#side-speed-result"]) assert.match(await page.textContent(id), message);
+    for (const [i, id] of buttons.entries()) {
+      assert.ok(await page.isEnabled(id));
+      assert.equal(await page.textContent(id), labels[i]);
+    }
+  }
+  assert.equal(await page.textContent("#speedtest-badge"), "Complete");
+  await page.route(speed, route => route.abort(), {times: 1});
+  await page.click(buttons[0]);
+  await checkSpeedFailure(/Speed test failed/);
+  await page.click(buttons[0]);
+  await visibleText(page, "#speedtest-badge", "Complete");
+  assert.ok(await page.locator("#speedtest-bars > *").count() > 0);
+
+  // Hold the request open so a fast server cannot hide the pending state.
   let release;
   const pending = new Promise(resolve => { release = resolve; });
   await page.route(speed, async route => {
     await pending;
     await route.fulfill({status: 503, json: {detail: "Model offline"}});
   }, {times: 1});
-  const buttons = ["#run-speedtest-btn", "#side-speedtest-btn"];
-  const labels = await Promise.all(buttons.map(id => page.textContent(id)));
   await page.click(buttons[0]);
   try {
     assert.equal(await page.textContent("#speedtest-badge"), "Running");
@@ -37,14 +69,8 @@ export async function verifyFeedback(page) {
     }
     assert.equal(await page.locator("#speedtest-bars > *").count(), 0);
   } finally { release(); }
-  await visibleText(page, "#speedtest-badge", "Failed");
-  assert.equal(await page.textContent("#speedtest-headline"), "Throughput test failed");
-  for (const id of ["#speedtest-meta", "#side-speed-result"]) assert.match(await page.textContent(id), /Model offline/);
+  await checkSpeedFailure(/Model offline/);
   assert.ok(await page.isHidden("#connection-error"));
-  for (const [i, id] of buttons.entries()) {
-    assert.ok(await page.isEnabled(id));
-    assert.equal(await page.textContent(id), labels[i]);
-  }
 
   await page.click("#tab-btn-constellation");
   // Reselect the node to clear any success toast from the earlier wake check.
@@ -62,6 +88,10 @@ export async function verifyFeedback(page) {
   await visibleText(page, "#wol-toast", "Magic packet dispatched to windows-pc (Demo dry-run)");
   await page.locator("#deck-toast").waitFor({state: "hidden", timeout: 5000});
   await page.waitForSelector("#connection-error", {state: "hidden"});
+  await page.route("**/api/fleet/wol?*", route =>
+    route.fulfill({status: 200, contentType: "text/plain", body: "OK"}), {times: 1});
+  await page.click("#wol-device-btn");
+  await visibleText(page, "#wol-toast", "Wake packet sent");
 
   await page.click("#tab-btn-services");
   await page.route("**/api/services/*/action?*", route =>
@@ -174,6 +204,19 @@ export async function verifyIdle(page) {
   assert.ok(await page.isHidden("#side-gen-tps-source"));
   await checkReading({prompt_tps: null, metrics_filled: ["gen_tps", "draft_accept_pct"]},
     "Peak 12.0 tok/s", [], ["gen-tps"], ["prompt-tps", "draft-pct"]);
+
+  // A reachable server can lose model metadata after a valid selection.
+  await page.route("**/api/local-ai?*", route => route.fulfill({json: {
+    mode: "live", configured: true, reachable: true, model: {name: "llama-server model"},
+    models: {models: [], switch_supported: false},
+  }}));
+  await page.click("#tab-btn-local-ai");
+  await visibleText(page, "#kpi-gen-tps", "—");
+  for (const id of ["#side-model-select", "#local-ai-model-select"]) {
+    assert.equal(await page.locator(id + " option").count(), 0);
+    assert.equal(await page.inputValue(id), "");
+    assert.ok(await page.isDisabled(id));
+  }
 }
 
 export async function verifyReadOnly(browser, url) {

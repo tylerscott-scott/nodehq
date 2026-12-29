@@ -569,7 +569,7 @@ function populateModelSelects(modelsBlock, activeModelName) {
   let models = modelsBlock?.models || [];
   let activeId = modelsBlock?.active_model_id;
   const singleActive = !models.length && typeof activeModelName === "string" && activeModelName.trim()
-    && !["Not connected", "Not configured", "No model loaded", "Unknown model"].includes(activeModelName.trim());
+    && !["Not connected", "Not configured", "No model loaded", "Unknown model", "llama-server model"].includes(activeModelName.trim());
   if (singleActive) {
     models = [{ id: "active", label: activeModelName.trim() }];
     activeId = "active";

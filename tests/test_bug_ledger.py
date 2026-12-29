@@ -28,22 +28,23 @@ HEADER = "| ID | Date | Symptom | Root cause | Fix | Regression test |\n|---|---
 OPEN_HEADER = "## Open bugs\n\n" + HEADER.replace("Fix | Regression test", "Reported in | Reproducer")
 
 
-def collect_guards(root: Path) -> dict[tuple[Path, str], str]:
+def collect_guards(root: Path) -> dict[tuple[Path, str], set[str]]:
     """Collect the entire suite even when the outer pytest invocation targets just the ledger."""
-    guards: dict[tuple[Path, str], str] = {}
+    guards: dict[tuple[Path, str], set[str]] = {}
 
     class Inventory:
         def pytest_collection_finish(self, session: pytest.Session) -> None:
             for item in session.items:
                 if not isinstance(item, pytest.Function) or item.cls is not None:
                     continue
-                if evaluate_skip_marks(item):
-                    continue
-                expected = evaluate_xfail_marks(item)
-                if expected and not (expected.run and expected.strict):
-                    continue
                 key = item.path, item.originalname or item.name
-                guards[key] = "open" if expected else "fixed"
+                statuses = guards.setdefault(key, set())
+                if evaluate_skip_marks(item):
+                    statuses.add("disabled")
+                elif expected := evaluate_xfail_marks(item):
+                    statuses.add("open" if expected.run and expected.strict else "disabled")
+                else:
+                    statuses.add("fixed")
 
     args = [str(root / "tests"), "--collect-only", "--import-mode=importlib", "-p", "no:cacheprovider"]
     if root != ROOT:
@@ -173,7 +174,7 @@ def check_ledger(text: str, root: Path, swift_tests: set[str] | None = None) -> 
     if python_refs:
         guards = collect_guards(root)
         for bug, path, name, state in python_refs:
-            assert guards.get((path, name)) == state, (
+            assert guards.get((path, name)) == {state}, (
                 f"{bug}: uncollected or disabled test or wrong status for {path.name}::{name}"
             )
 
@@ -282,6 +283,22 @@ test_hidden.__test__ = False
     for name in ("fixture", "skipped", "condition", "expected", "hidden"):
         with pytest.raises(AssertionError, match="uncollected or disabled"):
             check_ledger(sample(f"`tests/test_sample.py::test_{name}`"), tmp_path)
+
+
+@pytest.mark.parametrize("marker", ["skip", "xfail(strict=True)", "xfail(strict=False)", "xfail(run=False)"])
+@pytest.mark.parametrize("disabled_first", [True, False])
+def test_rejects_partly_disabled_guards(tmp_path: Path, marker: str, disabled_first: bool) -> None:
+    cases = [f"pytest.param(1, marks=pytest.mark.{marker})", "2"]
+    if not disabled_first:
+        cases.reverse()
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/test_example.py").write_text(
+        "import pytest\n"
+        f"@pytest.mark.parametrize('value', [{', '.join(cases)}])\n"
+        "def test_save(value): assert value\n"
+    )
+    with pytest.raises(AssertionError, match="uncollected or disabled"):
+        check_ledger(sample(), tmp_path)
 
 
 def test_tmux_guard_collects_without_binary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -429,6 +446,28 @@ def test_idle_readings_stop_at_model_change(measured: LocalAITelemetryService) -
     assert speed("one") is None
 
 
+@pytest.mark.parametrize("path", [None, "first/model.gguf"])
+def test_prefill_requires_the_same_model_path(measured: LocalAITelemetryService, path: str | None) -> None:
+    def idle(model_path: str) -> dict:
+        return measured.build_live_snapshot({}, {"model_path": model_path}, [], "", host_telemetry={})
+
+    idle("one")
+    props = {"model_path": path} if path else None
+    busy = measured.build_live_snapshot({}, props, [{"is_processing": True}],
+                                        "llamacpp:prompt_tokens_seconds 80", host_telemetry={})
+    assert busy["performance"]["prompt_tps"] == 80
+    if path:
+        assert idle(path)["performance"]["prompt_tps"] == 80
+    other = idle("second/model.gguf")
+    assert other["model"]["name"] == "model.gguf"
+    assert other["performance"]["prompt_tps"] is None
+    assert other["performance"].get("metrics_sources") is None
+
+    measured.record_speedtest({"model": "model.gguf", "avg_tps": 6})
+    assert idle("second/model.gguf")["performance"]["gen_tps"] == 6
+    assert idle("first/model.gguf")["performance"]["gen_tps"] is None
+
+
 def test_partial_poll_preserves_measurements(measured: LocalAITelemetryService) -> None:
     props = {"model_path": "one"}
     measured.build_live_snapshot({}, props, [{"is_processing": True}],
@@ -442,6 +481,22 @@ def test_average_is_not_a_peak(measured: LocalAITelemetryService) -> None:
     assert idle["performance"]["gen_tps"] == 4
     assert idle["performance"].get("peak_tps") is None
 
+    counters = "llamacpp:predicted_tokens_total 4000\nllamacpp:predicted_tokens_seconds_total 100"
+    props = {"model_path": "two"}
+    busy = [{"is_processing": True}]
+    live = measured.build_live_snapshot({}, props, busy, counters, host_telemetry={})
+    assert live["performance"]["gen_tps"] == 40
+    after = measured.build_live_snapshot({}, props, [], "", host_telemetry={})["performance"]
+    assert after["gen_tps"] == 40
+    assert after.get("peak_tps") is None
+    assert after["metrics_sources"] == {"gen_tps": "cached"}
+
+    measured.build_live_snapshot({}, props, busy, counters + "\nllamacpp:predicted_tokens_seconds 12", host_telemetry={})
+    measured.build_live_snapshot({}, props, busy, counters, host_telemetry={})
+    after = measured.build_live_snapshot({}, props, [], "", host_telemetry={})["performance"]
+    assert after["peak_tps"] == 12
+    assert after["metrics_sources"]["peak_tps"] == "cached"
+
 
 @pytest.mark.anyio
 async def test_active_name_requires_current_model(
@@ -452,8 +507,9 @@ async def test_active_name_requires_current_model(
     assert await measured.active_model_name() is None
 
 
-def test_placeholder_is_not_a_model(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(client.app.state.local_ai, "active_model_name", AsyncMock(return_value="No model loaded"))
+@pytest.mark.parametrize("name", ["No model loaded", "llama-server model"])
+def test_placeholder_is_not_a_model(client: TestClient, monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    monkeypatch.setattr(client.app.state.local_ai, "active_model_name", AsyncMock(return_value=name))
     assert client.get("/api/local-ai/models").json()["models"] == []
 
 

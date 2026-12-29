@@ -6,6 +6,7 @@ import math
 import re
 import time
 from collections import deque
+from itertools import count
 from pathlib import Path, PurePath
 from typing import Any, NamedTuple
 
@@ -209,8 +210,10 @@ class LocalAITelemetryService:
         self._demo_history: deque[dict[str, Any]] = deque(maxlen=history_size)
         self._demo_model_id = None
         self._readings: dict[str, _Reading] = {}
-        self._measured_model: str | None = None
+        self._measured_model: tuple[str, str] | None = None
         self._last_model_name: str | None = None
+        self._poll_order = count(1)
+        self._last_applied = 0
 
     def _ensure_demo_history(self, now: float, model: dict[str, Any]) -> None:
         if self._demo_model_id == model["id"]:
@@ -364,7 +367,10 @@ class LocalAITelemetryService:
         now: float | None = None,
         *,
         metrics_started_at: float | None = None,
+        poll_order: int | None = None,
     ) -> dict[str, Any]:
+        if poll_order is None:
+            poll_order = next(self._poll_order)
         t = now if now is not None else time.time()
         metrics = parse_prometheus_metrics(metrics_text or "")
         hw = host_telemetry if host_telemetry is not None else collect_host_telemetry()
@@ -372,18 +378,19 @@ class LocalAITelemetryService:
         def metric(name: str) -> float | None:
             return metrics.get(f"llamacpp:{name}", metrics.get(f"llamacpp_{name}"))
 
-        def throughput(kind: str) -> float | None:
+        def throughput(kind: str) -> tuple[float | None, bool]:
+            """Return the rate and whether it came from a gauge."""
             gauge = metric(f"{kind}_tokens_seconds")
             if gauge is not None:
-                return round(gauge, 1)
+                return round(gauge, 1), True
             return _counter_rate(
                 metrics,
                 (f"llamacpp:{kind}_tokens_total", f"llamacpp_{kind}_tokens_total"),
                 (f"llamacpp:{kind}_tokens_seconds_total", f"llamacpp_{kind}_tokens_seconds_total"),
-            )
+            ), False
 
-        gen_tps = throughput("predicted")
-        prompt_tps = throughput("prompt")
+        gen_tps, has_gen_gauge = throughput("predicted")
+        prompt_tps, _ = throughput("prompt")
         prompt_cum = metric("prompt_tokens_total")
         gen_cum = metric("predicted_tokens_total")
         if self.token_store is not None and (prompt_cum is not None or gen_cum is not None):
@@ -458,13 +465,11 @@ class LocalAITelemetryService:
             "mem_used_gb": hw.get("unified_mem_used_gb"),
             "draft_accept_pct": draft_accept_pct,
         }
-        self._live_history.append(point)
-
         status_str = str((health or {}).get("status", "ok"))
         generating = (active_slots is not None and active_slots > 0) or any(
             s.get("state") == "generating" for s in normalized_slots
         )
-        return self._apply_idle_fallback({
+        return self._finish_live_snapshot({
             "mode": "live",
             "telemetry_label": "Live",
             "reachable": True,
@@ -497,10 +502,9 @@ class LocalAITelemetryService:
                 "items": normalized_slots,
             },
             "hardware": hw,
-            "history": list(self._live_history),
-        }, generating)
+        }, point, poll_order, ("llama.cpp", model_path), generating=generating, has_gen_gauge=has_gen_gauge)
 
-    async def _ollama_snapshot(self, http: httpx.AsyncClient) -> dict[str, Any] | None:
+    async def _ollama_snapshot(self, http: httpx.AsyncClient, poll_order: int) -> dict[str, Any] | None:
         """Fallback for Ollama endpoints, which have no llama.cpp /health or /metrics."""
         try:
             r = await http.get(f"{self.base_url}/api/tags")
@@ -533,7 +537,6 @@ class LocalAITelemetryService:
             "mem_used_gb": hw.get("unified_mem_used_gb"),
             "draft_accept_pct": None,
         }
-        self._live_history.append(point)
         items = [
             {
                 "id": i,
@@ -576,9 +579,8 @@ class LocalAITelemetryService:
             "token_usage_24h": self._token_summary("live", t),
             "slots": {"active": None, "total": len(running) if running is not None else None, "queued": None, "items": items},
             "hardware": hw,
-            "history": list(self._live_history),
         }
-        return self._apply_idle_fallback(snapshot, False)
+        return self._finish_live_snapshot(snapshot, point, poll_order, ("ollama", name))
 
     def not_configured_snapshot(self) -> dict[str, Any]:
         t = time.time()
@@ -607,6 +609,9 @@ class LocalAITelemetryService:
         if not self.base_url:
             return await asyncio.to_thread(self.not_configured_snapshot)
 
+        # Order requests before any awaits. A delayed response can share the
+        # same displayed timestamp as a newer poll or throughput test.
+        poll_order = next(self._poll_order)
         close_client = client is None
         http = client or httpx.AsyncClient(timeout=1.5)
         try:
@@ -643,9 +648,10 @@ class LocalAITelemetryService:
             metrics_finished_at = time.time()
             return self.build_live_snapshot(health_data, props_data, slots_data, metrics_text,
                                             host_telemetry=await asyncio.to_thread(collect_host_telemetry),
-                                            now=metrics_finished_at, metrics_started_at=metrics_started_at)
+                                            now=metrics_finished_at, metrics_started_at=metrics_started_at,
+                                            poll_order=poll_order)
         except Exception as exc:
-            ollama = await self._ollama_snapshot(http)
+            ollama = await self._ollama_snapshot(http, poll_order)
             if ollama is not None:
                 return ollama
             hw = await asyncio.to_thread(collect_host_telemetry)
@@ -685,20 +691,9 @@ class LocalAITelemetryService:
             if close_client:
                 await http.aclose()
 
-    def _remember_model(self, snap: dict[str, Any]) -> None:
-        name = str((snap.get("model") or {}).get("name") or "").strip()
-        if snap.get("reachable") and name and name not in _PLACEHOLDER_MODEL_NAMES:
-            self._last_model_name = name
-        else:
-            # Unloaded or unreachable: never keep advertising a stale model.
-            self._last_model_name = None
-
     def _record_readings(
-        self, model: str | None, perf: dict[str, Any], source: str, now: float,
+        self, perf: dict[str, Any], source: str, now: float, *, has_gen_gauge: bool = False,
     ) -> None:
-        if self._measured_model not in (None, model):
-            self._readings.clear()
-        self._measured_model = model
         # Polls have no generation ID. Even two busy polls with the same rounded
         # timestamp can belong to different runs. Only the new fields are current.
         fields = ("gen_tps", "prompt_tps", "draft_accept_pct", "peak_tps")
@@ -708,19 +703,42 @@ class LocalAITelemetryService:
                     self._readings[key] = old._replace(source="cached")
         for key in fields:
             if perf.get(key) is not None:
-                self._readings[key] = _Reading(perf[key], source, now)
+                counter_average = key == "gen_tps" and source == "last_run" and not has_gen_gauge
+                self._readings[key] = _Reading(perf[key], "cached" if counter_average else source, now)
         speed = perf.get("gen_tps")
         peak = self._readings.get("peak_tps")
-        if source == "last_run" and speed is not None and (peak is None or speed > peak.value):
+        if source == "last_run" and has_gen_gauge and speed is not None and (peak is None or speed > peak.value):
             self._readings["peak_tps"] = _Reading(speed, source, now)
 
-    def _apply_idle_fallback(self, snap: dict[str, Any], generating: bool) -> dict[str, Any]:
+    def _finish_live_snapshot(
+        self, snap: dict[str, Any], point: dict[str, Any], poll_order: int,
+        model_id: tuple[str, str], *, generating: bool = False, has_gen_gauge: bool = False,
+    ) -> dict[str, Any]:
         """Cache raw measurements before filling gaps. Never feed idle values back into history."""
-        self._remember_model(snap)
-        if not snap.get("reachable"):
+        if poll_order <= self._last_applied:
+            snap["history"] = list(self._live_history)
             return snap
+        self._last_applied = poll_order
+        self._live_history.append(point)
+        snap["history"] = list(self._live_history)
+
+        name = snap["model"]["name"].strip()
+        if name in _PLACEHOLDER_MODEL_NAMES:
+            # Show unidentified live readings only in the poll that measured them.
+            self._readings.clear()
+            self._measured_model = self._last_model_name = None
+            return snap
+        # A throughput test can precede the first poll and only supply a label.
+        # Once identified, compare full paths even when filenames match.
+        same_model = (self._measured_model == model_id if self._measured_model is not None
+                      else self._last_model_name in (None, name))
+        if not same_model:
+            self._readings.clear()
+        self._measured_model = model_id
+        self._last_model_name = name
         perf = snap["performance"]
-        self._record_readings(self._last_model_name, perf, "last_run" if generating else "cached", snap["updated_at"])
+        self._record_readings(perf, "last_run" if generating else "cached", snap["updated_at"],
+                              has_gen_gauge=has_gen_gauge)
         if generating:
             return snap
         cached = {key: reading for key, reading in self._readings.items() if perf.get(key) is None}
@@ -740,7 +758,7 @@ class LocalAITelemetryService:
         return snap
 
     async def active_model_name(self) -> str | None:
-        """Name of the model currently loaded, from the last snapshot or a quick probe."""
+        """Probe the current model without changing the measurement cache."""
         if not self.base_url:
             return None
         try:
@@ -751,8 +769,7 @@ class LocalAITelemetryService:
                         props = r.json()
                         path = str(props.get("model_path") or props.get("model_alias") or "")
                         if path:
-                            self._last_model_name = friendly_model_name(path, props)
-                            return self._last_model_name
+                            return friendly_model_name(path, props)
                 except Exception:
                     pass
                 try:
@@ -762,7 +779,6 @@ class LocalAITelemetryService:
                         if running:
                             name = str(running[0].get("name") or running[0].get("model") or "")
                             if name:
-                                self._last_model_name = name
                                 return name
                 except Exception:
                     pass
@@ -773,6 +789,7 @@ class LocalAITelemetryService:
     def record_speedtest(self, result: dict[str, Any], now: float | None = None) -> None:
         """Push real measured live speed-test samples into live history and the 24h token store."""
         t = now if now is not None else time.time()
+        self._last_applied = next(self._poll_order)
         samples = result.get("samples") or []
         if not samples and result.get("avg_tps") is not None:
             samples = [{"tps": result["avg_tps"]}]
@@ -790,8 +807,11 @@ class LocalAITelemetryService:
                 "source": "speedtest",
             })
         name = str(result.get("model") or "").strip()
-        model = self._last_model_name if name in _PLACEHOLDER_MODEL_NAMES else name
-        self._record_readings(model, {**result, "gen_tps": result.get("avg_tps")}, "speedtest", round(t, 2))
+        if name not in _PLACEHOLDER_MODEL_NAMES and name != self._last_model_name:
+            self._readings.clear()
+            self._measured_model = None
+            self._last_model_name = name
+        self._record_readings({**result, "gen_tps": result.get("avg_tps")}, "speedtest", round(t, 2))
         # llama.cpp exposes cumulative /metrics counters, which already include
         # benchmark tokens. Never book llama.cpp benchmark tokens separately,
         # even when the benchmark runs before the first metrics scrape.

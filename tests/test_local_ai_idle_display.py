@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import dataclasses
+from unittest.mock import Mock
+
 import httpx
 import pytest
 
@@ -147,6 +150,51 @@ def test_prompt_only_poll_survives_next_generation():
     updated = svc.build_live_snapshot({}, {"model_path": "one"}, IDLE_SLOTS, "", host_telemetry={}, now=12)
     assert updated["performance"]["prompt_tps"] == 100
     assert updated["performance"]["metrics_sources"]["draft_accept_pct"] == "cached"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("older_model", ["one", "two"])
+async def test_delayed_poll_cannot_replace_newer_readings(monkeypatch, older_model):
+    svc = LocalAITelemetryService("http://example.invalid")
+    waiting, release = asyncio.Event(), asyncio.Event()
+    # Even the unrounded clock may return the same time for consecutive polls.
+    monkeypatch.setattr("nodehq.services.local_ai.time", Mock(time=lambda: 10.0))
+
+    async def host_lookup(collect):
+        if not waiting.is_set():
+            waiting.set()
+            await release.wait()
+        return {}
+
+    monkeypatch.setattr(asyncio, "to_thread", host_lookup)
+
+    async def poll(model, metrics=""):
+        responses = {
+            "/health": httpx.Response(200, json={}),
+            "/props": httpx.Response(200, json={"model_path": model}),
+            "/slots": httpx.Response(200, json=BUSY_SLOTS if metrics else IDLE_SLOTS),
+            "/metrics": httpx.Response(200, text=metrics),
+        }
+        transport = httpx.MockTransport(lambda request: responses[request.url.path])
+        async with httpx.AsyncClient(transport=transport) as client:
+            return await svc.get_snapshot(client=client)
+
+    async with asyncio.timeout(5):
+        older = asyncio.create_task(poll(older_model, "llamacpp:prompt_tokens_seconds 70"))
+        try:
+            await waiting.wait()
+            newer = await poll("one", "llamacpp:prompt_tokens_seconds 90\nllamacpp:predicted_tokens_seconds 12")
+            assert newer["performance"]["prompt_tps"] == 90
+        finally:
+            release.set()
+            delayed = await older
+        assert delayed["performance"]["prompt_tps"] == 70
+        idle = await poll("one")
+    perf = idle["performance"]
+    assert perf["prompt_tps"] == 90
+    assert perf["gen_tps"] == perf["peak_tps"] == 12
+    assert perf["metrics_source"] == "last_run"
+    assert [point["prompt_tps"] for point in idle["history"]] == [90, None]
 
 
 def test_idle_without_any_measurement_stays_blank():
