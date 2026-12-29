@@ -1028,7 +1028,13 @@ function renderTopology(data, forceRows = false, previousFocus = null) {
   // Move title and subtitle as a pair. Measure in viewBox units before
   // placing link pills so they also avoid the final caption positions.
   let crowded = false;
-  let cutouts = "";
+  const svgElement = (tag, attrs, text = null) => {
+    const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [name, value] of Object.entries(attrs)) el.setAttribute(name, String(value));
+    if (text !== null) el.textContent = String(text ?? "");
+    return el;
+  };
+  const cutouts = [];
   svg.querySelectorAll(".const-node").forEach((group, i) => {
     const labels = group.querySelectorAll("text");
     const maxWidth = stacked && !placed[i].hub ? CONST_W / 2 - 14 : CONST_W - 12;
@@ -1051,8 +1057,7 @@ function renderTopology(data, forceRows = false, previousFocus = null) {
       if (!clear()) rect.y = title.y - offset;
     }
     if (!clear()) crowded = true;
-    cutouts += '<rect x="' + (x - 3) + '" y="' + (rect.y - 3) + '" width="' + (w + 6) +
-      '" height="' + (h + 6) + '" fill="black"/>';
+    cutouts.push(svgElement("rect", { x: x - 3, y: rect.y - 3, width: w + 6, height: h + 6, fill: "black" }));
     labels.forEach(t => {
       t.setAttribute("x", x + w / 2);
       t.setAttribute("y", Number(t.getAttribute("y")) + rect.y - title.y);
@@ -1061,11 +1066,12 @@ function renderTopology(data, forceRows = false, previousFocus = null) {
   });
   // Never solve a collision by pushing a caption into another device's row.
   if (crowded && !stacked) return renderTopology(data, true, focusedId);
-  svg.querySelector("defs").insertAdjacentHTML("beforeend",
-    '<mask id="const-clearance" maskUnits="userSpaceOnUse" x="0" y="0" width="' + CONST_W +
-    '" height="' + CONST_H + '"><rect width="100%" height="100%" fill="white"/>' + cutouts + "</mask>");
+  const mask = svgElement("mask", { id: "const-clearance", maskUnits: "userSpaceOnUse",
+    x: 0, y: 0, width: CONST_W, height: CONST_H });
+  mask.append(svgElement("rect", { width: "100%", height: "100%", fill: "white" }), ...cutouts);
+  svg.querySelector("defs").append(mask);
   const placedPills = [];
-  let pillsSvg = "";
+  const pills = [];
   const hits = (rc) => {
     if (rc.x < 4 || rc.y < 4 || rc.x + rc.w > CONST_W - 4 || rc.y + rc.h > CONST_H - 4) return true;
     for (const o of obstacles) {
@@ -1098,16 +1104,27 @@ function renderTopology(data, forceRows = false, previousFocus = null) {
     if (!best) return renderTopology(data, true, focusedId);
     placedPills.push(best.rc);
     const anchorX = a.x + dx * best.t, anchorY = a.y + dy * best.t;
-    pillsSvg +=
-      '<g class="const-pill" data-link-to="' + escapeHtml(link.to) + '">' +
-      (Math.abs(best.off) > 20 ? '<line mask="url(#const-clearance)" x1="' + anchorX.toFixed(1) + '" y1="' + anchorY.toFixed(1) + '" x2="' + best.cxp.toFixed(1) + '" y2="' + best.cyp.toFixed(1) + '" stroke="' + stroke + '" stroke-opacity="0.35" stroke-width="1"/>' : "") +
-      '<circle mask="url(#const-clearance)" class="const-pulse" cx="' + anchorX.toFixed(1) + '" cy="' + anchorY.toFixed(1) + '" r="4" fill="' + stroke + '"/>' +
-      '<rect class="const-pill-bg" x="' + best.rc.x.toFixed(1) + '" y="' + best.rc.y.toFixed(1) + '" width="' + w + '" height="' + h + '" rx="9.5" fill="' + pal.labelBg + '" stroke="' + stroke + '" stroke-opacity="0.55"/>' +
-      '<text class="const-pill-text" x="' + best.cxp.toFixed(1) + '" y="' + (best.cyp + 3.6).toFixed(1) + '" text-anchor="middle" fill="' + pal.labelText + '" font-size="10.5" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, ui-sans-serif, system-ui, sans-serif">' + escapeHtml(text) + "</text>" +
-      "</g>";
+    const pill = svgElement("g", { class: "const-pill", "data-link-to": String(link.to ?? "") });
+    if (Math.abs(best.off) > 20) {
+      pill.append(svgElement("line", { mask: "url(#const-clearance)",
+        x1: anchorX.toFixed(1), y1: anchorY.toFixed(1), x2: best.cxp.toFixed(1), y2: best.cyp.toFixed(1),
+        stroke, "stroke-opacity": "0.35", "stroke-width": 1 }));
+    }
+    pill.append(
+      svgElement("circle", { mask: "url(#const-clearance)", class: "const-pulse",
+        cx: anchorX.toFixed(1), cy: anchorY.toFixed(1), r: 4, fill: stroke }),
+      svgElement("rect", { class: "const-pill-bg",
+        x: best.rc.x.toFixed(1), y: best.rc.y.toFixed(1), width: w, height: h, rx: 9.5,
+        fill: pal.labelBg, stroke, "stroke-opacity": "0.55" }),
+      svgElement("text", { class: "const-pill-text",
+        x: best.cxp.toFixed(1), y: (best.cyp + 3.6).toFixed(1), "text-anchor": "middle",
+        fill: pal.labelText, "font-size": 10.5, "font-weight": 600,
+        "font-family": "-apple-system, BlinkMacSystemFont, ui-sans-serif, system-ui, sans-serif" }, text),
+    );
+    pills.push(pill);
   }
   // Pills above lines, below node discs so a node always wins visually.
-  svg.querySelector(".const-node")?.insertAdjacentHTML("beforebegin", pillsSvg);
+  svg.querySelector(".const-node")?.before(...pills);
 
   svg.querySelectorAll(".const-node").forEach((g) => {
     const select = () => {
