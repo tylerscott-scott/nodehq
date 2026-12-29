@@ -94,6 +94,15 @@ export async function verifyReadOnly(browser, url) {
   const page = await browser.newPage();
   await page.goto(url);
   await visibleText(page, "#mode-label", "Read-only demo");
+  await page.click("#activity-open");
+  await page.waitForSelector("#activity-list li");
+  assert.ok(await page.isDisabled("#activity-test"));
+  assert.ok(await page.isDisabled("#activity-notify"));
+  assert.equal(await page.locator("[data-ack]").count(), 0);
+  await page.selectOption("#activity-kind", "device");
+  await page.selectOption("#activity-device", "mini-pc");
+  assert.equal(await page.locator("#activity-list li").count(), 1);
+  await page.click("#activity-close");
   await page.click("#tab-btn-files");
   for (const id of ["quick-upload-btn", "nodehq-upload-btn", "clipboard-push-btn", "clipboard-pull-btn",
     "run-speedtest-btn", "side-speedtest-btn", "wol-device-btn", "clipboard-paste", "transfer-pick-btn"]) {
@@ -222,6 +231,22 @@ export async function verifyLive(browser, url, screenshot, checkWidth) {
       errors.push(response.status() + " " + path);
     });
     const tab = name => page.click(mobile ? '.mobile-bottom-nav [data-tab="' + name + '"]' : "#tab-btn-" + name);
+    // Exercise opt-in and delivery without displaying a real system notification.
+    await page.addInitScript(() => {
+      window.alertProof = { prompts: 0, messages: [] };
+      Object.defineProperty(window, "Notification", {value: {
+        permission: "default",
+        async requestPermission() {
+          window.alertProof.prompts++;
+          return this.permission = "granted";
+        },
+      }});
+      Object.defineProperty(navigator, "serviceWorker", {value: {
+        async register() {
+          return { active: true, showNotification: (_, options) => window.alertProof.messages.push(options.body) };
+        },
+      }});
+    });
     const [meta] = await Promise.all([
       page.waitForResponse(res => new URL(res.url()).pathname === "/api/meta"),
       page.goto(url),
@@ -247,6 +272,27 @@ export async function verifyLive(browser, url, screenshot, checkWidth) {
     assert.equal((await refresh.json()).mode, "live");
     await page.waitForFunction(el => !el.isConnected, card);
     assert.ok(await page.locator("#refresh-btn:focus").count(), "Refresh stole focus back to the linked device");
+    await page.click("#activity-open");
+    assert.equal(await page.evaluate(() => window.alertProof.prompts), 0);
+    assert.ok(!await page.isChecked("#activity-notify"));
+    await page.check("#activity-notify");
+    await page.click("#activity-test");
+    await visibleText(page, "#activity-result", "Test alert added to the local feed.");
+    await page.waitForFunction(() => window.alertProof.messages.length > 0);
+    assert.deepEqual(await page.evaluate(() => window.alertProof), { prompts: 1, messages: ["NodeHQ test alert"] });
+    await page.selectOption("#activity-kind", "unread");
+    const testRow = page.locator("#activity-list li").filter({hasText: "NodeHQ test alert"});
+    await testRow.getByRole("button").waitFor();
+    assert.ok(await page.isVisible("#activity-badge"));
+    assert.ok(await page.locator("#activity-sheet").evaluate(el =>
+      el.matches(":modal") && el.scrollWidth <= el.clientWidth &&
+      el.querySelector(".activity-body").scrollWidth <= el.clientWidth));
+    await checkWidth(page, "activity " + width);
+    await screenshot(page, "activity-" + width + ".png");
+    await testRow.getByRole("button").click();
+    await testRow.waitFor({state: "detached"});
+    await page.keyboard.press("Escape");
+    await page.waitForSelector("#activity-open:focus");
     await tab("files");
     if (!mobile) {
       await verifyClipboard(page);

@@ -32,7 +32,7 @@ def configure_audit(settings: Settings) -> logging.Logger:
     logger = logging.Logger("nodehq.audit", level=logging.INFO)
     logger.propagate = False
     logger.addHandler(logging.StreamHandler())
-    if settings.hosted_demo:
+    if settings.demo_mode:
         return logger
     data_dir = Path("data") if str(settings.fleet_db_path) == ":memory:" else settings.fleet_db_path.parent
     path = settings.audit_log or data_dir / "audit.jsonl"

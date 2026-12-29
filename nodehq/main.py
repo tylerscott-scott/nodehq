@@ -14,7 +14,7 @@ from urllib.parse import quote
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.exceptions import RequestValidationError
 from fastapi.exception_handlers import request_validation_exception_handler
@@ -27,6 +27,8 @@ from nodehq import __version__
 from nodehq.audit import configure_audit, record
 from nodehq.config import Settings, enabled, load_settings, validate_bind
 from nodehq.security import PathTraversalError, is_denied_path_segment, verify_host, verify_mutating_origin, verify_request_access, verify_ws_access
+from nodehq.services.activity import Activity, ActivityHandler, DEVICE_ID, LIMIT
+from nodehq.services.alerts import AlertConfig, Alerts, deliver
 from nodehq.services.clipboard import ClipNotFound, Kind
 from nodehq.services.files import list_directory, preview_file, open_shared_file
 from nodehq.services.fleet import get_fleet_status
@@ -194,7 +196,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # Only the launcher controls both the actual listener and proxy-header handling.
         raise ValueError("Launch the no-auth preview with python -m nodehq or nodehq")
     docs = enabled("NODEHQ_ENABLE_DOCS")
+    demo_alerts = Alerts(Activity.demo(), AlertConfig())
+    alerts = demo_alerts if cfg.demo_mode else Alerts(Activity.live(cfg), AlertConfig.from_env())
     audit = configure_audit(cfg)
+    if not cfg.demo_mode:
+        audit.addHandler(ActivityHandler(alerts.activity))
 
     async def sweep_transfers() -> None:
         while True:
@@ -219,10 +225,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(app):
         sweep = asyncio.create_task(sweep_clipboards())
         transfer_sweep = asyncio.create_task(sweep_transfers())
+        monitor = asyncio.create_task(alerts.monitor(cfg))
         try:
             yield
         finally:
-            for task in (sweep, transfer_sweep):
+            for task in (sweep, transfer_sweep, monitor):
                 task.cancel()
                 with suppress(asyncio.CancelledError):
                     await task
@@ -233,6 +240,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                   redoc_url="/redoc" if docs else None, openapi_url="/openapi.json" if docs else None,
                   lifespan=lifespan)
     app.state.audit = audit
+    app.state.alerts = alerts
     app.state.settings = cfg
     app.state.token_store = TokenUsageStore(":memory:" if cfg.demo_mode else cfg.fleet_db_path)
     app.state.local_ai = LocalAITelemetryService(
@@ -327,14 +335,45 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "screen_control_enabled": cfg.screen_control_enabled and not cfg.allow_no_auth and not cfg.hosted_demo,
                 "read_only": cfg.hosted_demo}
 
+    @app.get("/api/alerts")
+    def api_alerts(demo: bool = False):
+        feed = demo_alerts if _is_demo(demo) else alerts
+        return {"mode": "demo" if _is_demo(demo) else "live", **feed.summary()}
+
+    @app.post("/api/alerts/test")
+    def api_alert_test(demo: bool = False):
+        if _is_demo(demo):
+            raise HTTPException(403, "Read-only demo")
+        return alerts.send_test()
+
+    @app.post("/api/alerts/{id}/ack")
+    def api_alert_ack(id: str, demo: bool = False):
+        if _is_demo(demo):
+            raise HTTPException(403, "Read-only demo")
+        alert = alerts.activity.acknowledge(id)
+        if alert is None:
+            raise HTTPException(404, "Alert not found")
+        return {"alert": alert}
+
+    @app.get("/api/timeline")
+    def api_timeline(limit: int = Query(100, ge=1, le=LIMIT), kind: str | None = None,
+                     device_id: str | None = None, demo: bool = False):
+        feed = demo_alerts if _is_demo(demo) else alerts
+        return {"mode": "demo" if _is_demo(demo) else "live",
+                "events": feed.activity.recent(limit, kind, device_id)}
+
     # --- Fleet & Constellation & WoL ---
     @app.get("/api/fleet")
-    def api_fleet(demo: bool | None = Query(default=None)) -> dict[str, Any]:
-        return get_fleet_status(
+    def api_fleet(background: BackgroundTasks, demo: bool | None = Query(default=None)) -> dict[str, Any]:
+        snapshot = get_fleet_status(
             demo=_is_demo(demo),
             windows_hostname=app.state.settings.windows_agent_hostname,
             wol_allowlist=cfg.wol_allowlist,
         )
+        if not _is_demo(demo):
+            for event in alerts.observe_fleet(snapshot):
+                background.add_task(deliver, alerts.config, event)
+        return snapshot
 
     @app.get("/api/fleet/topology")
     def api_fleet_topology(demo: bool | None = Query(default=None)) -> dict[str, Any]:
@@ -344,7 +383,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def api_fleet_wol(payload: dict[str, Any], demo: bool | None = Query(default=None)) -> dict[str, Any]:
         device_id = str(payload.get("device_id", "")).strip()
         try:
-            return app.state.v2.wake_device(device_id=device_id, demo=_is_demo(demo))
+            result = app.state.v2.wake_device(device_id=device_id, demo=_is_demo(demo))
+            if not _is_demo(demo):
+                alerts.activity.add("wake.sent", device_id if DEVICE_ID.fullmatch(device_id) else "host")
+            return result
         except (UnknownDeviceError, NodeHQError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -425,8 +467,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except SpeedtestBusyError as exc:
             raise HTTPException(409, str(exc)) from exc
         except SpeedtestUnavailableError as exc:
+            if not is_demo:
+                await asyncio.to_thread(alerts.activity.add, "job.failed")
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         if not is_demo and result.get("ok"):
+            await asyncio.to_thread(alerts.activity.add, "job.speedtest")
             app.state.local_ai.record_speedtest(result)
         return result
 
@@ -550,7 +595,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def api_upload_complete(payload: UploadComplete, demo: bool = False):
         manager = app.state.v2.uploads(_is_demo(demo))
         try:
-            return manager.complete(payload.upload_id, payload.sha256)
+            result = manager.complete(payload.upload_id, payload.sha256)
+            if not _is_demo(demo):
+                alerts.activity.add("transfer.complete")
+            return result
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
@@ -583,7 +631,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         store = _transfer_store(demo)
         if isinstance(store, JSONResponse):
             return store
-        return store.init(payload.name, payload.size, payload.sha256)
+        result = store.init(payload.name, payload.size, payload.sha256)
+        alerts.activity.add("transfer.started")
+        return result
 
     @app.get("/api/transfers/{transfer_id}")
     def api_transfer_status(transfer_id: str, demo: bool = False):
@@ -615,14 +665,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         store = _transfer_store(demo)
         if isinstance(store, JSONResponse):
             return store
-        return store.complete(transfer_id, payload.sha256)
+        return store.complete(transfer_id, payload.sha256, on_complete=lambda: alerts.activity.add("transfer.complete"))
 
     @app.delete("/api/transfers/{transfer_id}")
     def api_transfer_cancel(transfer_id: str, demo: bool = False):
         store = _transfer_store(demo)
         if isinstance(store, JSONResponse):
             return store
-        return store.cancel(transfer_id)
+        result = store.cancel(transfer_id)
+        alerts.activity.add("transfer.canceled")
+        return result
 
     @app.exception_handler(ClipNotFound)
     async def clip_not_found(request, exc):
@@ -672,6 +724,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def tmux_action(conn: HTTPConnection, event: str, demo: bool):
         if demo or terminal.mode != "tmux":
             yield
+            if not demo:
+                alerts.activity.add(event.replace("tmux.", "terminal."))
             return
         try:
             yield
@@ -848,21 +902,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/screen/input")
     def api_screen_input(request: Request, payload: dict[str, Any], demo: bool = False) -> dict[str, Any]:
+        effective = _is_demo(demo)
+
+        def audit_input(outcome: str) -> None:
+            if not effective:
+                record(request, "screen.input", outcome)
+
         try:
-            result = app.state.v2.handle_screen_input(payload, demo=_is_demo(demo))
+            result = app.state.v2.handle_screen_input(payload, demo=effective)
         except PermissionError as exc:
-            record(request, "screen.input", "disabled")
+            audit_input("disabled")
             raise HTTPException(403, str(exc), headers={"X-Screen-Status": "disabled"}) from exc
         except ScreenRateLimitError as exc:
-            record(request, "screen.input", "rate_limited")
+            audit_input("rate_limited")
             raise HTTPException(429, str(exc)) from exc
         except ValueError as exc:
-            record(request, "screen.input", "rejected")
+            audit_input("rejected")
             return JSONResponse({"ok": False, "applied": False, "detail": str(exc)}, status_code=400)
         except Exception:
-            record(request, "screen.input", "failed")
+            audit_input("failed")
             raise
-        record(request, "screen.input", "simulated" if _is_demo(demo) else "posted" if result["applied"] else "unavailable")
+        audit_input("posted" if result["applied"] else "unavailable")
         return result
 
     if STATIC_DIR.exists():

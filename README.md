@@ -136,6 +136,30 @@ The launcher reads environment variables and fills missing values from `.env`. V
 | `BLENDER_RENDER_DIR`, `BLENDER_LOG_PATH`, `BLENDER_TOTAL_FRAMES` | empty, empty, `240` | Render frame directory, optional progress log and expected frame count. |
 | `NODEHQ_TESTING` | unset | Reserved for pytest’s synthetic transport identities. |
 
+### Phone alerts and activity timeline (v1.3)
+
+Open the bell in the top bar to see **Activity & Alerts**. Filter by device or event type, or choose **Unacknowledged** to review the alerts counted on the bell. Acknowledging an alert clears it for everyone on this hub. The event stays in the timeline.
+
+**Delivery stays local by default.** The feed works without an account or a notification service. To see browser notifications, open NodeHQ over HTTPS, turn on **Browser notifications** and grant permission on that device. The dashboard polls every 15 seconds while open. Browsers can suspend background tabs. For delivery when the app is closed, configure a receiver on the host, restart NodeHQ and choose **Send test alert**. Demo previews use a read-only sample feed with delivery disabled.
+
+| Environment variable | Default | Purpose |
+| --- | --- | --- |
+| `NODEHQ_ALERT_NTFY_URL` | empty | Full topic URL on your ntfy server or ntfy.sh. Subscribe to the same topic on your phone. |
+| `NODEHQ_ALERT_NTFY_TOKEN` | empty | Optional bearer token sent only to ntfy. |
+| `NODEHQ_ALERT_WEBHOOK_URL` | empty | HTTP(S) receiver, including a tailnet service, Home Assistant, Discord or Slack webhook. Each JSON POST includes an `event` code and the same message in `text` and `content`. |
+| `NODEHQ_ALERT_GRACE_SECONDS` | `60` | Require repeated offline evidence over this interval. Set to 0 for immediate transitions. |
+| `NODEHQ_ALERT_COOLDOWN_SECONDS` | `300` | Minimum interval between alerts of the same type for one device. Recovery uses a separate cooldown. |
+| `NODEHQ_ALERT_DISK_PERCENT` | `90` | Usage threshold from 1 through 100 on the data volume or a peer reporting `disk_percent`. |
+| `NODEHQ_ALERT_STALL_SECONDS` | `900` | Seconds since the latest frame of an incomplete Blender render. Minimum 1. |
+
+Keep topic URLs, webhook URLs and tokens in the host’s private environment. Use HTTPS or a trusted private transport. A public topic can be read by anyone who knows its name. NodeHQ sends a short event description without device IDs, filenames, log text or commands. Receivers must accept a direct POST. NodeHQ ignores redirects and reports test delivery failures by channel.
+
+The live server samples every 30 seconds, even without a browser. The first fleet snapshot establishes a baseline. Missing peers and unavailable status snapshots do not count as offline. Disk and stall alerts rearm when usage drops or progress resumes. Set `BLENDER_RENDER_DIR` and `BLENDER_TOTAL_FRAMES` to track a render. Monitoring starts with the first frame and stops at the expected count. Choose a stall interval longer than a typical frame.
+
+The latest 500 events live in `state/activity.jsonl` beside the token database, outside the file share. NodeHQ replaces the file atomically. The feed includes device IDs, alert triggers and acknowledgements, terminal and job activity, wake requests, transfers and audit summaries. It omits audit identities, clipboard bodies and terminal contents. Repeated screen and terminal input events may be grouped. The separate audit log retains its original detail. With `NODEHQ_DB_PATH=:memory:`, the feed lasts until restart.
+
+The authenticated API exposes `GET /api/alerts` and `GET /api/timeline?kind=device&device_id=mini-pc&limit=25`. All timeline filters are optional. Results are newest first, with a default limit of 100 and a maximum of 500. Use `POST /api/alerts/test` or `POST /api/alerts/{id}/ack` in live mode.
+
 ### Shared files
 
 Drag and drop files onto the Transfers drop zone, or choose files there. Uploads are chunked and can be paused and resumed. NodeHQ verifies the completed file with SHA-256 before publishing it.
@@ -169,11 +193,10 @@ swift build -c release
 
 `swift run nodehq-notch` also launches it. See [companion/macos-notch/README.md](companion/macos-notch/README.md) for settings and smoke flags.
 
-## Roadmap (Coming in v1.2)
+## Roadmap
 
 1. An optional lightweight telemetry helper for live CPU, RAM, GPU, and disk readings from other Macs, Windows PCs, and Linux machines on your tailnet.
 2. Real service controls and a live log viewer for Docker, systemd, and launchd.
-3. Offline, render, and disk push alerts (Add-to-Home-Screen phone PWA is already shipped in v1.0).
 
 ## Privacy & Disclaimer
 

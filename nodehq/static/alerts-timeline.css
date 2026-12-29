@@ -1,0 +1,181 @@
+/* Keep the bell and sheet edge translucent, the reading surface opaque. */
+#activity-open {
+  min-height: 36px;
+  min-width: 44px;
+  justify-content: center;
+  background: rgba(255, 255, 255, .86);
+  border-color: rgba(255, 255, 255, .95);
+  color: #0057c2;
+  font: 600 13px var(--font-sans);
+  box-shadow: inset 0 1px white, 0 2px 8px rgba(7, 44, 90, .08);
+  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(16px);
+}
+#activity-badge {
+  min-width: 20px;
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  color: white;
+  background: #0066d6;
+  font-variant-numeric: tabular-nums;
+  line-height: 20px;
+}
+#activity-sheet {
+  --ink: #07162e;
+  --secondary: #475d76;
+  --action: #0057c2;
+  --divider: #dce6f1;
+  color-scheme: light;
+  color: var(--ink);
+  font: 15px/1.4 var(--font-sans);
+  background: rgba(242, 248, 255, .9);
+  border: 1px solid white;
+  border-radius: var(--radius-card);
+  margin: 16px 16px 16px auto;
+  width: min(480px, 100% - 32px);
+  max-width: none;
+  max-height: calc(100dvh - 32px);
+  padding: 0;
+  overflow: hidden;
+  box-shadow: 0 16px 56px rgba(7, 42, 91, .18);
+  -webkit-backdrop-filter: blur(24px);
+  backdrop-filter: blur(24px);
+  transform-origin: top right;
+}
+#activity-sheet[open] { display: flex; flex-direction: column; animation: activity-enter 200ms ease-out; }
+#activity-sheet::backdrop { background: rgba(11, 40, 76, .22); }
+@keyframes activity-enter {
+  from { opacity: 0; transform: translateY(-8px) scale(.98); }
+}
+#activity-sheet header, #activity-sheet .activity-toggle, #activity-list li {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+#activity-sheet header { padding: 8px 12px 8px 20px; border-bottom: 1px solid var(--divider); }
+#activity-title { margin: 0; letter-spacing: -.03em; font-size: 22px; }
+#activity-sheet .activity-body {
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: #fff;
+  padding: 0 20px env(safe-area-inset-bottom);
+}
+#activity-sheet section { padding: 16px 0; }
+#activity-sheet section + section { border-top: 1px solid var(--divider); }
+#activity-sheet h3 { font-size: 17px; margin: 0 0 8px; }
+#activity-sheet p { margin: 0; color: var(--secondary); font-size: 14px; }
+#activity-sheet p:empty { display: none; }
+#activity-sheet :is(#activity-error, #activity-result, #activity-empty) { margin-top: 12px; }
+#activity-sheet .activity-toggle { cursor: pointer; min-height: 44px; }
+#activity-notify {
+  appearance: none;
+  margin: 0;
+  padding: 3px;
+  width: 48px;
+  height: 28px;
+  border-radius: var(--radius-pill);
+  background: #738399;
+  cursor: pointer;
+}
+#activity-notify::before {
+  content: "";
+  display: block;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: white;
+  box-shadow: 0 1px 3px rgba(7, 22, 46, .18);
+  transition: transform 180ms ease-out;
+}
+#activity-notify:checked { background: var(--action); }
+#activity-notify:checked::before { transform: translateX(20px); }
+#activity-notify:disabled { background: #b5c2d1; }
+@media (forced-colors: active) {
+  #activity-notify { appearance: auto; }
+  #activity-notify::before { display: none; }
+}
+#activity-sheet button, #activity-sheet select {
+  min-height: 44px;
+  padding: 0 12px;
+  font: 600 14px var(--font-sans);
+  border: none;
+  color: var(--action);
+  background: transparent;
+  border-radius: var(--radius-pill);
+  cursor: pointer;
+}
+#activity-sheet button, #activity-open { transition: transform 160ms ease-out; }
+#activity-sheet button:enabled:hover, #activity-open:hover { background: #e7f2ff; }
+#activity-sheet button:enabled:active, #activity-open:active { transform: scale(.96); }
+#activity-sheet :disabled { cursor: default; }
+#activity-sheet #activity-test { background: var(--action); color: white; margin-top: 12px; padding: 0 18px; }
+#activity-sheet #activity-test:hover:enabled { background: #004aad; }
+#activity-sheet button:disabled, #activity-sheet #activity-test:disabled { color: var(--secondary); background: #eef3f9; }
+#activity-sheet :focus-visible, #activity-open:focus-visible { outline: 3px solid #0066d6; outline-offset: 2px; }
+.activity-filters { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+#activity-sheet select {
+  min-width: 0;
+  width: 100%;
+  color: var(--ink);
+  background: #eef5fc;
+  text-overflow: ellipsis;
+  font-weight: 500;
+  border-radius: 12px;
+}
+#activity-list { margin: 8px 0 0; padding: 0; list-style: none; }
+#activity-list li { position: relative; padding: 12px 0 12px 18px; }
+#activity-list li + li { border-top: 1px solid var(--divider); }
+#activity-list li::before {
+  position: absolute;
+  content: "";
+  left: 0;
+  top: 19px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  border: 1px solid #657d98;
+}
+#activity-list .activity-unread { font-weight: 600; }
+#activity-list .activity-unread::before { border-color: var(--action); background: var(--action); }
+#activity-list div { min-width: 0; overflow-wrap: anywhere; }
+#activity-list small {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  font-size: 13px;
+  font-weight: 400;
+  margin-top: 4px;
+  color: var(--secondary);
+}
+#activity-list time { font-variant-numeric: tabular-nums; }
+#activity-list button { padding-inline: 6px; }
+@media (max-width: 640px) {
+  #activity-open { min-height: 44px; padding: 0 8px; }
+  #activity-open span:first-of-type { display: none; }
+  #activity-sheet {
+    width: 100%;
+    margin: auto 0 0;
+    max-height: calc(94dvh - env(safe-area-inset-top));
+    border-radius: var(--radius-card) var(--radius-card) 0 0;
+    transform-origin: bottom center;
+  }
+  #activity-sheet select { font-size: 16px; padding-inline: 8px; }
+  #activity-sheet .activity-body { padding-inline: 16px; }
+}
+@media (max-width: 510px) {
+  .topbar .top-status { display: none; }
+  .topbar .topbar-right { gap: 6px; }
+}
+@media (max-width: 370px) {
+  .topbar .brand-name { display: none; }
+  #activity-list li { flex-wrap: wrap; gap: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #activity-sheet[open] { animation: none; }
+  #activity-sheet button:enabled:active, #activity-open:active { transform: none; }
+}
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  #activity-sheet, #activity-open { background: white; -webkit-backdrop-filter: none; backdrop-filter: none; }
+  #activity-sheet { --secondary: #18304c; --divider: #647991; --action: #004aad; }
+}

@@ -1,4 +1,5 @@
 import { initClipboard } from "./clipboard.js";
+import { initActivity } from "./alerts-timeline.js";
 import { liveDeviceSlug, showDeviceQR } from "./qr.js";
 import { initTransfers } from "./transfers.js";
 import { Sha256 } from "./sha256.js";
@@ -1812,6 +1813,7 @@ async function init() {
     return;
   }
   syncDemoUI();
+  initActivity({ apiUrl, demo: state.demo, fleetDevices });
   updateClocks();
   setInterval(updateClocks, 15000);
 
@@ -1875,7 +1877,7 @@ async function init() {
   qs("cmd-modal").addEventListener("click", (e) => { if (e.target === qs("cmd-modal")) closeCmdPalette(); });
   qs("cmd-filter-input").addEventListener("input", () => { cmdState.selectedIdx = 0; renderCmdList(); });
   document.addEventListener("keydown", (e) => {
-    if (qs("clipboard-editor")?.open) return;
+    if (qs("clipboard-editor")?.open || qs("activity-sheet").open) return;
     if (document.querySelector(".qr-sheet[open]")) return;
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
