@@ -14,9 +14,15 @@ from nodehq.services import tailscale, terminal
 
 def _clear_nodehq_env(monkeypatch):
     for key in list(os.environ):
-        if key.startswith("NODEHQ_") or key in {"DEMO", "PORT", "TERMINAL_MODE"}:
-            monkeypatch.delenv(key, raising=False)
+        if key.startswith("NODEHQ_") or key in {
+            "DEMO", "PORT", "TERMINAL_MODE", "LLAMA_SERVER_URL", "LOCAL_LLM_URL", "LOCAL_LLM_LABEL",
+            "TAILSCALE_ALLOWED_USERS", "WINDOWS_AGENT_HOSTNAME", "SCREEN_VNC_URL", "SCREEN_VNC_LABEL",
+            "CLOUD_INPUT_USD_PER_1M", "CLOUD_OUTPUT_USD_PER_1M", "BLENDER_TOTAL_FRAMES",
+            "BLENDER_RENDER_DIR", "BLENDER_LOG_PATH",
+        }:
+            monkeypatch.delenv(key)
     monkeypatch.setenv("NODEHQ_TESTING", "1")
+    monkeypatch.setattr("nodehq.config.load_wol_allowlist", dict)
 
 
 def test_blank_numeric_env_falls_back_to_default(monkeypatch):
@@ -179,8 +185,11 @@ def test_shell_demo_alias_wins_over_dotenv_default_off(monkeypatch, tmp_path):
 
 
 def test_dotenv_quoted_values_with_trailing_comments(monkeypatch, tmp_path):
-    monkeypatch.delenv("NODEHQ_PORT", raising=False)
-    monkeypatch.delenv("LOCAL_LLM_LABEL", raising=False)
+    monkeypatch.chdir(tmp_path)
+    _clear_nodehq_env(monkeypatch)
+    for name in ("NODEHQ_PORT", "LOCAL_LLM_LABEL"):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
     config = tmp_path / "settings.txt"
     config.write_text(
         '\ufeffexport NODEHQ_PORT="9123" # custom port\n'
@@ -195,6 +204,7 @@ def test_dotenv_quoted_values_with_trailing_comments(monkeypatch, tmp_path):
 @pytest.mark.parametrize("quote", ['"', "'"])
 def test_dotenv_comment_ending_in_value_quote(monkeypatch, tmp_path, quote):
     monkeypatch.chdir(tmp_path)
+    _clear_nodehq_env(monkeypatch)
     # Register cleanup even if the label was absent before the parser added it.
     monkeypatch.setenv("LOCAL_LLM_LABEL", "")
     monkeypatch.delenv("LOCAL_LLM_LABEL")

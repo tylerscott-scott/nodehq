@@ -66,8 +66,23 @@ def masked(source: str) -> str:
 def browser_guards(path: Path) -> set[str]:
     """Follow the runner's withServer registrations and awaited scenario calls."""
     runner = path.with_name("verify.mjs")
+
+    def executable(source: str) -> str:
+        # Ignore nested blocks hidden behind a literal false condition.
+        code = masked(source)
+        condition = r"\bif\s*\(\s*(?:false|0)\s*\)\s*"
+        code = re.sub(condition + r"await [^;]+;", " ", code)
+        for match in reversed(list(re.finditer(condition + r"\{", code))):
+            depth = 1
+            for closing in re.finditer(r"[{}]", code[match.end():]):
+                depth += 1 if closing[0] == "{" else -1
+                if not depth:
+                    code = code[:match.start()] + code[match.end() + closing.end():]
+                    break
+        return code
+
     source = runner.read_text()
-    entry = masked(source)
+    entry = executable(source)
     server = re.search(r"^async function withServer\(mode, (\w+)\) \{(.*?)^\}", entry, re.M | re.S)
     if not server or not re.search(rf"^ +await {server[1]}\(url\);?\s*$", server[2], re.M):
         return set()
@@ -76,7 +91,7 @@ def browser_guards(path: Path) -> set[str]:
     local: set[str] = set()
     exports: set[str] = set()
     for module in {runner, path}:
-        code = masked(module.read_text())
+        code = executable(module.read_text())
         for match in re.finditer(r"^(export )?async function (verify\w+)\([^\n]*\) \{(.*?)^\}", code, re.M | re.S):
             exported, name, body = match.groups()
             functions[name] = set(re.findall(r"^ +await (verify\w+)\(", body, re.M))
@@ -336,9 +351,11 @@ async function verifyClipboard(page) {
         with pytest.raises(AssertionError, match="missing test"):
             check_ledger(ref, tmp_path)
     runner.write_text(original)
-    scenarios.write_text(source.replace("  await", "  // await"))
-    with pytest.raises(AssertionError, match="missing test"):
-        check_ledger(ref, tmp_path)
+    call = "await verifyClipboard(page);"
+    for replacement in ("// " + call, "if (false) {\n    " + call + "\n  }", "if (false)\n    " + call):
+        scenarios.write_text(source.replace(call, replacement))
+        with pytest.raises(AssertionError, match="missing test"):
+            check_ledger(ref, tmp_path)
 
 
 def test_rejects_disabled_or_undiscovered_swift_tests(tmp_path: Path) -> None:
@@ -627,21 +644,41 @@ def test_audit_environment_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyP
     checkout.mkdir()
     monkeypatch.chdir(checkout)
     monkeypatch.setenv("ISOLATION_SENTINEL", "unchanged")
+    inventory = tmp_path / "inventory.json"
+    inventory.write_text("{}")
+    reader = Mock(return_value={})
+    monkeypatch.setattr("nodehq.devices._read_devices", reader)
+    monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(inventory))
     original = os.environ
     file_root = os.environ["FILE_BROWSER_ROOT"]
     audit = runpy.run_path(str(ROOT / "tests/test_audit_edge_cases.py"))
-    audit["test_dotenv_comment_ending_in_value_quote"](monkeypatch, tmp_path, quote)
+    for port in ("9123", "invalid"):
+        monkeypatch.setenv("NODEHQ_PORT", port)
+        with monkeypatch.context() as isolated:
+            audit["test_dotenv_comment_ending_in_value_quote"](isolated, tmp_path, quote)
+            assert os.environ is original
+            assert os.environ["FILE_BROWSER_ROOT"] == file_root
+        with monkeypatch.context() as isolated:
+            assert _wizard_root(tmp_path, isolated, "sample") == tmp_path / "sample"
+        reader.assert_not_called()
+        assert os.environ["NODEHQ_PORT"] == port
     assert not list(checkout.iterdir())
     assert os.environ is original
     assert os.environ["ISOLATION_SENTINEL"] == "unchanged"
     assert os.environ["FILE_BROWSER_ROOT"] == file_root
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="A quoted hash can start a comment inside a wizard value")
-def test_wizard_quote_before_hash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def _wizard_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, folder: str) -> Path:
     monkeypatch.chdir(tmp_path)
+    audit = runpy.run_path(str(ROOT / "tests/test_audit_edge_cases.py"))
+    audit["_clear_nodehq_env"](monkeypatch)
     monkeypatch.delenv("FILE_BROWSER_ROOT")
-    folder = 'Lab "fast" #2'
     config = tmp_path / "settings.txt"
     config.write_text(dotenv_line("FILE_BROWSER_ROOT", folder), encoding="utf-8")
-    assert load_settings(config).file_browser_root == tmp_path / folder
+    return load_settings(config).file_browser_root
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="A quoted hash can start a comment inside a wizard value")
+def test_wizard_quote_before_hash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    folder = 'Lab "fast" #2'
+    assert _wizard_root(tmp_path, monkeypatch, folder) == tmp_path / folder

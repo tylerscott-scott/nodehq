@@ -49,6 +49,8 @@ class _Reading(NamedTuple):
     value: float
     source: str
     measured_at: float
+    order: int
+    run_order: int
 
 
 # Handles quoted label values containing spaces/braces, optional trailing timestamp,
@@ -135,16 +137,24 @@ def extract_draft_acceptance(
     return _slot_draft_acceptance(slots_list)
 
 
+def draft_counts(slot: dict[str, Any]) -> tuple[int, int]:
+    """Use a complete pair from one source. Zero accepted tokens is a reading."""
+    timings = slot.get("timings") if isinstance(slot.get("timings"), dict) else {}
+    for accepted, total in ((slot.get("n_accept"), slot.get("n_draft")),
+                            (timings.get("draft_n_accepted"), timings.get("draft_n"))):
+        acc, count = _safe_float(accepted), _safe_float(total)
+        if acc is not None and count is not None and count > 0 and 0 <= acc <= count:
+            return int(acc), int(count)
+    return 0, 0
+
+
 def _slot_draft_acceptance(slots_list: list[dict[str, Any]]) -> tuple[float | None, int | None, int | None]:
     slot_acc = 0
     slot_tot = 0
     for slot in slots_list:
-        timings = slot.get("timings") if isinstance(slot.get("timings"), dict) else {}
-        tot = slot.get("n_draft") or timings.get("draft_n") or 0
-        acc = slot.get("n_accept") or timings.get("draft_n_accepted") or 0
-        if tot > 0:
-            slot_tot += int(tot)
-            slot_acc += int(acc)
+        acc, tot = draft_counts(slot)
+        slot_tot += tot
+        slot_acc += acc
     if slot_tot > 0:
         pct = round(min(100.0, max(0.0, (slot_acc / slot_tot) * 100.0)), 1)
         return pct, slot_acc, slot_tot
@@ -199,6 +209,10 @@ def _ollama_manifest_name(digest: str) -> str | None:
     return None
 
 
+def llama_model_path(props: dict[str, Any]) -> str:
+    return str(props.get("model_path") or props.get("model_alias") or "").replace("\\", "/")
+
+
 def friendly_model_name(model_path: str, props: dict[str, Any] | None = None) -> str:
     """Human-friendly model display name; never returns a raw sha256-<digest> blob name."""
     import os
@@ -235,12 +249,16 @@ class LocalAITelemetryService:
         self.token_store = token_store
         self.cloud_input_usd_per_1m = cloud_input_usd_per_1m
         self.cloud_output_usd_per_1m = cloud_output_usd_per_1m
-        self._live_history: deque[dict[str, Any]] = deque(maxlen=history_size)
+        self._live_history: deque[tuple[int, dict[str, Any]]] = deque(maxlen=history_size)
         self._demo_history: deque[dict[str, Any]] = deque(maxlen=history_size)
         self._demo_model_id = None
         self._readings: dict[str, _Reading] = {}
         self._measured_model: ModelId | None = None
-        self._last_applied = 0
+        self._model_order = 0
+        self._model_boundary = 0
+        self._latest_measurement = 0
+        self._latest_benchmark = 0
+        self._counter_orders: dict[str, int] = {}
 
     def _ensure_demo_history(self, now: float, model: dict[str, Any]) -> None:
         if self._demo_model_id == model["id"]:
@@ -396,6 +414,8 @@ class LocalAITelemetryService:
         metrics_started_at: float | None = None,
         poll_order: int | None = None,
         model_order: int | None = None,
+        slot_order: int | None = None,
+        slots_started_at: float | None = None,
     ) -> dict[str, Any]:
         if poll_order is None:
             poll_order = measurement_order()
@@ -419,27 +439,28 @@ class LocalAITelemetryService:
 
         gen_tps, has_gen_gauge = throughput("predicted")
         prompt_tps, has_prompt_gauge = throughput("prompt")
-        prompt_cum = metric("prompt_tokens_total")
-        gen_cum = metric("predicted_tokens_total")
-        if self.token_store is not None and (prompt_cum is not None or gen_cum is not None):
+
+        def counter(name: str) -> int | None:
+            # The persistent store compares wall times across processes. Within
+            # this worker, a late response can tie that clock and mimic a reset.
+            value = metric(name)
+            if value is None or value < 0 or poll_order <= self._counter_orders.get(name, 0):
+                return None
+            self._counter_orders[name] = poll_order
+            return int(value)
+
+        if self.token_store is not None:
             self.token_store.record_cumulative(
-                "live",
-                int(prompt_cum) if prompt_cum is not None else None,
-                int(gen_cum) if gen_cum is not None else None,
+                "live", counter("prompt_tokens_total"), counter("predicted_tokens_total"),
                 ts=t, source=self._counter_source, started_at=metrics_started_at,
             )
 
         props = props or {}
         default_gen = props.get("default_generation_settings") or {}
         ctx_total = default_gen.get("n_ctx") or props.get("n_ctx")
-        model_path = str(props.get("model_path") or props.get("model_alias") or "llama-server model").replace("\\", "/")
+        model_path = llama_model_path(props) or "llama-server model"
         model_name = friendly_model_name(model_path, props)
         model_id = ModelId("llama.cpp", model_path)
-        # A switch observed while /slots was pending invalidates this poll's
-        # earlier model lookup, even if its metrics request started later.
-        if model_order is not None and model_order < self._last_applied and model_id != self._measured_model:
-            poll_order = model_order
-
         slots_list = _normalize_slots_payload(slots_raw)
         # Only /metrics totals are cumulative. Slot timings describe a request.
         draft_accept_pct, draft_accepted, draft_total = extract_draft_acceptance(metrics, [])
@@ -450,8 +471,11 @@ class LocalAITelemetryService:
             aggregates.add("prompt_tps")
         if draft_total is not None:
             aggregates.add("draft_accept_pct")
+        draft_stamp = None
         if draft_accept_pct is None:
             draft_accept_pct, draft_accepted, draft_total = _slot_draft_acceptance(slots_list)
+            if draft_accept_pct is not None and slot_order is not None:
+                draft_stamp = (slot_order, round(slots_started_at if slots_started_at is not None else t, 2))
 
         normalized_slots: list[dict[str, Any]] = []
         slot_states_measured = True
@@ -475,8 +499,7 @@ class LocalAITelemetryService:
                 ctx_used = max(ctx_used or 0, int(n_past))
 
             timings = slot.get("timings") if isinstance(slot.get("timings"), dict) else {}
-            s_tot = int(slot.get("n_draft") or timings.get("draft_n") or 0)
-            s_acc = int(slot.get("n_accept") or timings.get("draft_n_accepted") or 0)
+            s_acc, s_tot = draft_counts(slot)
             slot_draft_pct = round((s_acc / s_tot) * 100.0, 1) if s_tot > 0 else draft_accept_pct
 
             normalized_slots.append(
@@ -545,7 +568,9 @@ class LocalAITelemetryService:
                 "items": normalized_slots,
             },
             "hardware": hw,
-        }, point, poll_order, model_id, generating=generating, aggregates=aggregates)
+        }, point, poll_order, model_id, generating=generating, aggregates=aggregates,
+            model_order=model_order, draft_stamp=draft_stamp,
+            measured_at=round(metrics_started_at if metrics_started_at is not None else t, 2))
 
     async def _ollama_snapshot(self, http: httpx.AsyncClient) -> dict[str, Any] | None:
         """Fallback for Ollama endpoints, which have no llama.cpp /health or /metrics."""
@@ -661,18 +686,22 @@ class LocalAITelemetryService:
             health_res.raise_for_status()
             health_data = health_res.json()
 
-            props_data = None
+            async def read_props() -> dict[str, Any]:
+                try:
+                    response = await http.get(f"{self.base_url}/props")
+                    props = response.json() if response.status_code == 200 else None
+                    if isinstance(props, dict):
+                        return props
+                except (httpx.HTTPError, OSError, ValueError):
+                    pass
+                return {}
+
             slots_data = None
             metrics_text = None
-
             model_order = measurement_order()
-            try:
-                r = await http.get(f"{self.base_url}/props")
-                if r.status_code == 200:
-                    props_data = r.json()
-            except Exception:
-                pass
-
+            props_data = await read_props()
+            slot_order = measurement_order()
+            slots_started_at = time.time()
             try:
                 r = await http.get(f"{self.base_url}/slots")
                 if r.status_code == 200:
@@ -692,10 +721,17 @@ class LocalAITelemetryService:
                 pass
 
             metrics_finished_at = time.time()
+            # Neither measurement endpoint identifies the loaded model. Discard
+            # a mixed scrape if the server changed while the requests ran.
+            if props_data and (metrics_text or slots_data):
+                confirmed = await read_props()
+                if llama_model_path(confirmed) != llama_model_path(props_data):
+                    props_data, slots_data, metrics_text = {}, None, None
             return self.build_live_snapshot(health_data, props_data, slots_data, metrics_text,
                                             host_telemetry=await asyncio.to_thread(collect_host_telemetry),
                                             now=metrics_finished_at, metrics_started_at=metrics_started_at,
-                                            poll_order=poll_order, model_order=model_order)
+                                            poll_order=poll_order, model_order=model_order,
+                                            slot_order=slot_order, slots_started_at=slots_started_at)
         except Exception as exc:
             ollama = await self._ollama_snapshot(http)
             if ollama is not None:
@@ -731,58 +767,121 @@ class LocalAITelemetryService:
                 "token_usage_24h": self._token_summary("live", t),
                 "slots": {"active": None, "total": None, "queued": None, "items": []},
                 "hardware": hw,
-                "history": list(self._live_history),
+                "history": self._history(),
             }
         finally:
             if close_client:
                 await http.aclose()
 
-    def _record_readings(
-        self, perf: dict[str, Any], source: str, now: float, *, aggregates: AbstractSet[str] = frozenset(),
-    ) -> None:
-        # Polls have no generation ID. Even two busy polls with the same rounded
-        # timestamp can belong to different runs. Only the new fields are current.
-        fields = ("gen_tps", "prompt_tps", "draft_accept_pct", "peak_tps")
-        if source != "cached" or any(perf.get(key) is not None for key in fields):
-            for key, old in self._readings.items():
-                if old.source == "last_run" or source == "speedtest":
-                    self._readings[key] = old._replace(source="cached")
-        for key in fields:
-            if perf.get(key) is not None:
-                self._readings[key] = _Reading(perf[key], "cached" if key in aggregates else source, now)
-        speed = perf.get("gen_tps")
-        peak = self._readings.get("peak_tps")
-        if (source == "last_run" and "gen_tps" not in aggregates and speed is not None
-                and (peak is None or speed > peak.value)):
-            self._readings["peak_tps"] = _Reading(speed, source, now)
-
-    def _select_model(self, model_id: ModelId | None) -> None:
+    def _select_model(self, model_id: ModelId | None, order: int) -> bool:
+        # An older observation may fill gaps for the current model, but never
+        # cross an intervening switch (including A -> B -> A or an unload).
+        if order <= self._model_order:
+            return order > self._model_boundary and model_id == self._measured_model
         if model_id != self._measured_model:
+            self._model_boundary = self._model_order
             self._readings.clear()
+            self._latest_measurement = self._latest_benchmark = 0
+            if model_id is not None:
+                self._live_history.clear()
             self._measured_model = model_id
+        self._model_order = order
+        return True
+
+    def _history(self) -> list[dict[str, Any]]:
+        return [point for _, point in self._live_history]
+
+    def _add_history(self, order: int, points: list[dict[str, Any]]) -> None:
+        # Worker delivery can lag behind several polls. Keep the bounded chart
+        # in measurement order even when every wall-clock timestamp is equal.
+        entries = [(order, point) for point in points]
+        if not self._live_history or self._live_history[-1][0] <= order:
+            self._live_history.extend(entries)
+        else:
+            self._live_history = deque(sorted([*self._live_history, *entries], key=lambda item: item[0]),
+                                       maxlen=self._live_history.maxlen)
+
+    def _record_readings(
+        self, perf: dict[str, Any], source: str, order: int, now: float, *,
+        aggregates: AbstractSet[str] = frozenset(), draft_stamp: tuple[int, float] | None = None,
+    ) -> bool:
+        """Merge only observed fields. A missing value has no ordering weight."""
+        incoming: dict[str, _Reading] = {}
+        # A slot and a gauge in one poll describe the same observed run, but
+        # compete with other polls according to their own endpoint order.
+        for key in ("gen_tps", "prompt_tps", "draft_accept_pct", "peak_tps"):
+            if perf.get(key) is None:
+                continue
+            seq, ts = draft_stamp if key == "draft_accept_pct" and draft_stamp else (order, now)
+            incoming[key] = _Reading(perf[key], "cached" if key in aggregates else source, ts, seq, order)
+        if not incoming:
+            return False
+
+        # Only a measured generation gauge can establish a live peak.
+        speed = incoming.get("gen_tps")
+        if speed and speed.source == "last_run":
+            incoming["peak_tps"] = speed
+
+        self._latest_measurement = max(self._latest_measurement, order)
+        if source == "speedtest":
+            self._latest_benchmark = max(self._latest_benchmark, order)
+        changed = False
+        for key, reading in incoming.items():
+            old = self._readings.get(key)
+            # The peak is the highest sample for this model, even if the
+            # fastest run arrives late. Break ties with the measurement order.
+            if old is not None:
+                if key == "peak_tps":
+                    if (reading.value, reading.order) <= (old.value, old.order):
+                        continue
+                elif reading.order <= old.order:
+                    continue
+            self._readings[key] = reading
+            changed = True
+        # A later partial run ages only earlier run labels. A benchmark stays
+        # the latest test until another benchmark, regardless of poll traffic.
+        for key, reading in self._readings.items():
+            if ((reading.source == "last_run" and reading.run_order < self._latest_measurement)
+                    or (reading.source == "speedtest" and reading.order < self._latest_benchmark)):
+                self._readings[key] = reading._replace(source="cached")
+        return changed
 
     def _finish_live_snapshot(
         self, snap: dict[str, Any], point: dict[str, Any], poll_order: int,
         model_id: ModelId, *, generating: bool = False, aggregates: AbstractSet[str] = frozenset(),
+        model_order: int | None = None, draft_stamp: tuple[int, float] | None = None,
+        measured_at: float | None = None,
     ) -> dict[str, Any]:
-        """Only fresh polls write. Any idle response can fill gaps for the same model."""
         perf = snap["performance"]
         identified = snap["model"]["name"].strip() not in _PLACEHOLDER_MODEL_NAMES
-        if poll_order > self._last_applied:
-            self._last_applied = poll_order
-            self._live_history.append(point)
-            self._select_model(model_id if identified else None)
-            if identified:
-                self._record_readings(perf, "last_run" if generating else "cached", snap["updated_at"],
-                                      aggregates=aggregates)
-        snap["history"] = list(self._live_history)
+        current = self._select_model(model_id if identified else None, model_order or poll_order)
+        timestamp = measured_at if measured_at is not None else snap["updated_at"]
+        if current:
+            point_order = poll_order
+            if draft_stamp and perf["gen_tps"] is None and perf["prompt_tps"] is None:
+                point_order, timestamp = draft_stamp
+            changed = identified and self._record_readings(
+                perf, "last_run" if generating else "cached", point_order, timestamp,
+                aggregates=aggregates, draft_stamp=draft_stamp,
+            )
+            if changed or not self._live_history or point_order > self._live_history[-1][0]:
+                point["ts"] = timestamp
+                self._add_history(point_order, [point])
+        snap["history"] = self._history() if current else []
         if aggregates:
             perf["metrics_sources"] = dict.fromkeys(sorted(aggregates), "aggregate")
-            perf["metrics_measured_at"] = dict.fromkeys(sorted(aggregates), snap["updated_at"])
+            perf["metrics_measured_at"] = dict.fromkeys(sorted(aggregates), timestamp)
             perf["metrics_source"] = "aggregate"
-        if generating or not identified or model_id != self._measured_model:
+        if generating or not identified or not current:
             return snap
-        cached = {key: reading for key, reading in self._readings.items() if perf.get(key) is None}
+        cached = {}
+        for key, reading in self._readings.items():
+            order = draft_stamp[0] if key == "draft_accept_pct" and draft_stamp else poll_order
+            if perf.get(key) is None or reading.order > order:
+                cached[key] = reading
+        if "draft_accept_pct" in cached:
+            # Never display stale counts beside a different cached percentage.
+            perf["draft_accepted"] = perf["draft_total"] = None
         if cached:
             perf.update({key: reading.value for key, reading in cached.items()})
             # Keep the original wire format: peak is separate from the three live fields.
@@ -808,7 +907,7 @@ class LocalAITelemetryService:
                     r = await http.get(f"{self.base_url}/props")
                     if r.status_code == 200 and isinstance(r.json(), dict):
                         props = r.json()
-                        path = str(props.get("model_path") or props.get("model_alias") or "")
+                        path = llama_model_path(props)
                         if path:
                             return friendly_model_name(path, props)
                 except Exception:
@@ -829,7 +928,9 @@ class LocalAITelemetryService:
 
     def record_speedtest(self, result: dict[str, Any], now: float | None = None) -> None:
         """Push real measured live speed-test samples into live history and the 24h token store."""
-        t = now if now is not None else result.get("completed_at") or time.time()
+        t = now if now is not None else result.get("completed_at")
+        if t is None:
+            t = time.time()
         # llama.cpp exposes cumulative /metrics counters, which already include
         # benchmark tokens. Never book llama.cpp benchmark tokens separately,
         # even when the benchmark runs before the first metrics scrape.
@@ -849,26 +950,26 @@ class LocalAITelemetryService:
             identifier = str(result.get("model") or "").replace("\\", "/")
             model_id = ModelId(result.get("backend", "llama.cpp"), identifier, str(result.get("digest") or ""))
             order = measurement_order()
-        if order <= self._last_applied:
+        identified = model_id.identifier.strip() not in _PLACEHOLDER_MODEL_NAMES
+        if not identified and isinstance(result, SpeedtestResult):
+            # An ambiguous stream cannot identify a switch or contribute to a model's history.
             return
-        self._last_applied = order
+        if not self._select_model(model_id if identified else None, order):
+            return
         samples = result.get("samples") or []
         if not samples and result.get("avg_tps") is not None:
             samples = [{"tps": result["avg_tps"]}]
         prompt_tps = result.get("prompt_tps")
         n = len(samples)
-        for i, smp in enumerate(samples):
-            self._live_history.append({
-                "ts": round(t - (n - 1 - i), 2),
-                "gen_tps": smp.get("tps"),
-                "prompt_tps": prompt_tps,
-                "ctx_used": None,
-                "gpu_pct": None,
-                "mem_used_gb": None,
-                "draft_accept_pct": result.get("draft_accept_pct"),
-                "source": "speedtest",
-            })
-        identified = model_id.identifier.strip() not in _PLACEHOLDER_MODEL_NAMES
-        self._select_model(model_id if identified else None)
+        self._add_history(order, [{
+            "ts": round(t - (n - 1 - i), 2),
+            "gen_tps": smp.get("tps"),
+            "prompt_tps": prompt_tps,
+            "ctx_used": None,
+            "gpu_pct": None,
+            "mem_used_gb": None,
+            "draft_accept_pct": result.get("draft_accept_pct"),
+            "source": "speedtest",
+        } for i, smp in enumerate(samples)])
         if identified:
-            self._record_readings({**result, "gen_tps": result.get("avg_tps")}, "speedtest", round(t, 2))
+            self._record_readings({**result, "gen_tps": result.get("avg_tps")}, "speedtest", order, round(t, 2))

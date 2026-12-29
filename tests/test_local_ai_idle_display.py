@@ -265,6 +265,8 @@ def _benchmark_backend(monkeypatch, final_model="", props=None):
                          "draft_n": 4, "draft_n_accepted": 1}}
 
     def handler(request):
+        if request.url.path == "/props":
+            return metadata(str(request.url))
         assert request.url.path == "/completion"
         return httpx.Response(200, json=final)
 
@@ -452,12 +454,267 @@ def test_benchmark_stops_before_slow_stream_cleanup(monkeypatch, live_client):
                                         host_telemetry={})
 
     factory = httpx.Client
-    transport = httpx.MockTransport(lambda request: httpx.Response(200, stream=DelayedClose()))
+    paths = []
+
+    def respond(request):
+        paths.append(request.url.path)
+        if request.url.path == "/props":
+            return httpx.Response(200, json=props)
+        return httpx.Response(200, stream=DelayedClose())
+
+    transport = httpx.MockTransport(respond)
     monkeypatch.setattr(httpx, "Client", lambda **kw: factory(transport=transport))
     monkeypatch.setattr(httpx, "get", lambda *a, **kw: pytest.fail("Unexpected metadata lookup"))
     benchmark = live_client.app.state.v2.run_speedtest()
+    assert paths == ["/props", "/completion"]
     assert benchmark["avg_tps"] == 17
     service.record_speedtest(benchmark)
     idle = service.build_live_snapshot({}, props, IDLE_SLOTS, "", host_telemetry={})
     assert idle["performance"]["gen_tps"] == 24
     assert idle["performance"]["metrics_source"] == "last_run"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("delay", ["slots", "metrics", "host"])
+@pytest.mark.parametrize("newer", ["empty", "generation", "slot", "aggregate", "switch", "reload", "unload"])
+async def test_poll_field_order_and_model_boundaries(monkeypatch, delay, newer):
+    """A poll can be older at /slots but newer at /metrics. Wall time cannot break ties."""
+    service = LocalAITelemetryService("http://example.invalid")
+    waiting, release = asyncio.Event(), asyncio.Event()
+    monkeypatch.setattr("nodehq.services.local_ai.time", Mock(time=lambda: 10.0))
+
+    async def pause():
+        waiting.set()
+        await release.wait()
+
+    async def host_lookup(collect):
+        if delay == "host" and not waiting.is_set():
+            await pause()
+        return {}
+
+    monkeypatch.setattr(asyncio, "to_thread", host_lookup)
+    model = "first/sample"
+    original = "llamacpp:predicted_tokens_seconds 17\nllamacpp:prompt_tokens_seconds 88"
+    partial = {
+        "generation": "llamacpp:predicted_tokens_seconds 24",
+        "aggregate": "llamacpp:draft_tokens_accepted 1\nllamacpp:draft_tokens_total 2",
+    }.get(newer, "")
+
+    async def poll(kind):
+        async def respond(request):
+            if request.url.path == "/props":
+                return httpx.Response(200, json={"model_path": model})
+            if kind == "slow" and request.url.path == "/" + delay:
+                await pause()
+            if request.url.path == "/slots":
+                if kind == "slow" or (kind == "fast" and newer == "slot"):
+                    return httpx.Response(200, json=[{"is_processing": True, "n_draft": 4,
+                                                      "n_accept": 1 if kind == "slow" else 3}])
+                return httpx.Response(200, json=BUSY_SLOTS if kind == "fast" and partial else IDLE_SLOTS)
+            if request.url.path == "/metrics":
+                return httpx.Response(200, text={"slow": original, "fast": partial}.get(kind, ""))
+            return httpx.Response(200, json={})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            return await service.get_snapshot(client=client)
+
+    async with asyncio.timeout(5):
+        slow = asyncio.create_task(poll("slow"))
+        try:
+            await waiting.wait()
+            if newer in ("switch", "reload", "unload"):
+                model = "" if newer == "unload" else "second/sample"
+            await poll("fast")
+            if newer in ("reload", "unload"):
+                model = "first/sample"
+                await poll("idle")
+        finally:
+            release.set()
+            await slow
+        left, right = await asyncio.gather(poll("idle"), poll("idle"))
+    perf = left["performance"]
+    assert perf == right["performance"]
+    if newer in ("switch", "reload", "unload"):
+        assert all(perf.get(k) is None for k in ("gen_tps", "prompt_tps", "draft_accept_pct", "peak_tps"))
+        return
+    speed = 24 if newer == "generation" and delay != "slots" else 17
+    assert (perf["gen_tps"], perf["prompt_tps"], perf["draft_accept_pct"]) == (
+        speed, 88, {"slot": 75, "aggregate": 50}.get(newer, 25))
+    assert perf["peak_tps"] == (24 if newer == "generation" else 17)
+    assert perf["metrics_sources"]["prompt_tps"] == (
+        "last_run" if newer == "empty" or delay == "slots" else "cached")
+    if newer == "aggregate":
+        assert perf["metrics_sources"]["draft_accept_pct"] == "cached"
+
+
+@pytest.mark.parametrize("backend", ["llama.cpp", "ollama"])
+@pytest.mark.parametrize("cleanup", ["empty", "generation", "slower", "switch", "incomplete"])
+def test_stream_completion_boundary(monkeypatch, live_client, backend, cleanup):
+    from nodehq.services.v2_hub import SpeedtestUnavailableError
+
+    service = live_client.app.state.local_ai
+    hub = live_client.app.state.v2
+    clock = 10.0
+    monkeypatch.setattr("nodehq.services.v2_hub.time", Mock(time=lambda: clock, perf_counter=lambda: clock))
+    model = "one/sample"
+    complete = cleanup != "incomplete"
+    newer_speed = {"generation": 24, "slower": 8, "incomplete": 24}.get(cleanup)
+
+    def poll(metrics=""):
+        return service.build_live_snapshot({}, {"model_path": model}, BUSY_SLOTS if metrics else IDLE_SLOTS,
+                                           metrics, host_telemetry={}, now=clock)
+
+    async def ollama_poll():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            return await service.get_snapshot(client=client)
+
+    class Stream(httpx.SyncByteStream):
+        def __iter__(self):
+            nonlocal clock
+            clock += 1
+            if backend == "ollama":
+                yield b'{"done":true,"eval_count":17}\n' if complete else b'{"response":"text"}\n'
+            elif complete:
+                yield (b'{"stop":true,"tokens_predicted":17,"timings":'
+                       b'{"prompt_per_second":88,"draft_n":4,"draft_n_accepted":1}}\n')
+            else:
+                yield b'{"stop":false,"tokens_predicted":17}\n'
+
+        def close(self):
+            nonlocal clock, model
+            clock += 2
+            if cleanup == "switch":
+                model = "two/sample"
+            if backend == "llama.cpp":
+                poll(f"llamacpp:predicted_tokens_seconds {newer_speed}" if newer_speed else "")
+            elif newer_speed:
+                service.record_speedtest({"model": "sample", "digest": model, "backend": "ollama",
+                                          "avg_tps": newer_speed})
+            else:
+                asyncio.run(ollama_poll())
+
+    def respond(request):
+        if request.url.path == "/health":
+            return httpx.Response(404)
+        if request.url.path == "/props":
+            return httpx.Response(200, json={"model_path": model})
+        if request.url.path in ("/api/ps", "/api/tags"):
+            return httpx.Response(200, json={"models": [{"name": "sample", "digest": model}]})
+        assert request.url.path in ("/completion", "/api/generate")
+        return httpx.Response(200, stream=Stream())
+
+    factory = httpx.Client
+    monkeypatch.setattr(httpx, "Client", lambda **kw: factory(transport=httpx.MockTransport(respond)))
+    monkeypatch.setattr(httpx, "get", lambda url, **kw: respond(httpx.Request("GET", url)))
+    monkeypatch.setattr("nodehq.services.local_ai.collect_host_telemetry", lambda: {})
+
+    def run():
+        if backend == "ollama":
+            return hub._live_speedtest_ollama("http://example.invalid")
+        return hub._live_speedtest_llamacpp()
+
+    if not complete:
+        with pytest.raises(SpeedtestUnavailableError):
+            run()
+        if backend == "llama.cpp":
+            assert poll()["performance"]["gen_tps"] == 24
+        return
+    result = run()
+    assert (result["duration_sec"], result["avg_tps"], result["measured_wall_tps"]) == (1, 17, 17)
+    assert result["completed_at"] == 11
+    service.record_speedtest(result)
+    if backend == "ollama":
+        idle = asyncio.run(ollama_poll())
+        if cleanup == "switch":
+            assert not result.model_id.identifier
+            assert idle["performance"]["gen_tps"] is None
+        else:
+            assert result.model_id.digest == model
+            assert idle["performance"]["gen_tps"] == (newer_speed or 17)
+        return
+    idle = poll()
+    perf = idle["performance"]
+    if cleanup == "switch":
+        assert result["model"] == "llama-server model"
+        assert all(perf.get(k) is None for k in ("gen_tps", "prompt_tps", "draft_accept_pct", "peak_tps"))
+    else:
+        assert [p["gen_tps"] for p in idle["history"] if p.get("source") == "speedtest"] == [17]
+        assert perf["gen_tps"] == (newer_speed or 17)
+        assert perf["peak_tps"] == max(newer_speed or 0, 17)
+        assert perf["prompt_tps"] == 88 and perf["draft_accept_pct"] == 25
+        assert perf["metrics_sources"]["prompt_tps"] == "speedtest"
+        assert perf["metrics_measured_at"]["prompt_tps"] == 11
+
+
+@pytest.mark.parametrize("delayed", [False, True])
+def test_ordered_measurement_sources_and_counters(delayed):
+    from nodehq.services.local_ai import measurement_order
+    from nodehq.services.token_store import TokenUsageStore
+
+    service = LocalAITelemetryService("http://example.invalid", token_store=TokenUsageStore(":memory:"))
+    props = {"model_path": "sample"}
+
+    def orders():
+        return measurement_order(), measurement_order()
+
+    def sample(stamps, total, speed, accepted):
+        slot_order, order = stamps
+        slots = [{"is_processing": True, "n_draft": 4, "n_accept": accepted}]
+        metrics = f"llamacpp:predicted_tokens_total {total}\nllamacpp:predicted_tokens_seconds {speed}"
+        return service.build_live_snapshot({}, props, slots, metrics, host_telemetry={}, now=20,
+                                           metrics_started_at=20, poll_order=order, slot_order=slot_order,
+                                           slots_started_at=19)
+
+    def idle():
+        return service.build_live_snapshot({}, props, IDLE_SLOTS, "", host_telemetry={}, now=20)
+
+    sample(orders(), 100, 5, 0)
+    readings = [(orders(), 101, 32, 1), (orders(), 102, 24, 3)]
+    for reading in reversed(readings) if delayed else readings:
+        sample(*reading)
+    snapshot = idle()
+    perf = snapshot["performance"]
+    assert snapshot["token_usage_24h"]["gen_tokens_24h"] == 2
+    assert (perf["gen_tps"], perf["draft_accept_pct"], perf["peak_tps"]) == (24, 75, 32)
+    assert perf["metrics_sources"] == {"gen_tps": "last_run", "draft_accept_pct": "last_run", "peak_tps": "cached"}
+    assert perf["metrics_measured_at"] == {"gen_tps": 20, "draft_accept_pct": 19, "peak_tps": 20}
+
+
+@pytest.mark.anyio
+async def test_switch_during_scrape_cannot_bind_metrics_to_previous_model(monkeypatch):
+    service = LocalAITelemetryService("http://example.invalid")
+    monkeypatch.setattr("nodehq.services.local_ai.collect_host_telemetry", lambda: {})
+    model = "first/sample"
+
+    def respond(request):
+        nonlocal model
+        if request.url.path == "/props":
+            return httpx.Response(200, json={"model_path": model})
+        if request.url.path == "/slots":
+            model = "second/sample"
+            return httpx.Response(200, json=BUSY_SLOTS)
+        if request.url.path == "/metrics":
+            return httpx.Response(200, text="llamacpp:predicted_tokens_seconds 24")
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        mixed = await service.get_snapshot(client=client)
+    assert mixed["performance"]["gen_tps"] is None
+    for path in ("first/sample", "second/sample"):
+        idle = service.build_live_snapshot({}, {"model_path": path}, IDLE_SLOTS, "", host_telemetry={})
+        assert idle["performance"]["gen_tps"] is None
+
+
+@pytest.mark.parametrize(("slot", "expected"), [
+    ({"n_draft": 4}, 75),
+    ({"timings": {"draft_n": 4}}, 75),
+    ({"n_draft": 4, "n_accept": 0, "timings": {"draft_n": 4, "draft_n_accepted": 1}}, 0),
+])
+def test_partial_slot_counts_do_not_invent_acceptance(slot, expected):
+    service = LocalAITelemetryService("http://example.invalid")
+    service.record_speedtest({"model": "sample", "draft_accept_pct": 75})
+    props = {"model_path": "sample"}
+    service.build_live_snapshot({}, props, [{"is_processing": True, **slot}], "", host_telemetry={})
+    idle = service.build_live_snapshot({}, props, IDLE_SLOTS, "", host_telemetry={})
+    assert idle["performance"]["draft_accept_pct"] == expected
+    assert idle["performance"]["metrics_source"] == ("speedtest" if expected else "last_run")

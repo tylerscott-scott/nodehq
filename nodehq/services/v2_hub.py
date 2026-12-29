@@ -23,7 +23,9 @@ from nodehq.config import Settings, llm_endpoint as _llama_host_port
 from nodehq.security import PathTraversalError
 from nodehq.services.clipboard import Clipboard, Kind, MAX_CLIPBOARD_BYTES as MAX_CLIPBOARD_BYTES
 from nodehq.services.demo_models import DEMO_MODELS
-from nodehq.services.local_ai import ModelId, SpeedtestResult, friendly_model_name, measurement_order
+from nodehq.services.local_ai import (
+    ModelId, SpeedtestResult, draft_counts, friendly_model_name, llama_model_path, measurement_order,
+)
 from nodehq.services.v2_services import (
     STAGING_DIR_NAME,
     TRASH_DIR_NAME,
@@ -620,7 +622,7 @@ class NodeHQV2Manager:
 
         started = time.perf_counter()
         final: dict[str, Any] = {}
-        stamp: tuple[int, float] | None = None
+        stamp: tuple[int, float, float] | None = None
         try:
             with httpx.Client(timeout=httpx.Timeout(120.0, connect=3.0)) as client:
                 with client.stream(
@@ -647,9 +649,10 @@ class NodeHQV2Manager:
                             obj = _json.loads(line)
                         except _json.JSONDecodeError:
                             continue
-                        if obj.get("done"):
+                        if isinstance(obj, dict) and obj.get("done") is True:
                             final = obj
-                            stamp = measurement_order(), time.time()
+                            stamp = measurement_order(), time.time(), time.perf_counter()
+                            break
         except SpeedtestUnavailableError:
             raise
         except (httpx.HTTPError, OSError) as exc:
@@ -657,8 +660,9 @@ class NodeHQV2Manager:
                 f"Ollama at {_llama_host_port(base)} is unreachable ({exc.__class__.__name__}); no speed test recorded"
             ) from exc
 
-        order, completed_at = stamp or (measurement_order(), time.time())
-        finished = time.perf_counter()
+        if stamp is None:
+            raise SpeedtestUnavailableError("Incomplete generation stream; no speed test recorded")
+        order, completed_at, finished = stamp
         eval_count = int(final.get("eval_count") or 0)
         eval_ns = int(final.get("eval_duration") or 0)
         if eval_count <= 0:
@@ -669,6 +673,21 @@ class NodeHQV2Manager:
         prompt_n = int(final.get("prompt_eval_count") or 0)
         prompt_ns = int(final.get("prompt_eval_duration") or 0)
         prompt_tps = prompt_n / (prompt_ns / 1e9) if prompt_ns > 0 and prompt_n > 0 else None
+
+        # A tag can be replaced while the stream is closing. Bind the result
+        # only to the same running version that was selected before generation.
+        digest = str(selected.get("digest") or "")
+        identity = ModelId("ollama", "")
+        try:
+            ps = httpx.get(base + "/api/ps", timeout=3.0)
+            running = ps.json().get("models") if ps.status_code == 200 else []
+            if (final.get("model") or model) == model and any(
+                isinstance(item, dict) and (item.get("name") or item.get("model")) == model
+                and str(item.get("digest") or "") == digest for item in running or []
+            ):
+                identity = ModelId("ollama", model, digest)
+        except (httpx.HTTPError, OSError, ValueError, AttributeError, TypeError):
+            pass
 
         return SpeedtestResult({
             "ok": True,
@@ -687,7 +706,7 @@ class NodeHQV2Manager:
             "tokens_generated": eval_count,
             "samples": [],
             "completed_at": round(completed_at, 2),
-        }, ModelId("ollama", model, str(selected.get("digest") or "")), order)
+        }, identity, order)
 
     def _live_speedtest_llamacpp(self) -> dict[str, Any]:
         """Run a real completion against the configured llama-server and measure it.
@@ -702,12 +721,24 @@ class NodeHQV2Manager:
         prompt = "Write a concise paragraph explaining how a weather forecast is made."
         n_predict = 300
         timeout = httpx.Timeout(15.0, connect=3.0)
-        started = time.perf_counter()
+
+        def metadata(client: httpx.Client) -> tuple[str, dict[str, Any]]:
+            try:
+                response = client.get(base + "/props", timeout=3.0)
+                props = response.json() if response.status_code == 200 else None
+                if isinstance(props, dict):
+                    return llama_model_path(props), props
+            except (httpx.HTTPError, OSError, ValueError):
+                pass
+            return "", {}
+
         chunk_events: list[tuple[float, int]] = []
         final: dict[str, Any] = {}
-        stamp: tuple[int, float] | None = None
+        stamp: tuple[int, float, float] | None = None
         try:
             with httpx.Client(timeout=timeout) as client:
+                before, _ = metadata(client)
+                started = time.perf_counter()
                 with client.stream(
                     "POST",
                     base + "/completion",
@@ -734,15 +765,24 @@ class NodeHQV2Manager:
                             obj = _json.loads(line)
                         except _json.JSONDecodeError:
                             continue
+                        if not isinstance(obj, dict):
+                            continue
                         now = time.perf_counter()
                         # The final stop event can carry the last tokens_predicted
                         # with empty content. Count it, or samples never reach
                         # predicted_n and peak_tps stays unknown.
                         if isinstance(obj.get("tokens_predicted"), int):
                             chunk_events.append((now, obj["tokens_predicted"]))
-                        if obj.get("stop"):
+                        if obj.get("stop") is True:
                             final = obj
-                            stamp = measurement_order(), time.time()
+                            stamp = measurement_order(), time.time(), now
+                            break
+                model_path = str(final.get("model_path") or final.get("model") or "")
+                props: dict[str, Any] = {}
+                if stamp and not model_path and before:
+                    after, details = metadata(client)
+                    if before == after:
+                        model_path, props = before, details
         except SpeedtestUnavailableError:
             raise
         except (httpx.HTTPError, OSError) as exc:
@@ -751,8 +791,9 @@ class NodeHQV2Manager:
             ) from exc
 
         # Use the stop event before stream cleanup or the optional metadata lookup.
-        order, completed_at = stamp or (measurement_order(), time.time())
-        finished = time.perf_counter()
+        if stamp is None:
+            raise SpeedtestUnavailableError("Incomplete generation stream; no speed test recorded")
+        order, completed_at, finished = stamp
         timings = final.get("timings") if isinstance(final.get("timings"), dict) else {}
         predicted_n = int(timings.get("predicted_n") or final.get("tokens_predicted") or (chunk_events[-1][1] if chunk_events else 0))
         if predicted_n <= 0:
@@ -778,20 +819,8 @@ class NodeHQV2Manager:
             previous = count
         samples = [{"sec": k, "tps": v} for k, v in sorted(buckets.items())] if previous == predicted_n else []
 
-        draft_n = int(timings.get("draft_n") or 0)
-        draft_acc = int(timings.get("draft_n_accepted") or 0)
+        draft_acc, draft_n = draft_counts(final)
         draft_pct = round(draft_acc / draft_n * 100.0, 1) if draft_n > 0 else None
-        model_path = str(final.get("model_path") or final.get("model") or "")
-        props: dict[str, Any] = {}
-        if not model_path:
-            try:
-                response = httpx.get(base + "/props", timeout=3.0)
-                fetched = response.json() if response.status_code == 200 else None
-                props = fetched if isinstance(fetched, dict) else {}
-                model_path = str(props.get("model_path") or props.get("model_alias") or "")
-            except Exception:
-                # Missing metadata must not turn a completed test into a failure.
-                pass
         # Ollama-backed GGUF files are named sha256-<digest>; show the friendly name.
         model_path = model_path.replace("\\", "/")
         model_name = friendly_model_name(model_path, props) if model_path else ""

@@ -762,7 +762,7 @@ async function handleModelSwitch(modelId) {
     });
     if (res.ok) {
       const data = await res.json().catch(() => ({}));
-      if (qs("side-model-label") && data.active_model?.label) qs("side-model-label").textContent = data.active_model.label;
+      if (qs("side-model-label") && data?.active_model?.label) qs("side-model-label").textContent = data.active_model.label;
       fetchLocalAI();
       return;
     }
@@ -1103,6 +1103,19 @@ async function triggerWoL(deviceId = "windows-pc") {
 }
 
 /* ---------- SERVICES & BLENDER RENDER MONITOR ---------- */
+// Refreshes replace every button while an action can still be in flight.
+const pendingServiceActions = new Set();
+
+function serviceActionKey(btn) {
+  return JSON.stringify([btn.dataset.svc, btn.dataset.act]);
+}
+
+function syncServiceButtons() {
+  qs("services-grid").querySelectorAll(".svc-act-btn").forEach((btn) => {
+    btn.disabled = pendingServiceActions.has(serviceActionKey(btn));
+  });
+}
+
 function renderServices(data) {
   const b = data.blender || {};
   const frames = b.frames_total > 0 ? (b.frames_done ?? "—") + "/" + b.frames_total : "";
@@ -1136,9 +1149,12 @@ function renderServices(data) {
         );
       })
       .join("");
+    syncServiceButtons();
     qs("services-grid").querySelectorAll(".svc-act-btn").forEach((btn) => {
+      const key = serviceActionKey(btn);
       btn.addEventListener("click", async () => {
-        if (btn.disabled) return;
+        if (btn.disabled || pendingServiceActions.has(key)) return;
+        pendingServiceActions.add(key);
         btn.disabled = true;
         try {
           const r = await apiFetch(apiUrl("/api/services/" + encodeURIComponent(btn.dataset.svc) + "/action"), {
@@ -1159,7 +1175,8 @@ function renderServices(data) {
           console.error(e);
           showDeckToast("Service action failed. Check the connection and try again.");
         } finally {
-          btn.disabled = false;
+          pendingServiceActions.delete(key);
+          syncServiceButtons();
         }
       });
     });

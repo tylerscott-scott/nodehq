@@ -37,7 +37,7 @@ export async function verifyFeedback(page) {
 
   // Switch for real, but lose the response body. Leave the polling tabs
   // before releasing it so a periodic refresh cannot mask a broken handler.
-  for (const [id, body] of [[other, "OK"], [active, "{}"]]) {
+  for (const [id, body] of [[other, "OK"], [active, "{}"], [other, "null"], [active, "{}"]]) {
     let intercept;
     const heldSwitch = new Promise(resolve => { intercept = resolve; });
     await page.route(switchUrl, intercept, {times: 1});
@@ -150,6 +150,13 @@ export async function verifyFeedback(page) {
     await Promise.all([page.waitForRequest(action), health.click()]);
     assert.ok(await health.isDisabled());
     await health.dispatchEvent("click");
+    const original = await health.elementHandle();
+    await page.click("#tab-btn-files");
+    await Promise.all([page.waitForResponse(services), page.click("#tab-btn-services")]);
+    await page.waitForFunction(button => !button.isConnected, original);
+    assert.ok(await health.isDisabled());
+    assert.ok(await page.locator("#services-grid .svc-act-btn:enabled").count());
+    await health.dispatchEvent("click");
   } finally { resume(); }
   await visibleText(page, "#service-toast", "Action complete");
   await page.unroute(action, holdAction);
@@ -178,10 +185,12 @@ export async function verifyFeedback(page) {
   await page.click("#tab-btn-files");
   await visibleText(page, "#files-list", "Could not list this folder (HTTP 400)");
   assert.equal(await page.locator("#files-list .file-row").count(), 0);
-  await verifyUploadErrors(page);
+  const completed = new Set();
+  await verifyUploadErrors(page, completed);
+  assert.ok(completed.has(verifyUploadErrors));
 }
 
-async function verifyUploadErrors(page) {
+async function verifyUploadErrors(page, completed) {
   await page.setInputFiles("#nodehq-file-input", {name: "empty.txt", mimeType: "text/plain", buffer: Buffer.alloc(0)});
   const init = "**/api/files/upload/init?*";
   const unavailable = route => route.fulfill({status: 502, contentType: "text/plain", body: "Unavailable"});
@@ -196,6 +205,7 @@ async function verifyUploadErrors(page) {
   await page.route(init, route => route.fulfill({json: {upload_id: "sample"}}), {times: 1});
   await page.route("**/api/files/upload/complete?*", unavailable, {times: 1});
   await checkFailure("Completion failed");
+  completed.add(verifyUploadErrors);
 }
 
 export async function verifyIdle(page) {
@@ -313,7 +323,7 @@ export async function verifyReadOnly(browser, url) {
   console.log("Hosted read-only controls passed.");
 }
 
-async function verifyClipboard(page) {
+async function verifyClipboard(page, completed) {
   const input = "#clipboard-input";
   await page.fill(input, "unsent draft");
   await page.click("#clipboard-pull-btn");
@@ -374,9 +384,10 @@ async function verifyClipboard(page) {
   await page.locator(".clip-status").waitFor({state: "detached", timeout: 5000});
   assert.equal(await page.textContent(".clip-latest .clip-preview"), body);
   assert.equal(await page.inputValue(input), "new draft");
+  completed.add(verifyClipboard);
 }
 
-async function verifyTransfers(page) {
+async function verifyTransfers(page, completed) {
   const file = name => ({name, mimeType: "text/plain", buffer: Buffer.from("sample text")});
   assert.equal(await page.locator('#transfer-dropzone[role=button]').count(), 0);
   assert.ok(await page.locator("#transfer-dropzone").evaluate(el => el.tabIndex < 0));
@@ -414,9 +425,10 @@ async function verifyTransfers(page) {
   assert.equal(retried.id, failed.id);
   assert.ok(retried.response.ok());
   await retry.waitFor({state: "detached"});
+  completed.add(verifyTransfers);
 }
 
-async function verifyPreview(page) {
+async function verifyPreview(page, completed) {
   const row = page.locator(".file-row").getByText("sample.txt");
   for (const failure of ["http", "unreadable", "network"]) {
     await row.click();
@@ -436,9 +448,11 @@ async function verifyPreview(page) {
   }
   await row.click();
   await visibleText(page, "#preview-content", "sample text");
+  completed.add(verifyPreview);
 }
 
 export async function verifyLive(browser, url, screenshot, checkWidth) {
+  const completed = new Set();
   const setup = await fetch(url);
   assert.ok(setup.ok && (await setup.text()).includes("serve --bg --https=" + new URL(url).port));
   for (const width of [1440, 390]) {
@@ -489,9 +503,9 @@ export async function verifyLive(browser, url, screenshot, checkWidth) {
     assert.ok(await page.locator("#refresh-btn:focus").count(), "Refresh stole focus back to the linked device");
     await tab("files");
     if (!mobile) {
-      await verifyClipboard(page);
-      await verifyTransfers(page);
-      await verifyPreview(page);
+      await verifyClipboard(page, completed);
+      await verifyTransfers(page, completed);
+      await verifyPreview(page, completed);
     } else {
       await page.click("#clipboard-pull-btn");
       await page.waitForFunction(() => document.querySelector("#clipboard-input").value.endsWith("end of clip"));
@@ -517,4 +531,5 @@ export async function verifyLive(browser, url, screenshot, checkWidth) {
     await page.close();
     console.log("Live loopback browser checks passed at " + width + "px.");
   }
+  assert.deepEqual(completed, new Set([verifyClipboard, verifyTransfers, verifyPreview]));
 }
