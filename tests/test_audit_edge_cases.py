@@ -168,10 +168,10 @@ def test_dotenv_quoted_values_with_trailing_comments(monkeypatch, tmp_path):
 @pytest.mark.parametrize("quote", ['"', "'"])
 def test_dotenv_comment_ending_in_value_quote(monkeypatch, tmp_path, quote):
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(os, "environ", {
-        "NODEHQ_TESTING": "1",
-        "FILE_BROWSER_ROOT": str(tmp_path / "shared"),
-    })
+    # Register cleanup even if the label was absent before the parser added it.
+    monkeypatch.setenv("LOCAL_LLM_LABEL", "")
+    monkeypatch.delenv("LOCAL_LLM_LABEL")
+    monkeypatch.setenv("FILE_BROWSER_ROOT", str(tmp_path / "shared"))
     config = tmp_path / "settings.txt"
     config.write_text(
         f"LOCAL_LLM_LABEL={quote}Lab #2{quote} # note ends with {quote}\n",

@@ -25,6 +25,8 @@ Read [the bug ledger](docs/BUG_LEDGER.md) first. Reviewers must check its lesson
 
 Every bug fix needs a new regression test and a new or updated ledger row. Reuse the row for the same bug. For a distinct bug, add one to the highest ID and keep at least three digits after `BUG-`. Copy the table format and include the date in America/Denver (`YYYY-MM-DD`), the visible symptom, the root cause, the fixing PR and an exact `path/to/file::test_name` in backticks. Use the function name without parameters. Open the PR to get its number, then replace the draft placeholder with `#` and the number before merging. Use the fix date until the merge date is known.
 
-Run `pytest -q tests/test_bug_ledger.py`. New rows must point to tests in the checkout. If a pattern recurs, update the lesson that would have caught it. Check the PR description and proof for private data before posting.
+Run `pytest -q tests/test_bug_ledger.py` with `tmux` on PATH. The ledger rejects disabled guards, including the terminal regression when pytest cannot find `tmux`. New rows must point to tests in the checkout. If a pattern recurs, update the lesson that would have caught it. Check the PR description and proof for private data before posting. Run `python tests/test_no_private_data.py < draft.md` on the draft and review screenshots by hand.
+
+Separate multiple test references with a comma and a space. Put unresolved bugs in the open table with the reporting PR and a runnable, strict pytest expected failure. When fixed, move the same ID to the fixed table, record the fixing PR and remove the expected-failure marker.
 
 Submit security findings privately using the [security policy](SECURITY.md).

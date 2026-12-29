@@ -180,7 +180,10 @@ final class TelemetryStore {
         NSWorkspace.shared.open(config.nodehqURL)
     }
 
-    func applySettings(nodehqURLString: String, llmURLString: String, pollInterval: TimeInterval) -> String? {
+    func applySettings(
+        nodehqURLString: String, llmURLString: String, pollInterval: TimeInterval,
+        defaults: UserDefaults = .standard
+    ) -> String? {
         guard let parsedNodeHQ = NotchConfig.parseHTTPURL(nodehqURLString) else {
             return "Enter a valid http:// or https:// NodeHQ URL."
         }
@@ -205,7 +208,7 @@ final class TelemetryStore {
             llmURLFromEnv: config.llmURLFromEnv,
             pollIntervalFromEnv: config.pollIntervalFromEnv
         )
-        updated.saveUserPreferences()
+        updated.saveUserPreferences(to: defaults)
         config = updated
         invalidateInFlightRefresh()
         startPolling()

@@ -69,14 +69,32 @@ export async function verifyFeedback(page) {
   await page.locator("#services-grid [data-act=health]").first().click();
   await toast(page, "Service busy");
   await visibleText(page, "#service-toast", "Service busy");
+  const health = page.locator("#services-grid [data-act=health]").first();
+  const action = "**/api/services/*/action?*";
+  await page.route(action, route => route.abort(), {times: 1});
+  await health.click();
+  await toast(page, /Service action failed.*connection.*try again/);
+  assert.ok(await health.isEnabled());
+  const [retry] = await Promise.all([page.waitForResponse(action), health.click()]);
+  assert.ok(retry.ok());
+  const result = await retry.json();
+  assert.ok(result.ok && result.message);
+  await visibleText(page, "#service-toast", result.message);
+  assert.ok(await health.isEnabled());
+
+  await page.route(action, route => route.fulfill({status: 502, body: "Unavailable"}), {times: 1});
+  await health.click();
+  await toast(page, "Action failed (HTTP 502)");
+  await visibleText(page, "#service-toast", "Action failed (HTTP 502)");
+  assert.ok(await health.isEnabled());
   console.log("Model rollback, throughput running/failure, wake and service feedback passed.");
 }
 
 export async function verifyIdle(page) {
+  const performance = {gen_tps: 4.2, draft_accept_pct: 23.3, metrics_source: "speedtest",
+    metrics_filled: ["gen_tps", "draft_accept_pct"]};
   await page.route("**/api/local-ai?*", route => route.fulfill({json: {
-    mode: "live", configured: true, reachable: true, model: {name: "Lab model"},
-    performance: {gen_tps: 4.2, draft_accept_pct: 23.3, metrics_source: "speedtest",
-      metrics_filled: ["gen_tps", "draft_accept_pct"]},
+    mode: "live", configured: true, reachable: true, model: {name: "Lab model"}, performance,
   }}));
   await page.click("#tab-btn-local-ai");
   await visibleText(page, "#kpi-gen-tps", "4.2");
@@ -88,6 +106,22 @@ export async function verifyIdle(page) {
   for (const id of ["#side-gen-tps", "#side-draft-pct"]) {
     assert.match(await page.getAttribute(id, "title"), /latest throughput test/);
   }
+  const subtitle = page.locator("#side-prompt-tps");
+  assert.equal(await subtitle.textContent(), "Lab model");
+  assert.equal(await subtitle.getAttribute("title"), "");
+
+  async function checkReading(fields, text, cached) {
+    Object.assign(performance, fields);
+    await page.click("#tab-btn-local-ai");
+    await page.waitForFunction(value => document.querySelector("#side-prompt-tps").textContent === value, text);
+    for (const field of ["gen-tps", "prompt-tps", "draft-pct"]) {
+      const title = await page.getAttribute("#side-" + field, "title");
+      assert.equal(title, cached.includes(field) ? "From the latest throughput test" : "", field);
+    }
+  }
+  await checkReading({peak_tps: 9}, "Peak 9.0 tok/s", ["gen-tps", "prompt-tps", "draft-pct"]);
+  await checkReading({prompt_tps: 123}, "123 t/s prefill", ["gen-tps", "draft-pct"]);
+  await checkReading({prompt_tps: 75, metrics_filled: ["prompt_tps"]}, "75 t/s prefill", ["prompt-tps"]);
 }
 
 export async function verifyReadOnly(browser, url) {

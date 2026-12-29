@@ -631,7 +631,9 @@ function renderLocalAI(data) {
     }
     const genTitle = fromLast ? "From the " + (perf.metrics_source === "speedtest" ? "latest throughput test" : "last generation") : "";
     const filled = new Set(perf.metrics_filled || []);
-    qs("side-prompt-tps").title = genTitle;
+    // The subtitle shows prompt speed first, then a cached peak, then the model name.
+    const cachedSubtitle = Number.isFinite(perf.prompt_tps) ? filled.has("prompt_tps") : Number.isFinite(perf.peak_tps);
+    qs("side-prompt-tps").title = cachedSubtitle ? genTitle : "";
     qs("side-gen-tps").title = filled.has("gen_tps") ? genTitle : "";
     qs("side-draft-pct").title = filled.has("draft_accept_pct") ? genTitle : "";
     qs("side-local-ai-mode").textContent = isDemo ? "Demo" : "Live";

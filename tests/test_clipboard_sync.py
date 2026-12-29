@@ -7,10 +7,11 @@ from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
+from fastapi import Request
 from fastapi.testclient import TestClient
 
 from nodehq.config import Settings
-from nodehq.main import create_app
+from nodehq.main import ClipboardEdit, create_app
 from nodehq.services import clipboard
 from nodehq.services.v2_hub import NodeHQV2Manager
 
@@ -271,3 +272,24 @@ def test_demo_handler_does_not_touch_live_store(settings: Settings, tmp_path: Pa
     assert (tmp_path / "state/clipboard.json").read_bytes() == before
     assert live.get_clipboard(False)["latest"]["id"] == saved["id"]
     assert not live.get_clipboard(False)["latest"]["pinned"]
+
+
+@pytest.mark.parametrize("action", ["delete", "pin", "unpin", "edit"])
+def test_demo_write_handlers_reject_before_storage(
+    client: TestClient, tmp_path: Path, action: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(clipboard, "time", SimpleNamespace(time=lambda: 5000.0))
+    clip_id = push(client, body="unchanged")["id"]
+    if action == "unpin":
+        assert client.post(f"{API}/{clip_id}/pin").status_code == 200
+    store = tmp_path / "state/clipboard.json"
+    before = store.read_bytes()
+    live = client.app.state.v2.get_clipboard(False)
+    route = next(r for r in client.app.routes if r.name == f"api_clipboard_{action}")
+    request = Request({"type": "http", "app": client.app, "query_string": b"demo=true"})
+    kwargs = {"payload": ClipboardEdit(body="changed")} if action == "edit" else {}
+    response = route.endpoint(clip_id=clip_id, request=request, demo=True, **kwargs)
+    assert response.status_code == 403
+    assert json.loads(response.body)["error"] == "demo_readonly"
+    assert store.read_bytes() == before
+    assert client.app.state.v2.get_clipboard(False) == live

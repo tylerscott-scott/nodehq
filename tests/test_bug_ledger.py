@@ -1,41 +1,116 @@
-"""Check the public bug ledger without importing or executing the referenced tests."""
+"""Check the public bug ledger against collected pytest cases and registered scenarios."""
 
 import ast
 import asyncio
+import os
 import re
+import runpy
 from datetime import date
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
+from _pytest.skipping import evaluate_skip_marks, evaluate_xfail_marks
 from fastapi.testclient import TestClient
 
-from nodehq.config import Settings
+from nodehq import __version__
+from nodehq.config import Settings, load_settings
+from nodehq.init_wizard import dotenv_line
 from nodehq.main import create_app
 from nodehq.services.local_ai import LocalAITelemetryService
 
 
 ROOT = Path(__file__).resolve().parents[1]
 HEADER = "| ID | Date | Symptom | Root cause | Fix | Regression test |\n|---|---|---|---|---|---|"
+OPEN_HEADER = "## Open bugs\n\n" + HEADER.replace("Fix | Regression test", "Reported in | Reproducer")
+
+
+def collect_guards(root: Path) -> dict[tuple[Path, str], str]:
+    """Collect the entire suite even when the outer pytest invocation targets just the ledger."""
+    guards: dict[tuple[Path, str], str] = {}
+
+    class Inventory:
+        def pytest_collection_finish(self, session: pytest.Session) -> None:
+            for item in session.items:
+                if not isinstance(item, pytest.Function) or item.cls is not None:
+                    continue
+                if evaluate_skip_marks(item):
+                    continue
+                expected = evaluate_xfail_marks(item)
+                if expected and not (expected.run and expected.strict):
+                    continue
+                key = item.path, item.originalname or item.name
+                guards[key] = "open" if expected else "fixed"
+
+    args = [str(root / "tests"), "--collect-only", "--import-mode=importlib", "-p", "no:cacheprovider"]
+    if root != ROOT:
+        # Give each synthetic module its own import name.
+        args.append(f"--rootdir={root.parent}")
+    status = pytest.main(args, plugins=[Inventory()])
+    assert status in (pytest.ExitCode.OK, pytest.ExitCode.NO_TESTS_COLLECTED), "pytest collection failed"
+    return guards
+
+
+def masked(source: str) -> str:
+    # Route globs contain slash-star. Strip strings and comments together.
+    return re.sub(
+        r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`""",
+        " ", source, flags=re.S,
+    )
+
+
+def browser_guards(path: Path) -> set[str]:
+    """Follow the runner's withServer registrations and awaited scenario calls."""
+    runner = path.with_name("verify.mjs")
+    source = runner.read_text()
+    entry = masked(source)
+    registered = set(re.findall(r"^  await withServer\( *, (?:url => )?(verify\w+)[(,)]", entry, re.M))
+    functions: dict[str, set[str]] = {}
+    local: set[str] = set()
+    exports: set[str] = set()
+    for module in {runner, path}:
+        code = masked(module.read_text())
+        for match in re.finditer(r"^(export )?async function (verify\w+)\([^\n]*\) \{(.*?)^\}", code, re.M | re.S):
+            exported, name, body = match.groups()
+            functions[name] = set(re.findall(r"^ +await (verify\w+)\(", body, re.M))
+            if module == path:
+                local.add(name)
+                if exported:
+                    exports.add(name)
+    if path != runner:
+        imports = re.findall(r"""^import \{([^}]+)\} from ["']\./""" + re.escape(path.name) + r"""["']""", source, re.M)
+        imported = {name.strip() for group in imports for name in group.split(",")}
+        unavailable = local - (imported & exports)
+        for name in functions.keys() - local:
+            functions[name] -= unavailable
+        registered -= unavailable
+    reached = set()
+    while registered:
+        name = registered.pop()
+        if name in functions and name not in reached:
+            reached.add(name)
+            registered.update(functions[name])
+    return reached & local
 
 
 def declared_tests(path: Path) -> set[str]:
     source = path.read_text(encoding="utf-8")
     if path.suffix == ".py":
-        return {node.name for node in ast.parse(source).body
+        tree = ast.parse(source)
+        if path.name == "smoke-wheel.py":
+            if not re.search(r'^if __name__ == "__main__":\s+main\(\)', source, re.M):
+                return set()
+            return {node.name for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main"}
+        return {node.name for node in tree.body
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-                and (node.name == "main" if path.name == "smoke-wheel.py" else node.name.startswith("test_"))}
-
-    # NodeHQ uses named async Playwright scenarios and Swift Testing methods.
-    # Mask quoted route globs before mistaking slash-star for a block comment.
-    source = re.sub(
-        r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`""",
-        " ", source, flags=re.S,
-    )
+                and node.name.startswith("test_")
+                and not any(isinstance(call, ast.Call) and ast.unparse(call.func) in {"pytest.skip", "pytest.xfail"}
+                            for call in ast.walk(node))}
     if path.suffix == ".mjs":
-        return set(re.findall(r"^(?:export )?async function (verify\w+)\s*\(", source, re.M))
-    return set(re.findall(r'^\s*@Test(?:\(.*\))?\s+func (\w+)\s*\(', source, re.M))
+        return browser_guards(path)
+    return {name for traits, name in re.findall(r'^\s*@Test(\(.*\))?\s+func (\w+)\s*\(', masked(source), re.M)
+            if ".disabled" not in traits and ".enabled(if: false)" not in traits}
 
 
 def check_ledger(text: str, root: Path) -> None:
@@ -44,11 +119,16 @@ def check_ledger(text: str, root: Path) -> None:
     assert "|" not in intro, "row outside the ledger"
     ids: set[str] = set()
     files: dict[Path, set[str]] = {}
-    for line in table.strip().splitlines():
+    python_refs = []
+    fixed, separator, opened = table.partition(OPEN_HEADER)
+    assert fixed.strip() and (not separator or opened.strip()), "empty bug table"
+    rows = [(line, "fixed") for line in fixed.strip().splitlines()]
+    rows.extend((line, "open") for line in opened.strip().splitlines())
+    for line, state in rows:
         cells = [s.strip() for s in line.split("|")]
         assert len(cells) == 8 and not cells[0] and not cells[-1], f"malformed row: {line}"
         assert all(cells[1:-1]), f"missing field: {line}"
-        _, bug, day, _, _, fix, ref, _ = cells
+        _, bug, day, _, _, fix, references, _ = cells
         assert re.fullmatch(r"BUG-(?:\d{3}|[1-9]\d{3,})", bug) and bug != "BUG-000", bug
         assert bug not in ids, f"duplicate ID: {bug}"
         ids.add(bug)
@@ -57,17 +137,29 @@ def check_ledger(text: str, root: Path) -> None:
         except ValueError:
             raise AssertionError(f"{bug}: invalid date {day}") from None
         assert re.fullmatch(r"#[1-9]\d*", fix), f"{bug}: invalid PR"
-        match = re.fullmatch(
-            r"`(scripts/smoke-wheel\.py|tests/test_\w+\.py|tests/e2e/\w+\.mjs|"
-            r"companion/macos-notch/Tests/\w+/\w+\.swift)::(\w+)`", ref,
-        )
-        assert match, f"{bug}: invalid test reference {ref}"
-        file, name = match.groups()
-        path = root / file
-        assert path.is_file(), f"{bug}: missing file {file}"
-        if path not in files:
-            files[path] = declared_tests(path)
-        assert name in files[path], f"{bug}: missing test {file}::{name}"
+        for ref in references.split(", "):
+            match = re.fullmatch(
+                r"`(scripts/smoke-wheel\.py|tests/test_\w+\.py|tests/e2e/\w+\.mjs|"
+                r"companion/macos-notch/Tests/\w+/\w+\.swift)::(\w+)`", ref,
+            )
+            assert match, f"{bug}: invalid test reference {ref}"
+            file, name = match.groups()
+            path = root / file
+            assert path.is_file(), f"{bug}: missing file {file}"
+            if path not in files:
+                files[path] = declared_tests(path)
+            assert name in files[path], f"{bug}: missing test {file}::{name}"
+            if file.startswith("tests/") and file.endswith(".py"):
+                python_refs.append((bug, path, name, state))
+            else:
+                assert state == "fixed", f"{bug}: open bugs require a strict pytest expected failure"
+
+    if python_refs:
+        guards = collect_guards(root)
+        for bug, path, name, state in python_refs:
+            assert guards.get((path, name)) == state, (
+                f"{bug}: uncollected or disabled test or wrong status for {path.name}::{name}"
+            )
 
 
 def test_bug_ledger() -> None:
@@ -84,6 +176,7 @@ def sample(ref: str = "`tests/test_example.py::test_save`") -> str:
     ("`tests/test_missing.py::test_save`", "missing file"),
     ("`tests/test_example.py::`", "invalid test"),
     ("`tests/test_example.py::test_sav`", "missing test"),
+    ("`tests/test_example.py::test_save`, `tests/test_example.py::test_gone`", "missing test"),
     ("`tests/test_other.py::test_save`", "missing test"),
     ("pending #15 `tests/test_example.py::test_save`", "invalid test"),
     ("pending #14 `tests/test_missing.py::test_save`", "invalid test"),
@@ -97,17 +190,23 @@ def test_rejects_bad_references(tmp_path: Path, ref: str, reason: str) -> None:
         check_ledger(sample(ref), tmp_path)
 
 
+@pytest.fixture(scope="module")
+def example_ledger_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    root = tmp_path_factory.mktemp("example_ledger")
+    (root / "tests").mkdir()
+    (root / "tests/test_example.py").write_text("def test_save(): pass")
+    check_ledger(sample(), root)
+    return root
+
+
 @pytest.mark.parametrize("broken", [
     HEADER, sample() + "\nbroken row", sample().replace("BUG-001", "001"),
     sample().replace("Wrong path.", ""), sample().replace("12-27", "02-30"),
     sample().replace("#5", "TBD"), sample() + "\n" + sample().splitlines()[-1],
 ])
-def test_rejects_bad_ledger(tmp_path: Path, broken: str) -> None:
-    (tmp_path / "tests").mkdir()
-    (tmp_path / "tests/test_example.py").write_text("def test_save(): pass")
-    check_ledger(sample(), tmp_path)
+def test_rejects_bad_ledger(example_ledger_root: Path, broken: str) -> None:
     with pytest.raises(AssertionError):
-        check_ledger(broken, tmp_path)
+        check_ledger(broken, example_ledger_root)
 
 
 @pytest.mark.parametrize(("file", "declaration", "name"), [
@@ -118,11 +217,68 @@ def test_exact_scenario_names(tmp_path: Path, file: str, declaration: str, name:
     path = tmp_path / file
     path.parent.mkdir(parents=True)
     ledger = sample(f"`{file}::{name}`")
+    if file.endswith(".mjs"):
+        path.with_name("verify.mjs").write_text(
+            'import { verifySave } from "./example.mjs";\n  await withServer("demo", verifySave);'
+        )
+        declaration = declaration.replace("{}", "{\n}")
     path.write_text('const glob = "**/api/*";\n' + declaration + '\n// */' if file.endswith(".mjs") else declaration)
     check_ledger(ledger, tmp_path)
     path.write_text(f"/* {declaration} */\n" + declaration.replace(name, name + "Old"))
     with pytest.raises(AssertionError, match="missing test"):
         check_ledger(ledger, tmp_path)
+
+
+def test_rejects_uncollected_and_disabled_guards(tmp_path: Path) -> None:
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/test_sample.py").write_text("""
+import pytest
+
+@pytest.fixture
+def test_fixture(): pass
+
+@pytest.mark.skip(reason="disabled")
+def test_skipped(): pass
+
+@pytest.mark.skipif(True, reason="disabled")
+def test_condition(): pass
+
+@pytest.mark.xfail(strict=True)
+def test_expected(): pass
+
+def test_hidden(): pass
+test_hidden.__test__ = False
+""")
+    for name in ("fixture", "skipped", "condition", "expected", "hidden"):
+        with pytest.raises(AssertionError, match="uncollected or disabled"):
+            check_ledger(sample(f"`tests/test_sample.py::test_{name}`"), tmp_path)
+
+
+def test_rejects_uninvoked_scenario(tmp_path: Path) -> None:
+    folder = tmp_path / "tests/e2e"
+    folder.mkdir(parents=True)
+    (folder / "verify.mjs").write_text(
+        'import { verifyLive } from "./regressions.mjs";\n  await withServer("live", url => verifyLive(url));'
+    )
+    scenarios = folder / "regressions.mjs"
+    source = """export async function verifyLive(page) {
+  await verifyClipboard(page);
+}
+async function verifyClipboard(page) {
+}
+"""
+    ref = sample("`tests/e2e/regressions.mjs::verifyClipboard`")
+    scenarios.write_text(source)
+    check_ledger(ref, tmp_path)
+    runner = folder / "verify.mjs"
+    original = runner.read_text()
+    runner.write_text(original.replace("  await", "  // await"))
+    with pytest.raises(AssertionError, match="missing test"):
+        check_ledger(ref, tmp_path)
+    runner.write_text(original)
+    scenarios.write_text(source.replace("  await", "  // await"))
+    with pytest.raises(AssertionError, match="missing test"):
+        check_ledger(ref, tmp_path)
 
 
 # Focused guards for historical gaps on main.
@@ -231,3 +387,46 @@ def test_readme_serve_ports_match() -> None:
     assert len(examples) >= 2
     for command in examples:
         assert re.search(r"--https=(\d+) http://[^ ]+:\1$", command)
+
+
+def test_local_demo_documentation() -> None:
+    readme = (ROOT / "README.md").read_text()
+    paragraph = next(line for line in readme.splitlines() if "NODEHQ_ALLOW_NO_AUTH=1" in line
+                     and "docker-compose.yml" in line)
+    local, hosted = paragraph.split("For a strictly read-only demo", 1)
+    assert "read-only" not in local
+    assert "simulated" in local and "can still be changed" in local
+    assert "NODEHQ_HOSTED_DEMO=1" in hosted
+
+
+def test_security_policy_names_released_series() -> None:
+    # The policy may support an earlier minor release. It cannot name an unreleased one.
+    policy = (ROOT / "SECURITY.md").read_text()
+    match = re.search(r"NodeHQ (\d+)\.(\d+)\.x receives security fixes", policy)
+    assert match
+    major, minor = map(int, __version__.split(".")[:2])
+    assert int(match[1]) == major and int(match[2]) <= minor
+
+
+def test_audit_environment_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Exercise the test itself from a disposable checkout, including its setup.
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    monkeypatch.chdir(checkout)
+    monkeypatch.setenv("ISOLATION_SENTINEL", "unchanged")
+    original = os.environ
+    audit = runpy.run_path(str(ROOT / "tests/test_audit_edge_cases.py"))
+    audit["test_dotenv_comment_ending_in_value_quote"](monkeypatch, tmp_path, '"')
+    assert os.environ is original
+    assert os.environ["ISOLATION_SENTINEL"] == "unchanged"
+    assert not list(checkout.iterdir())
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="A quoted hash can start a comment inside a wizard value")
+def test_wizard_quote_before_hash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("FILE_BROWSER_ROOT")
+    folder = 'Lab "fast" #2'
+    config = tmp_path / "settings.txt"
+    config.write_text(dotenv_line("FILE_BROWSER_ROOT", folder), encoding="utf-8")
+    assert load_settings(config).file_browser_root == tmp_path / folder

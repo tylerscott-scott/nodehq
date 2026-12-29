@@ -1,7 +1,7 @@
 # NodeHQ bug ledger
 
 Read the lessons first. Search by symptom and cause before starting a fix or reviewing one.
-Dates are the fixing PR's merge date in America/Denver, including fixes made during review.
+Dates use America/Denver time. Use the merge date for historical fixes, the fix date for an unmerged PR and the report date for an open bug.
 See [Contributing](../CONTRIBUTING.md#pull-requests) for the entry format.
 
 ## Lessons learned
@@ -12,6 +12,7 @@ See [Contributing](../CONTRIBUTING.md#pull-requests) for the entry format.
 - **Stale state.** Tie credentials to an origin and readings to a model or configuration. Label reused measurements and leave unknown values blank.
 - **Access boundaries.** Exercise every write in hosted demo, local demo and unauthenticated live mode. Reconcile the route list after parallel features land.
 - **Public examples.** Use synthetic fixtures. Scan screenshots, logs and PR text as well as tracked files. Check that links, setup commands and documentation agree on the port.
+- **Test discovery.** Confirm pytest collects the test and the browser runner calls the scenario. Exercise the production entry point even when a helper has its own tests.
 - **Browser behavior.** Test focus after refresh, restricted browser APIs and screen-reader announcements. A happy-path response alone misses these failures.
 
 ## Fixed bugs
@@ -20,7 +21,7 @@ Each row names a regression guard by file and function. Browser scenarios run th
 
 | ID | Date | Symptom | Root cause | Fix | Regression test |
 |---|---|---|---|---|---|
-| BUG-001 | 2026-12-27 | The browser tab showed the old logo. | The favicon route served an inline layers icon. | #1 | `tests/test_assets_and_routes.py::test_assets_and_routes` |
+| BUG-001 | 2026-12-27 | The browser tab showed the old logo. | Both the HTML icon link and the favicon route supplied the old layers drawing. | #1 | `tests/test_assets_and_routes.py::test_assets_and_routes` |
 | BUG-002 | 2026-12-27 | The hosted demo failed to start on read-only storage. | Startup opened a disk audit log even in the hosted demo. | #2 | `tests/test_hosted_demo.py::test_hosted_demo_imports_on_read_only_filesystem` |
 | BUG-003 | 2026-12-27 | The dashboard header still showed the old logo. | The header embedded a separate layers drawing instead of loading the app icon. | #5 | `tests/e2e/verify.mjs::verifyDemo` |
 | BUG-004 | 2026-12-27 | Blank numeric settings stopped startup. | The parser tried to convert an empty string to a number. | #5 | `tests/test_audit_edge_cases.py::test_blank_numeric_env_falls_back_to_default` |
@@ -40,7 +41,7 @@ Each row names a regression guard by file and function. Browser scenarios run th
 | BUG-018 | 2026-12-27 | A failed test left stale bars or a misleading connection alert. | The error path skipped result cleanup and treated model unavailability as a dashboard outage. | #5 | `tests/e2e/regressions.mjs::verifyFeedback` |
 | BUG-019 | 2026-12-27 | Both selectors could show a model that failed to load. | A rejected switch neither restored the active selection nor explained the rejection. | #5 | `tests/e2e/regressions.mjs::verifyFeedback` |
 | BUG-020 | 2026-12-27 | A lost wake request gave no feedback. | The click handler had no recovery path for a rejected network request. | #5 | `tests/e2e/regressions.mjs::verifyFeedback` |
-| BUG-021 | 2026-12-27 | A failed service action gave no useful explanation. | The action handler did not surface the server error in the panel. | #5 | `tests/e2e/regressions.mjs::verifyFeedback` |
+| BUG-021 | 2026-12-27 | A lost service request or unreadable response gave no feedback. | The handler showed JSON errors in the panel but had no recovery for network or parsing failures and no dashboard alert. | #5 | `tests/e2e/regressions.mjs::verifyFeedback` |
 | BUG-022 | 2026-12-27 | Opening an unavailable folder left the previous listing in view. | The listing handler returned on HTTP errors without replacing the rows. | #5 | `tests/e2e/verify.mjs::verifyDemo` |
 | BUG-023 | 2026-12-27 | A rejected file preview left the last download available. | The HTTP error branch returned before clearing the previous link. | #5 | `tests/e2e/regressions.mjs::verifyPreview` |
 | BUG-024 | 2026-12-27 | An upload could stall without an explanation on a server error. | Both setup and completion parsed JSON before handling a non-JSON failure. | #5 | `tests/test_bug_ledger.py::test_upload_handles_non_json_errors` |
@@ -49,22 +50,22 @@ Each row names a regression guard by file and function. Browser scenarios run th
 | BUG-027 | 2026-12-27 | Pull gave no feedback for empty history or a failed request. | The handler updated the draft only when the response contained a latest item. | #5 | `tests/e2e/regressions.mjs::verifyClipboard` |
 | BUG-028 | 2026-12-28 | Generation speed and draft acceptance disappeared after a run. | An idle poll replaced measured values with blanks. | #6 | `tests/test_local_ai_idle_display.py::test_api_idle_after_speedtest_reports_last_test` |
 | BUG-029 | 2026-12-28 | The model menu was empty on a single-model server. | Only switcher entries populated the list. | #6 | `tests/test_local_ai_idle_display.py::test_single_model_server_without_switcher_lists_active_model` |
-| BUG-030 | 2026-12-28 | The generation subtitle showed a dash even with a known peak or model. | The subtitle depended solely on prompt speed. | #6 | `tests/test_bug_ledger.py::test_generation_subtitle_fallbacks` |
+| BUG-030 | 2026-12-28 | The generation subtitle showed a dash even with a known peak or model. | The subtitle depended solely on prompt speed. | #6 | `tests/test_bug_ledger.py::test_generation_subtitle_fallbacks`, `tests/e2e/regressions.mjs::verifyIdle` |
 | BUG-031 | 2026-12-28 | Idle statistics could follow the wrong model after a switch. | The fallback reused measurements without checking model identity. | #6 | `tests/test_bug_ledger.py::test_idle_readings_stop_at_model_change` |
 | BUG-032 | 2026-12-28 | A partial live update could erase earlier draft measurements. | The cache replaced the entire measurement even when a poll lacked some fields. | #6 | `tests/test_bug_ledger.py::test_partial_poll_preserves_measurements` |
 | BUG-033 | 2026-12-28 | An average could appear as a measured peak. | The fallback treated average speed as peak speed without a peak sample. | #6 | `tests/test_bug_ledger.py::test_average_is_not_a_peak` |
 | BUG-034 | 2026-12-28 | The model menu could retain an unloaded model. | The active-name lookup reused a cached name after the server stopped reporting it. | #6 | `tests/test_bug_ledger.py::test_active_name_requires_current_model` |
 | BUG-035 | 2026-12-28 | The menu could offer a placeholder as a loaded model. | The single-model fallback accepted the server's generic label. | #6 | `tests/test_bug_ledger.py::test_placeholder_is_not_a_model` |
 | BUG-036 | 2026-12-28 | An idle reading could mask a busy slot when another slot lacked state. | The fallback relied on an aggregate count that can be unknown for mixed slot data. | #6 | `tests/test_bug_ledger.py::test_busy_slot_blocks_fallback` |
-| BUG-037 | 2026-12-28 | The sidebar gave the wrong source for measured values. | Tooltips did not distinguish fields filled from a previous run from live readings. | #6 | `tests/e2e/regressions.mjs::verifyIdle` |
-| BUG-038 | 2026-12-28 | The companion sent credentials to a newly selected server. | Settings retained the launch token across changes of origin. | #7 | `companion/macos-notch/Tests/NodeHQNotchCoreTests/ReviewFixTests.swift::tokenNotSentToChangedOrigin` |
+| BUG-037 | 2026-12-28 | The sidebar labeled live prompt speed or a model name as a previous measurement. | After #6 separated generation and draft sources, the subtitle still used the source for the entire poll. | #18 | `tests/e2e/regressions.mjs::verifyIdle` |
+| BUG-038 | 2026-12-28 | The companion sent credentials to a newly selected server. | Settings retained the launch token across changes of origin. | #7 | `companion/macos-notch/Tests/NodeHQNotchCoreTests/ReviewFixTests.swift::tokenNotSentToChangedOrigin`, `companion/macos-notch/Tests/NodeHQNotchCoreTests/SettingsTests.swift::settingsOriginAndOverrides` |
 | BUG-039 | 2026-12-28 | The companion followed redirects to other origins. | The HTTP client used the default redirect policy. | #7 | `companion/macos-notch/Tests/NodeHQNotchCoreTests/ReviewFixTests.swift::liveCrossOriginRedirectBlocked` |
 | BUG-040 | 2026-12-28 | Sending credentials over remote plain HTTP gave no warning. | Settings did not distinguish remote cleartext connections from local ones. | #7 | `companion/macos-notch/Tests/NodeHQNotchCoreTests/ReviewFixTests.swift::cleartextWarning` |
 | BUG-041 | 2026-12-28 | Saved or displayed addresses could include private URL components. | The companion retained user information, queries and fragments. | #7 | `companion/macos-notch/Tests/NodeHQNotchCoreTests/ReviewFixTests.swift::stripsUserinfoQueryAndFragment` |
 | BUG-042 | 2026-12-28 | Endpoint paths could be joined incorrectly. | The client concatenated URL strings instead of resolving path components. | #7 | `companion/macos-notch/Tests/NodeHQNotchCoreTests/ReviewFixTests.swift::endpointURLBuilding` |
 | BUG-043 | 2026-12-28 | A large response could exhaust companion memory. | The client buffered the entire body without a size limit. | #7 | `companion/macos-notch/Tests/NodeHQNotchCoreTests/ReviewFixTests.swift::responseBodyCap` |
-| BUG-044 | 2026-12-28 | Saving settings overrode values supplied at launch. | The save path ignored environment precedence. | #7 | `companion/macos-notch/Tests/NodeHQNotchCoreTests/ReviewFixTests.swift::envPrecedenceOverSettings` |
-| BUG-045 | 2026-12-28 | Old server readings could appear after a settings change. | In-flight refreshes published results without checking the configuration generation. | #7 | `companion/macos-notch/Tests/NodeHQNotchCoreTests/ReviewFixTests.swift::refreshGateDropsStaleResults` |
+| BUG-044 | 2026-12-28 | Saving settings overrode values supplied at launch. | The save path ignored environment precedence. | #7 | `companion/macos-notch/Tests/NodeHQNotchCoreTests/ReviewFixTests.swift::envPrecedenceOverSettings`, `companion/macos-notch/Tests/NodeHQNotchCoreTests/SettingsTests.swift::settingsOriginAndOverrides` |
+| BUG-045 | 2026-12-28 | Old server readings could appear after a settings change. | In-flight refreshes published results without checking the configuration generation. | #7 | `companion/macos-notch/Tests/NodeHQNotchCoreTests/ReviewFixTests.swift::refreshGateDropsStaleResults`, `companion/macos-notch/Tests/NodeHQNotchCoreTests/SettingsTests.swift::settingsDiscardInFlightRefresh` |
 | BUG-046 | 2026-12-28 | The panel could move to the wrong display. | Placement followed the active screen even when another display had a notch. | #7 | `companion/macos-notch/Tests/NodeHQNotchCoreTests/ReviewFixTests.swift::preferredScreenSelection` |
 | BUG-047 | 2026-12-28 | The pill or panel could extend beyond its frame. | Drawing used fixed widths after geometry had clamped the frame. | #7 | `companion/macos-notch/Tests/NodeHQNotchCoreTests/ReviewFixTests.swift::drawnWidthsFollowGeometry` |
 | BUG-048 | 2026-12-28 | Clicks in the transparent shadow failed to reach other windows. | Hit testing included the full shadow margin. | #7 | `companion/macos-notch/Tests/NodeHQNotchCoreTests/ReviewFixTests.swift::shadowMarginPassesClicksThrough` |
@@ -73,7 +74,7 @@ Each row names a regression guard by file and function. Browser scenarios run th
 | BUG-051 | 2026-12-28 | Long clips were cut off even after reveal. | The card rendered the shortened preview instead of the unmasked body. | #8 | `tests/e2e/regressions.mjs::verifyClipboard` |
 | BUG-052 | 2026-12-28 | Copy failed outside secure browser contexts. | The button depended entirely on the secure clipboard API. | #8 | `tests/e2e/regressions.mjs::verifyClipboard` |
 | BUG-053 | 2026-12-28 | Clipboard history could look current during an outage. | Initial and background load failures left no inline status. | #8 | `tests/e2e/regressions.mjs::verifyClipboard` |
-| BUG-054 | 2026-12-28 | Demo clipboard handlers could reach live state if called directly. | Only middleware enforced read-only access for the new write operations. | #8 | `tests/test_clipboard_sync.py::test_demo_handler_does_not_touch_live_store` |
+| BUG-054 | 2026-12-28 | Demo clipboard handlers could reach live state if called directly. | Only middleware enforced read-only access for the new write operations. | #8 | `tests/test_clipboard_sync.py::test_demo_handler_does_not_touch_live_store`, `tests/test_clipboard_sync.py::test_demo_write_handlers_reject_before_storage` |
 | BUG-055 | 2026-12-28 | The next push could destroy a damaged clipboard file. | Loading treated unreadable state as empty without preserving the original. | #8 | `tests/test_clipboard_sync.py::test_corrupt_state_is_moved_aside` |
 | BUG-056 | 2026-12-28 | The clipboard stayed light in dark themes. | The base sheet hard-coded the light palette. | #8 | `tests/test_bug_ledger.py::test_clipboard_respects_dark_themes` |
 | BUG-057 | 2026-12-28 | Pinned history could grow without limit. | The size cap applied only to recent clips. | #8 | `tests/test_clipboard_sync.py::test_pinned_limit` |
@@ -91,13 +92,13 @@ Each row names a regression guard by file and function. Browser scenarios run th
 | BUG-069 | 2026-12-28 | Live QR scans lost the dashboard port or opened the peer directly. | Links used a device address instead of the current dashboard origin and a device fragment. | #12 | `tests/test_qr_live_deeplink.py::test_live_qr_keeps_serve_port_and_uses_nodehq_device_fragment` |
 | BUG-070 | 2026-12-28 | Refreshing the fleet stole focus from the current control. | Every render reapplied the same device fragment. | #12 | `tests/e2e/regressions.mjs::verifyLive` |
 | BUG-071 | 2026-12-28 | A new local installation opened an access-denied dashboard. | The root route served the authenticated interface before the visitor had a Serve identity. | #12 | `tests/test_fresh_clone_loopback.py::test_direct_loopback_live_root_is_setup_guide` |
-| BUG-072 | 2026-12-28 | The printed Serve command did not open the advertised port. | The setup page and wizard omitted the HTTPS port argument. | #12 | `tests/test_fresh_clone_loopback.py::test_direct_loopback_live_root_is_setup_guide` |
+| BUG-072 | 2026-12-28 | The printed Serve command did not open the advertised port. | The setup page and wizard omitted the HTTPS port argument. | #12 | `tests/test_fresh_clone_loopback.py::test_direct_loopback_live_root_is_setup_guide`, `tests/test_init_wizard.py::test_noninteractive_discovery`, `tests/test_init_wizard.py::test_interactive_values_round_trip` |
 | BUG-073 | 2026-12-28 | Loading the setup page could stall other requests. | The async route ran a blocking status lookup on the event loop. | #12 | `tests/test_bug_ledger.py::test_setup_lookup_runs_off_event_loop` |
 | BUG-074 | 2026-12-28 | Public QR fixtures exposed private network details. | The superseded test in #11 used real inventory values instead of synthetic data. | #12 | `tests/test_no_private_data.py::test_no_private_data` |
 | BUG-075 | 2026-12-28 | Following the README could still expose a different port from the setup guide. | The Docker and manual examples omitted the HTTPS port after the wizard changed. | #13 | `tests/test_bug_ledger.py::test_readme_serve_ports_match` |
 | BUG-076 | 2026-12-28 | A quoted port or label followed by a comment could fail to load. | The parser recognized quotes only at the ends of the entire line. | #14 | `tests/test_audit_edge_cases.py::test_dotenv_quoted_values_with_trailing_comments` |
 | BUG-077 | 2026-12-28 | A comment ending with a matching quote became part of the setting. | Greedy matching extended the value to the last quote in the comment. | #14 | `tests/test_audit_edge_cases.py::test_dotenv_comment_ending_in_value_quote` |
-| BUG-078 | 2026-12-28 | A configuration test created a shared directory in the checkout. | Replacing the environment dropped the temporary file root while the working directory still pointed at the checkout. | #14 | `tests/test_audit_edge_cases.py::test_dotenv_comment_ending_in_value_quote` |
+| BUG-078 | 2026-12-28 | A configuration test created a shared directory in the checkout. | Replacing the environment dropped the temporary file root while the working directory still pointed at the checkout. | #14 | `tests/test_audit_edge_cases.py::test_dotenv_comment_ending_in_value_quote`, `tests/test_bug_ledger.py::test_audit_environment_isolation` |
 | BUG-079 | 2026-12-28 | Demo terminal paths disagreed between session creation, attachment and the working directory command. | The session metadata used different workspace roots from the sandbox. | #14 | `tests/test_terminal_and_screen.py::test_demo_session_paths_match_attach_and_pwd` |
 | BUG-080 | 2026-12-28 | Losing the connection during preview left a stale download link. | The handler cleared the link on HTTP errors only. A rejected fetch bypassed that branch. | #14 | `tests/e2e/regressions.mjs::verifyPreview` |
 | BUG-081 | 2026-12-28 | A disconnected clipboard send showed a generic browser error. | The send handler displayed the raw network exception without explaining how to recover. | #14 | `tests/e2e/regressions.mjs::verifyClipboard` |
@@ -105,3 +106,14 @@ Each row names a regression guard by file and function. Browser scenarios run th
 | BUG-083 | 2026-12-28 | QR decoding failed on macOS even with valid results. | The test parsed all of standard output as JSON, including platform diagnostics. | #14 | `tests/test_qr_encoder.py::test_vision_ignores_stdout_diagnostics` |
 | BUG-084 | 2026-12-28 | A clean checkout could stop before running tests. | The runner required an existing pytest executable and could use a different interpreter from the browser server. | #14 | `tests/test_gate.py::test_gate_bootstraps_local_dependencies_and_propagates_failure` |
 | BUG-085 | 2026-12-28 | The installed-wheel check could fail to import the package after an apparently successful install. | Checkout metadata on the import path made the installer treat the package as already installed. | #14 | `scripts/smoke-wheel.py::main` |
+| BUG-086 | 2026-12-28 | A public PR description exposed a private path. | The proof included an absolute home path outside the tracked files checked by the privacy test. | #14 | `tests/test_no_private_data.py::test_public_proof_rejects_private_paths` |
+| BUG-087 | 2026-12-27 | The Docker instructions called the local demo read-only. | The README confused mutable simulated state with the hosted demo's write restrictions. | #5 | `tests/test_bug_ledger.py::test_local_demo_documentation` |
+| BUG-088 | 2026-12-27 | The security policy directed users to an unreleased series. | The supported version still named 2.1.x when the package shipped as 1.0.x. | #5 | `tests/test_bug_ledger.py::test_security_policy_names_released_series` |
+| BUG-089 | 2026-12-28 | The ledger accepted fixtures and disabled Python tests. | It matched function names without checking pytest collection or skip markers. | #18 | `tests/test_bug_ledger.py::test_rejects_uncollected_and_disabled_guards` |
+| BUG-090 | 2026-12-28 | A browser regression could stop running while the ledger stayed green. | The check found the scenario declaration even after its caller was removed. | #18 | `tests/test_bug_ledger.py::test_rejects_uninvoked_scenario` |
+
+## Open bugs
+
+| ID | Date | Symptom | Root cause | Reported in | Reproducer |
+|---|---|---|---|---|---|
+| BUG-091 | 2026-12-28 | A wizard value containing a quote followed by a space and a hash is truncated on reload. | The writer keeps interior quotes literal. The reader treats that sequence as the closing quote and a comment. | #18 | `tests/test_bug_ledger.py::test_wizard_quote_before_hash` |
