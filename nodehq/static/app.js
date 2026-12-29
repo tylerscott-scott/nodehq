@@ -1,4 +1,5 @@
 import { initClipboard } from "./clipboard.js";
+import { deviceTimesHTML, refreshDeviceTimes } from "./device-times.js";
 import { liveDeviceSlug, showDeviceQR } from "./qr.js";
 import { initTransfers } from "./transfers.js";
 import { Sha256 } from "./sha256.js";
@@ -97,6 +98,7 @@ function apiUrl(path) {
 }
 
 function updateClocks() {
+  refreshDeviceTimes();
   const s = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
   if (qs("top-clock")) qs("top-clock").textContent = s;
 }
@@ -297,6 +299,7 @@ function libraryCard(d, starred) {
     '<div class="hw-card-bottom">' +
     '<h2 class="hw-name">' + escapeHtml(d.name) + "</h2>" +
     '<div class="hw-spec">' + escapeHtml(d.role || d.os) + "</div>" +
+    deviceTimesHTML(d) +
     '<div class="hw-footer"><span>' + escapeHtml(d.footer || d.ip) + "</span>" + wakeBtn + "</div>" +
     "</div>" +
     "</article>"
@@ -317,6 +320,7 @@ function liveCard(d, starred) {
     '<div><h2 class="hw-name">' + escapeHtml(d.name) + "</h2>" +
     '<div class="hw-spec">' + escapeHtml(d.role || d.os) + "</div></div>" +
     "</div>" +
+    deviceTimesHTML(d) +
     '<div class="hw-metrics">' +
     '<div><span>CPU</span><strong>' + escapeHtml(m.cpu) + '</strong><i style="width:' + Math.min(100, m.cpuN) + '%"></i></div>' +
     '<div><span>RAM</span><strong>' + escapeHtml(m.ram) + '</strong><i style="width:' + Math.min(100, m.ramN) + '%"></i></div>' +
@@ -337,7 +341,7 @@ function compactRow(d, starred) {
     '<article class="glass-card hw-row" data-device-id="' + escapeHtml(d.id) + '">' +
     '<span class="status-dot ' + dotCls + '"></span>' +
     '<strong class="hw-name">' + escapeHtml(d.name) + "</strong>" +
-    '<span class="hw-spec">' + escapeHtml(d.role || d.os) + "</span>" +
+    '<span class="hw-spec">' + escapeHtml(d.role || d.os) + deviceTimesHTML(d) + "</span>" +
     '<span class="hw-row-metric mono">' + escapeHtml(m.ping) + "</span>" +
     '<span class="hw-top-actions">' + qrButton(d) + starButton(d, starred) + "</span>" +
     actionButtons(d) +
@@ -1675,6 +1679,7 @@ function setDeviceMenuHeader(d) {
   const status = d.status_label || d.status || "";
   const sub = [d.role || d.os, status].filter(Boolean).join(" · ");
   qs("cmd-device-name").textContent = d.name;
+  qs("cmd-device-times").innerHTML = deviceTimesHTML(d, true);
   qs("cmd-device-sub").innerHTML = '<span class="status-dot ' + dotClassFor(d.status) + '"></span><span>' + escapeHtml(sub) + "</span>";
   const addr = deviceAddress(d);
   const conn = d.status === "not_joined" ? "Not on Tailscale" : (d.status_label || d.status || "");

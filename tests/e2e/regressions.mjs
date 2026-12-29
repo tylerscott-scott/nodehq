@@ -92,8 +92,18 @@ export async function verifyIdle(page) {
 
 export async function verifyReadOnly(browser, url) {
   const page = await browser.newPage();
+  await page.clock.install();
   await page.goto(url);
   await visibleText(page, "#mode-label", "Read-only demo");
+  const badge = page.locator("#fleet-grid .device-key-warning");
+  await badge.click();
+  await page.clock.fastForward(3 * 3600000);
+  assert.equal(await page.textContent("#fleet-grid .device-last-seen"), "Last seen 3h ago");
+  await page.clock.fastForward(4 * 86400000);
+  assert.equal(await page.textContent("#fleet-grid .device-last-seen"), "Last seen 4d ago");
+  assert.equal(await badge.textContent(), "Key expired");
+  assert.equal(await page.textContent("#cmd-device-times"), "Key expired — re-authenticate on device");
+  await page.click("#cmd-close-btn");
   await page.click("#tab-btn-files");
   for (const id of ["quick-upload-btn", "nodehq-upload-btn", "clipboard-push-btn", "clipboard-pull-btn",
     "run-speedtest-btn", "side-speedtest-btn", "wol-device-btn", "clipboard-paste", "transfer-pick-btn"]) {

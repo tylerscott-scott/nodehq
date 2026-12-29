@@ -123,6 +123,7 @@ The launcher reads environment variables and fills missing values from `.env`. V
 | `NODEHQ_DB_PATH` | `data/nodehq.db` | SQLite store for rolling token counts. |
 | `NODEHQ_AUDIT_LOG` | `audit.jsonl` alongside the token database (normally `data/audit.jsonl`) | Private JSON-lines audit file for screen and live terminal activity. Events include actor, peer and result. |
 | `NODEHQ_ALIASES`, `NODEHQ_DEVICES_FILE` | empty, `devices.local.json` | JSON hostname-to-label overrides and the local device configuration. |
+| `NODEHQ_KEY_EXPIRY_WARN_DAYS` | `7` | Warn this many days before a live Tailscale key expires. Use a whole number. Zero shows only expired keys. Invalid or negative values fall back to 7. |
 | `NODEHQ_ENABLE_DOCS` | `0` | Enable authenticated `/docs`, `/redoc` and `/openapi.json`. Interactive docs load their UI assets from jsDelivr under a route-specific CSP. |
 | `NODEHQ_ENABLE_SCREEN_CONTROL` | `0` | Enable macOS snapshots and pointer input. |
 | `FILE_BROWSER_ROOT` | `data/shared` | Dedicated folder for browsing, downloads and checksummed uploads. |
@@ -141,6 +142,14 @@ The launcher reads environment variables and fills missing values from `.env`. V
 Drag and drop files onto the Transfers drop zone, or choose files there. Uploads are chunked and can be paused and resumed. NodeHQ verifies the completed file with SHA-256 before publishing it.
 
 Uploads accept up to **256 MiB per file** and up to 4 MiB per chunk. Each share has a 1 GiB staging quota, including space reserved for assembly and chunk overhead. A concurrent upload may leave insufficient space for a new one. NodeHQ checks the full-file SHA-256 before publishing and keeps existing files when names collide.
+
+### Tailscale key expiry and last seen
+
+Connections shows a warning on the host or a peer when its key has expired or falls within the warning window, including the exact cutoff. Open the device for details. If the key has expired, sign back in to Tailscale on that device. NodeHQ only reads the status and cannot renew keys.
+
+Offline cards show **Last seen** in minutes, hours or days. Hover over the time on the card or in device details for the exact date and time in your local time zone. If Tailscale supplies no usable time, the card shows **Offline**. In Demo, Workstation PC has four days left and the iPhone was last seen 14 minutes ago. These examples stay the same regardless of live settings.
+
+Each device in `GET /api/fleet` includes `key_expiry` and `last_seen` as UTC ISO timestamps, `key_expires_in_days` as signed fractional days, and `key_expiry_warning` as a boolean. Missing, zero or invalid timestamps become `null`. A disabled or unknown expiry has no countdown or warning. Online peers can report `last_seen`, but only offline devices display it.
 
 ### Devices and Wake-on-LAN
 

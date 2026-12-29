@@ -36,7 +36,7 @@ ALLOWED_INPUT_EVENTS = {"move", "click", "right_click", "scroll"}
 HOSTED_DEMO_FILES = {
     "Welcome.txt": "Welcome to the NodeHQ read-only demo share.\nThese sample files are in memory only.\n",
     "Fleet-notes.txt": (
-        "Simulated devices: Mac Studio, Workstation PC, iPhone 17 Pro, Alienware R7.\n"
+        "Simulated devices: Mac Studio, Workstation PC, iPhone 17 Pro, Alienware PC.\n"
         "Addresses use the documentation range 100.64.10.x.\n"
     ),
 }
@@ -324,10 +324,10 @@ class NodeHQV2Manager:
         nodes = [
             {"id": "workstation", "image": "/static/devices/mini-pc.png", "label": "Mac Studio", "sub": "Local Tailscale Host", "x": 400, "y": 205, "status": "online", "is_hub": True},
             {"id": "windows-pc", "image": "/static/devices/mini-pc.png", "label": "Workstation PC", "sub": "Windows 11", "x": 670, "y": 130, "status": "online", "is_hub": False},
-            {"id": "iphone", "image": "/static/devices/iphone.png", "label": "iPhone 17 Pro", "sub": "iOS · Mobile", "x": 135, "y": 125, "status": "online", "is_hub": False},
+            {"id": "iphone", "image": "/static/devices/iphone.png", "label": "iPhone 17 Pro", "sub": "iOS · Mobile", "x": 135, "y": 125, "status": "offline", "is_hub": False},
             {"id": "ipad", "image": "/static/devices/ipad.png", "label": "iPad", "sub": "Desk Display", "x": 140, "y": 300, "status": "idle", "is_hub": False},
             {"id": "mini-pc", "image": "/static/devices/mini-pc.png", "label": "Linux Mini PC", "sub": "Linux Build Server", "x": 665, "y": 300, "status": "online", "is_hub": False},
-            {"id": "gaming-pc", "image": "/static/devices/gaming-pc.png", "label": "Alienware R7", "sub": "Not joined", "x": 400, "y": 365, "status": "not_joined", "is_hub": False},
+            {"id": "gaming-pc", "image": "/static/devices/gaming-pc.png", "label": "Alienware PC", "sub": "Not joined", "x": 400, "y": 365, "status": "not_joined", "is_hub": False},
         ]
 
         links = [
@@ -338,14 +338,6 @@ class NodeHQV2Manager:
                 "relay": None,
                 "latency_ms": round(2.4 + 0.4 * abs(math.sin(t / 4.0)), 1),
                 "sparkline": _spark(2.4, 0.5, 0.2),
-            },
-            {
-                "from": "workstation",
-                "to": "iphone",
-                "transport": "DIRECT",
-                "relay": None,
-                "latency_ms": round(17.8 + 2.1 * abs(math.cos(t / 5.0)), 1),
-                "sparkline": _spark(18.0, 2.2, 1.1),
             },
             {
                 "from": "workstation",

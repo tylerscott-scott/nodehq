@@ -81,6 +81,30 @@ async function assertNoHorizontalOverflow(page, label) {
   );
 }
 
+async function verifyDeviceTimes(page, openDetails = false) {
+  const grid = page.locator("#fleet-grid");
+  const warning = grid.locator('[data-device-id="windows-pc"] .device-key-warning');
+  const seen = grid.locator('[data-device-id="iphone"] .device-last-seen');
+  assert.equal(await grid.locator(".device-key-warning").count(), 1);
+  assert.equal(await grid.locator(".device-last-seen").count(), 1);
+  assert.equal(await warning.innerText(), "Key expires in 4 days");
+  assert.match(await seen.innerText(), /^Last seen \d+m ago$/);
+  for (const label of [warning, seen]) {
+    assert.ok(await label.isVisible());
+    assert.ok(await label.evaluate(el => el.title === new Date(el.dateTime).toLocaleString()
+      && el.scrollWidth <= el.clientWidth + 1));
+    if (!openDetails) continue;
+    await label.click();
+    const detail = page.locator("#cmd-device-times time");
+    await detail.waitFor();
+    assert.equal(await detail.getAttribute("title"), await label.getAttribute("title"));
+    assert.equal(await detail.innerText(), await label.innerText());
+    const kind = label === warning ? "expiry" : "last-seen";
+    await screenshot(page, `device-${kind}-${page.viewportSize().width}.png`);
+    await page.click("#cmd-close-btn");
+  }
+}
+
 async function verifyQR(page, theme) {
   const errors = [];
   const collect = message => { if (message.type() === "error") errors.push(message.text()); };
@@ -193,7 +217,7 @@ async function verifyDemo(BASE_URL) {
   assert.ok(await page.locator("#mode-dot.dot-amber").count());
   assert.ok(await page.locator("#tailnet-dot.dot-amber").count());
   assert.ok(title.includes("NodeHQ"), `Expected NodeHQ title, got ${title}`);
-  assert.ok((await page.textContent("#fleet-grid")).includes("Alienware R7"));
+  assert.ok((await page.textContent("#fleet-grid")).includes("Alienware PC"));
   assert.ok((await page.textContent("#fleet-grid")).includes("Mac Studio"));
   assert.ok((await page.textContent("#fleet-grid")).includes("Workstation PC"));
   assert.ok((await page.textContent("#fleet-grid")).includes("iPhone 17 Pro"));
@@ -205,6 +229,7 @@ async function verifyDemo(BASE_URL) {
   assert.equal(await logo.evaluate(img => img.naturalWidth), 192);
   await screenshot(page, "v2-connections-home-1440x900.png");
   await screenshot(page, "v21-library-1440x900.png");
+  await verifyDeviceTimes(page, true);
   await verifyQR(page, "glacier");
   assert.equal(await page.getAttribute("#fleet-grid", "data-view"), "library");
   assert.ok(await page.locator("#jobs-strip").isVisible());
@@ -221,6 +246,7 @@ async function verifyDemo(BASE_URL) {
   assert.ok(await page.locator('[data-device-id="workstation"] [data-jump="terminal"]').isVisible());
   await assertNoHorizontalOverflow(page, "live-1440x900");
   await screenshot(page, "v21-live-1440x900.png");
+  await verifyDeviceTimes(page);
   for (const theme of ["glacier", "slate", "dusk"]) {
     await page.waitForSelector("body.theme-" + theme);
     if (theme !== "glacier") await verifyQR(page, theme);
@@ -231,6 +257,7 @@ async function verifyDemo(BASE_URL) {
   await page.waitForSelector(".hw-row");
   await assertNoHorizontalOverflow(page, "compact-1440x900");
   await screenshot(page, "v21-compact-1440x900.png");
+  await verifyDeviceTimes(page);
   await page.click("#other-nodes-toggle");
   for (const width of [768, 1150, 1440]) {
     await page.setViewportSize({ width, height: 900 });
@@ -514,6 +541,7 @@ async function verifyDemo(BASE_URL) {
   await assertNoHorizontalOverflow(mPage, "connections-390x844");
   await screenshot(mPage, "v2-connections-home-390x844.png");
   await screenshot(mPage, "v21-library-390x844.png");
+  await verifyDeviceTimes(mPage, true);
   assert.ok(await mPage.locator("#demo-toggle").isVisible());
   assert.ok(await mPage.locator("#refresh-btn").isVisible());
   for (const theme of ["glacier", "slate", "dusk"]) {
@@ -532,10 +560,12 @@ async function verifyDemo(BASE_URL) {
   await mPage.waitForSelector(".hw-live");
   await assertNoHorizontalOverflow(mPage, "live-390x844");
   await screenshot(mPage, "v21-live-390x844.png");
+  await verifyDeviceTimes(mPage);
   await mPage.click('.view-switch-btn[data-view="compact"]');
   await mPage.waitForSelector(".hw-row");
   await assertNoHorizontalOverflow(mPage, "compact-390x844");
   await screenshot(mPage, "v21-compact-390x844.png");
+  await verifyDeviceTimes(mPage);
   await mPage.click('.view-switch-btn[data-view="library"]');
 
   // Mobile Constellation

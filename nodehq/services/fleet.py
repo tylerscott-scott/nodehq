@@ -5,9 +5,11 @@ import math
 import os
 import re
 import time
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from nodehq.devices import load_wol_allowlist, local_devices as _local_config
+from nodehq.services.device_times import device_times, tailscale_time, warning_days
 from nodehq.services.tailscale import read_status
 from nodehq.services.windows_telemetry import get_windows_telemetry
 
@@ -170,7 +172,7 @@ def _apply_live_wol(devices: list[dict[str, Any]], allowlist: tuple[tuple[str, s
         d["wol_id"] = match
 
 
-def _lan_placeholder(lan: dict[str, Any], demo: bool = False) -> dict[str, Any]:
+def _lan_placeholder(lan: dict[str, Any], now: datetime, demo: bool = False) -> dict[str, Any]:
     return {
         "id": lan["id"],
         "name": lan["name"],
@@ -180,6 +182,7 @@ def _lan_placeholder(lan: dict[str, Any], demo: bool = False) -> dict[str, Any]:
         "os": lan["os"],
         "status": "not_joined",
         "status_label": "Not joined",
+        **device_times(now),
         "footer": "Ready to link on Tailscale",
         "image": _icon_path(lan["icon"]),
         "latency_ms": None,
@@ -199,7 +202,7 @@ def _lan_placeholder(lan: dict[str, Any], demo: bool = False) -> dict[str, Any]:
 
 DEMO_LAN_DEVICE = {
     "id": "gaming-pc",
-    "name": "Alienware R7",
+    "name": "Alienware PC",
     "hostname": "alienware-r7",
     "match": ["alienware-r7", "gaming-pc"],
     "subtitle": "Studio LAN",
@@ -212,6 +215,7 @@ DEMO_LAN_DEVICE = {
 
 def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") -> dict[str, Any]:
     t = now if now is not None else time.time()
+    snapshot = datetime.fromtimestamp(t, UTC)
     wave = math.sin(t / 7.0)
     wave2 = math.cos(t / 11.0)
     win_tel = get_windows_telemetry(demo=True, hostname=windows_hostname)
@@ -224,9 +228,9 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
         "updated_at": round(t, 2),
         "summary": {
             "total": 6,
-            "online": 4,
+            "online": 3,
             "idle": 1,
-            "offline": 0,
+            "offline": 1,
             "not_joined": 1,
         },
         "devices": [
@@ -239,6 +243,7 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
                 "os": "macOS (arm64)",
                 "status": "online",
                 "status_label": "This Host",
+                **device_times(snapshot),
                 "footer": f"100.64.10.10 · This host · Local AI {gen_tps} tok/s",
                 "image": "/static/devices/mini-pc.png",
                 "latency_ms": round(1.2 + 0.3 * abs(wave), 1),
@@ -260,6 +265,7 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
                 "os": win_tel["os_version"] or "Windows 11 Pro",
                 "status": win_tel["status"],
                 "status_label": "Direct",
+                **device_times(snapshot, expiry=snapshot + timedelta(days=4)),
                 "footer": f"100.64.10.13 · Direct · {ram_free} GB RAM free",
                 "image": "/static/devices/mini-pc.png",
                 "latency_ms": round(2.6 + 0.5 * abs(wave2), 1),
@@ -281,11 +287,12 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
                 "ip": "100.64.10.14",
                 "role": "Tailnet Peer",
                 "os": "iOS",
-                "status": "online",
-                "status_label": "Direct",
-                "footer": f"100.64.10.14 · Direct · {round(18.2 + 2.4 * abs(wave), 1)} ms",
+                "status": "offline",
+                "status_label": "Offline",
+                **device_times(snapshot, seen=snapshot - timedelta(minutes=14)),
+                "footer": "100.64.10.14",
                 "image": "/static/devices/iphone.png",
-                "latency_ms": round(18.2 + 2.4 * abs(wave), 1),
+                "latency_ms": None,
                 "cpu_pct": None,
                 "ram_used_gb": None,
                 "ram_total_gb": None,
@@ -304,6 +311,7 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
                 "os": "iPadOS (arm64)",
                 "status": "idle",
                 "status_label": "Local",
+                **device_times(snapshot),
                 "footer": "Low-Power 60fps UI",
                 "image": "/static/devices/ipad.png",
                 "latency_ms": round(24.5 + 1.8 * abs(wave2), 1),
@@ -326,6 +334,7 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
                 "os": "Linux (x86_64)",
                 "status": "online",
                 "status_label": "Direct",
+                **device_times(snapshot),
                 "footer": "Build server · Ready",
                 "image": "/static/devices/mini-pc.png",
                 "latency_ms": round(14.1 + 1.2 * abs(wave), 1),
@@ -339,7 +348,7 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
                 "wol_eligible": False,
                 "tier_demo": "other",
             },
-            _lan_placeholder(DEMO_LAN_DEVICE, demo=True),
+            _lan_placeholder(DEMO_LAN_DEVICE, snapshot, demo=True),
         ],
     }
 
@@ -381,6 +390,8 @@ def parse_tailscale_status(
     hostname joins Tailscale, and shown as "Not joined" until then.
     """
     t = now if now is not None else time.time()
+    snapshot = datetime.fromtimestamp(t, UTC)
+    warn_days = warning_days()
     devices: list[dict[str, Any]] = []
     lan_devices = _lan_devices()
     linked_lan: set[str] = set()
@@ -406,7 +417,7 @@ def parse_tailscale_status(
             alias = _lookup(_aliases(), host, dns_name, dns_name.split(".")[0])
             display_name = alias or lan["name"]
         role = lan["subtitle"] if lan else ("Local Tailscale Host" if is_self else "Tailnet Peer")
-        status_label = "This host" if is_self else status.title()
+        status_label = "This host" if is_self and status != "offline" else status.title()
         if not is_self and online and transport != "UNKNOWN":
             status_label = f"DERP {relay}" if relay else "Direct"
         actions = ["local-ai", "terminal", "files", "screen"] if is_self else ["copy-ssh"]
@@ -423,6 +434,10 @@ def parse_tailscale_status(
             "os": os_name,
             "status": status,
             "status_label": status_label,
+            **device_times(
+                snapshot, expiry=tailscale_time(node.get("KeyExpiry")),
+                seen=tailscale_time(node.get("LastSeen")), warn_days=warn_days,
+            ),
             "footer": f"{ip} · {status_label}",
             "image": image,
             "latency_ms": None,
@@ -452,7 +467,7 @@ def parse_tailscale_status(
 
     for lan in lan_devices:
         if lan["id"] not in linked_lan:
-            devices.append(_lan_placeholder(lan, demo=False))
+            devices.append(_lan_placeholder(lan, snapshot))
 
     _apply_live_wol(devices, wol_allowlist)
     assign_tiers(devices, demo=False)
@@ -489,13 +504,14 @@ def get_fleet_status(
         return parse_tailscale_status(status, wol_allowlist=wol_allowlist)
 
     # Live mode never falls back to simulated demo devices.
-    devices = [_lan_placeholder(lan, demo=False) for lan in _lan_devices()]
+    snapshot = datetime.now(UTC)
+    devices = [_lan_placeholder(lan, snapshot) for lan in _lan_devices()]
     _apply_live_wol(devices, wol_allowlist)
     assign_tiers(devices, demo=False)
     return {
         "mode": "live",
         "tailnet": "unavailable",
-        "updated_at": round(time.time(), 2),
+        "updated_at": round(snapshot.timestamp(), 2),
         "notice": "Tailscale unavailable on this host — no live fleet data",
         "summary": {
             "total": len(devices),
