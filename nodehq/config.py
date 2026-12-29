@@ -78,7 +78,7 @@ def load_dotenv_file(dotenv_path: Path | None = None) -> set[str] | None:
             key = key.strip()
             val = val.strip()
             # Keep hashes and interior quotes written by the setup wizard literal.
-            quoted = re.fullmatch(r"""(['"])(.*)\1(?:\s+#.*)?""", val)
+            quoted = re.fullmatch(r"""(['"])(.*?)\1(?:\s+#.*)?""", val)
             if quoted:
                 val = quoted[2]
             else:

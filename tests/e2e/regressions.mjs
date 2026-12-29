@@ -47,10 +47,20 @@ export async function verifyFeedback(page) {
   }
 
   await page.click("#tab-btn-constellation");
+  // Reselect the node to clear any success toast from the earlier wake check.
+  await page.click('.const-node[data-node-id="gaming-pc"]');
+  assert.ok(await page.isHidden("#wol-toast"));
   await page.route("**/api/fleet/wol?*", route => route.abort(), {times: 1});
   await page.click("#wol-device-btn");
   await toast(page, /Wake-on-LAN failed.*connection/);
-  await page.click("#wol-device-btn");
+  const [wake] = await Promise.all([
+    page.waitForResponse(res => res.request().method() === "POST" && new URL(res.url()).pathname === "/api/fleet/wol"),
+    page.click("#wol-device-btn"),
+  ]);
+  assert.ok(wake.ok());
+  assert.equal((await wake.json()).ok, true);
+  await visibleText(page, "#wol-toast", "Magic packet dispatched to windows-pc (Demo dry-run)");
+  await page.locator("#deck-toast").waitFor({state: "hidden", timeout: 5000});
   await page.waitForSelector("#connection-error", {state: "hidden"});
 
   await page.click("#tab-btn-services");
@@ -150,12 +160,23 @@ async function verifyTransfers(page) {
   await page.route("**/api/transfers/*", route =>
     route.fulfill({status: 503, json: {detail: "Unavailable"}}), {times: 1});
   const retry = page.locator(".tx-row").filter({hasText: "retry.txt"});
-  await retry.getByText("Cancel", {exact: true}).click();
-  await visibleText(page, "#transfer-list", "Try Cancel again");
-  await Promise.all([
-    page.waitForResponse(res => res.request().method() === "DELETE" && res.ok()),
-    retry.getByText("Cancel", {exact: true}).click(),
-  ]);
+  async function cancel() {
+    const [response] = await Promise.all([
+      page.waitForResponse(res => res.request().method() === "DELETE" &&
+        new URL(res.url()).pathname.startsWith("/api/transfers/")),
+      retry.getByText("Cancel", {exact: true}).click(),
+    ]);
+    const path = new URL(response.url()).pathname;
+    assert.match(path, /^\/api\/transfers\/[^/]+$/);
+    return {response, id: path.split("/").at(-1)};
+  }
+  const failed = await cancel();
+  assert.equal(failed.response.status(), 503);
+  await retry.getByText("Try Cancel again").waitFor({state: "visible", timeout: 5000});
+  assert.ok(await retry.isVisible());
+  const retried = await cancel();
+  assert.equal(retried.id, failed.id);
+  assert.ok(retried.response.ok());
   await retry.waitFor({state: "detached"});
 }
 

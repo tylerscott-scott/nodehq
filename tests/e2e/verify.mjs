@@ -201,6 +201,7 @@ async function verifyDemo(BASE_URL) {
   const logo = page.locator("header .brand-logo");
   assert.ok(await logo.isVisible());
   assert.equal(await logo.getAttribute("src"), "/static/icon-192.png");
+  await logo.evaluate(img => img.decode());
   assert.equal(await logo.evaluate(img => img.naturalWidth), 192);
   await screenshot(page, "v2-connections-home-1440x900.png");
   await screenshot(page, "v21-library-1440x900.png");

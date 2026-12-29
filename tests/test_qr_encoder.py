@@ -105,11 +105,26 @@ def test_svg_quiet_zone_and_pixels(rendered):
     assert len(rendered) == len(CASES)
 
 
+def decode_with_vision(rendered, output):
+    subprocess.run(
+        ["swift", Path(__file__).with_name("decode_qr.swift"), output, *rendered],
+        check=True, timeout=180,
+    )
+    return json.loads(output.read_text(encoding="utf-8"))
+
+
+def test_vision_ignores_stdout_diagnostics(tmp_path, monkeypatch):
+    def noisy_decoder(args, **kwargs):
+        args[2].write_text('["Café", ""]', encoding="utf-8")
+        return subprocess.CompletedProcess(args, 0, stdout=b"Vision diagnostic\n")
+
+    monkeypatch.setattr(subprocess, "run", noisy_decoder)
+    assert decode_with_vision([tmp_path / "a.png", tmp_path / "b.png"], tmp_path / "out.json") == ["Café", ""]
+
+
 @pytest.fixture(scope="module")
 def decoded(rendered):
-    return json.loads(subprocess.check_output(
-        ["swift", Path(__file__).with_name("decode_qr.swift"), *rendered], timeout=180
-    ))
+    return decode_with_vision(rendered, rendered[0].parent / "decoded.json")
 
 
 @pytest.mark.skipif(sys.platform != "darwin" or not shutil.which("swift"), reason="Apple Vision requires macOS and Swift")

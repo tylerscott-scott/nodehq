@@ -163,3 +163,14 @@ def test_dotenv_quoted_values_with_trailing_comments(monkeypatch, tmp_path):
     settings = load_settings(config)
     assert settings.port == 9123
     assert settings.local_llm_label == "Lab #2"
+
+
+@pytest.mark.parametrize("quote", ['"', "'"])
+def test_dotenv_comment_ending_in_value_quote(monkeypatch, tmp_path, quote):
+    monkeypatch.setattr(os, "environ", {})
+    config = tmp_path / "settings.txt"
+    config.write_text(
+        f"LOCAL_LLM_LABEL={quote}Lab #2{quote} # note ends with {quote}\n",
+        encoding="utf-8",
+    )
+    assert load_settings(config).local_llm_label == "Lab #2"
