@@ -99,7 +99,10 @@ def test_refuse_non_tailnet(host, token, capsys):
 
 
 @pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "::1", "100.64.10.3", "fd7a:115c:a1e0::3"])
-def test_dry_run_safe_bind(host, capsys):
+def test_dry_run_safe_bind(host, capsys, monkeypatch):
+    monkeypatch.setattr(cli, "_local_status", lambda: {
+        "BackendState": "Running", "Self": {"TailscaleIPs": ["100.64.10.3", "fd7a:115c:a1e0::3"]},
+    })
     cli.main(["serve", "--dry-run", "--bind", host])
     assert "Would serve" in capsys.readouterr().out
 
@@ -175,3 +178,118 @@ def test_linux_proc_and_gpu(monkeypatch, tmp_path):
     assert gpu.gpu_percent() == 48
     gpu_path.write_text("unavailable")
     assert gpu.gpu_percent() is None
+
+
+def test_bounds_workers_and_expires_slow_headers(token, monkeypatch):
+    import socket
+
+    monkeypatch.setattr(cli.MetricsServer, "max_handlers", 1, raising=False)
+    monkeypatch.setattr(cli.MetricsHandler, "timeout", 0.4)
+    started = threading.Event()
+    handle = cli.MetricsHandler.handle
+
+    def track(self):
+        started.set()
+        handle(self)
+
+    monkeypatch.setattr(cli.MetricsHandler, "handle", track)
+    with cli.MetricsServer("127.0.0.1", 0, token) as listener:
+        address = listener.server_address
+        worker = threading.Thread(target=listener.serve_forever, args=(0.01,), daemon=True)
+        worker.start()
+        try:
+            with socket.create_connection(address, timeout=2) as slow:
+                slow.sendall(b"GET /metrics HTTP/1.1\r\nX-Slow: ")
+                assert started.wait(1)
+                with socket.create_connection(address, timeout=1) as extra:
+                    try:
+                        extra.sendall(b"GET /metrics HTTP/1.0\r\n\r\n")
+                        assert extra.recv(1) == b""
+                    except ConnectionResetError:
+                        pass
+                # Make steady progress within the inactivity timeout.
+                for _ in range(15):
+                    time.sleep(0.05)
+                    try:
+                        slow.sendall(b"x")
+                    except (BrokenPipeError, ConnectionResetError):
+                        break
+                else:
+                    pytest.fail("Trickled request headers exceeded the absolute deadline")
+            assert request(address)[0] == 401
+        finally:
+            listener.shutdown()
+            worker.join(timeout=2)
+
+
+@pytest.mark.parametrize("status", [
+    None,
+    {"BackendState": "Stopped", "Self": {"TailscaleIPs": ["100.64.10.12"]}},
+    {"BackendState": "Running", "Self": {"TailscaleIPs": ["100.64.10.11"]},
+     "Peer": {"p": {"TailscaleIPs": ["100.64.10.12"]}}},
+])
+def test_remote_bind_requires_local_ownership(monkeypatch, token, status):
+    monkeypatch.setattr(cli, "_local_status", lambda: status, raising=False)
+    bind = Mock()
+    monkeypatch.setattr(cli.MetricsServer, "server_bind", bind)
+    monkeypatch.setattr(cli.MetricsServer, "server_activate", Mock())
+    with pytest.raises(ValueError):
+        with cli.MetricsServer("100.64.10.12", 0, token):
+            pass
+    bind.assert_not_called()
+
+
+def test_local_daemon_can_verify_bind_without_commands(monkeypatch, tmp_path, token):
+    import socket
+    import socketserver
+
+    if not hasattr(socket, "AF_UNIX"):
+        pytest.skip("Unix socket unavailable")
+
+    class Daemon(socketserver.StreamRequestHandler):
+        def handle(self):
+            assert self.rfile.readline().startswith(b"GET /localapi/v0/status?peers=false ")
+            while self.rfile.readline().strip():
+                pass
+            body = json.dumps({"BackendState": "Running", "Self": {
+                "TailscaleIPs": ["fd7a:115c:a1e0::3"]}}).encode()
+            self.wfile.write(b"HTTP/1.0 200 OK\r\n\r\n" + body)
+
+    # Keep the Unix socket pathname below the macOS limit.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "DAEMON_SOCKET", "daemon.sock", raising=False)
+    bind = Mock()
+    monkeypatch.setattr(cli.MetricsServer, "server_bind", bind)
+    monkeypatch.setattr(cli.MetricsServer, "server_activate", Mock())
+    with socketserver.UnixStreamServer("daemon.sock", Daemon) as daemon:
+        daemon.timeout = 1
+        worker = threading.Thread(target=daemon.handle_request, daemon=True)
+        worker.start()
+        with cli.MetricsServer("fd7a:115c:a1e0::3", 0, token):
+            pass
+        worker.join(timeout=2)
+        bind.assert_called_once()
+        assert not worker.is_alive()
+    assert cli._local_status() is None
+
+
+def test_windows_multi_group_cpu_unavailable(monkeypatch):
+    kernel = Mock()
+    kernel.GetActiveProcessorGroupCount.return_value = 2
+    monkeypatch.setattr(metrics.sys, "platform", "win32")
+    monkeypatch.setattr(metrics.ct, "windll", Mock(kernel32=kernel), raising=False)
+    result = metrics.collect(metrics.Providers(ram=lambda: (8, 16), gpu_pct=lambda: 0, disk=lambda: (0, 32)))
+    assert result["cpu_pct"] is None
+    assert result["reasons"] == {"cpu_pct": "unavailable"}
+    kernel.GetSystemTimes.assert_not_called()
+    kernel.GetActiveProcessorGroupCount.return_value = 1
+    assert metrics._cpu_ticks() == (0, 0)
+    kernel.GetSystemTimes.assert_called_once()
+
+
+def test_linux_docker_permissions_documented():
+    readme = Path("README.md").read_text()
+    assert "--uid 10001" in Path("Dockerfile").read_text()
+    assert "devices.local.json:/app/devices.local.json:ro" in Path("docker-compose.yml").read_text()
+    assert "setfacl -m u:10001:r-- devices.local.json" in readme
+    assert "chmod 600 devices.local.json" in readme

@@ -18,6 +18,20 @@ def allowed(ip: IPv4Address | IPv6Address) -> bool:
     return ip.is_loopback or any(ip in network for network in TAILNET)
 
 
+def listed_ips(node: dict) -> set[IPv4Address | IPv6Address]:
+    """Only literal, unscoped addresses from the daemon's device record."""
+    values = node.get("TailscaleIPs")
+    ips = set()
+    if isinstance(values, list):
+        for value in values:
+            if isinstance(value, str) and "%" not in value:
+                try:
+                    ips.add(ip_address(value))
+                except ValueError:
+                    continue
+    return ips
+
+
 def valid_token(value: object) -> bool:
     return (isinstance(value, str) and 32 <= len(value) <= 256
             and value.isascii() and value.isprintable() and " " not in value)

@@ -1,3 +1,7 @@
+.device-grid[data-view="live"],
+.device-grid[data-view="live"] .other-grid {
+  align-items: start;
+}
 .hw-metrics .helper-stats {
   grid-column: 1 / -1;
   container-type: inline-size;

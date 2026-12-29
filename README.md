@@ -148,7 +148,7 @@ Edit the wizard’s `devices.local.json`, or copy `devices.local.example.json` f
 
 ### Optional live stats from other devices
 
-Open **Connections → Live** to see CPU, GPU, RAM and main disk use on paired devices. Each helper serves one read-only HTTP endpoint, `GET /metrics`. It runs without admin rights, never runs commands and sends nothing on its own. Both demos use simulated data only.
+Open **Connections → Live** to see CPU, GPU, RAM and main disk use on paired devices. Each helper serves one read-only HTTP endpoint, `GET /metrics`. It runs without admin rights, never runs commands and only returns readings on request. Both demos use simulated data only.
 
 **On each monitored machine**, use Python 3.11+ in a dedicated virtual environment. From a clone of this repo the helper-only install is `python -m pip install --no-deps .`. The helper uses only the standard library. For a full dashboard install, `python -m pip install .` already includes the helper.
 
@@ -163,11 +163,15 @@ nodehq-helper serve --dry-run
 nodehq-helper serve
 ```
 
-This starts on `127.0.0.1:8841` for a same-machine check. For a remote device, stop it with Ctrl+C and run `nodehq-helper serve --bind 100.64.10.12`, substituting that device’s Tailscale IP. Use `--port` on a busy port. Keep the helper running and allow only the dashboard host to reach it in your tailnet policy. HTTP relies on Tailscale for transport privacy. Avoid `--allow-public`, which permits unsafe binds that NodeHQ itself will refuse to poll.
+This starts on `127.0.0.1:8841` for a same-machine check. For a remote device, stop it with Ctrl+C and run `nodehq-helper serve --bind 100.64.10.12`, substituting that device’s Tailscale IP. Use `--port` on a busy port. Keep the helper running and allow only the dashboard host to reach it in your tailnet policy. HTTP relies on Tailscale for transport privacy.
+For a non-loopback bind, the helper checks the address against the running daemon’s own `TailscaleIPs` at startup. It uses the local Unix socket at `/var/run/tailscale/tailscaled.sock` on Linux or `/var/run/tailscaled.socket` on macOS. The helper cannot query Windows named pipes or app-only installations without that socket. It refuses unverified binds by default. Use loopback on those systems. Avoid `--allow-public`, which bypasses the bind check and can expose HTTP credentials. Restart the helper if you change tailnets.
 
 Only `pair` displays the token. It reuses the existing key or creates a private `nodehq/helper.key` under the user’s config directory (mode 0600 on POSIX). Alternatively set `NODEHQ_HELPER_TOKEN` to a unique random secret of 32–256 printable ASCII characters without spaces. Keep the token out of URLs, shell history and screenshots.
 
-**On the dashboard host**, add a top-level `helpers` object to the existing gitignored `devices.local.json`. Use the device ID or its exact Tailscale hostname, not a display alias. Replace the placeholder with the token from the matching machine and keep the file private, outside the shared folder. On macOS or Linux run `chmod 600 devices.local.json`.
+**On the dashboard host**, add a top-level `helpers` object to the existing gitignored `devices.local.json`. Prefer the device ID. A unique Tailscale hostname also works, with or without a trailing dot. Ambiguous names are ignored. Replace the placeholder with the matching machine’s token and keep the file outside the shared folder.
+
+- **Native macOS or Linux** — As the user running NodeHQ, run `chmod 600 devices.local.json`.
+- **Linux Docker** — Keep the Compose mount read-only (`./devices.local.json:/app/devices.local.json:ro`). For a new owner-only file on a host with POSIX ACLs, run `chmod 600 devices.local.json` followed by `setfacl -m u:10001:r-- devices.local.json`. This grants the container user read access. For rootless Docker or user namespaces, substitute the host UID mapped to container UID 10001. Verify with `docker compose exec nodehq test -r /app/devices.local.json`. Recheck the ACL after replacing the file or changing its mode.
 
 ```json
 {
@@ -180,7 +184,9 @@ Only `pair` displays the token. It reuses the existing key or creates a private 
 }
 ```
 
-Refresh Connections, select **Live** and expand **Other Tailnet Nodes** if needed. The server polls every five seconds while the view is visible. Only loopback or numeric Tailscale addresses are accepted. Use brackets for IPv6. Redirects are refused. The browser receives readings without credentials. A dash means a metric is unavailable, for example when a driver exposes no GPU counter. **Stale** means the sample time differs by more than 30 seconds. **Helper offline** covers unreachable devices and failed authentication. Both keep the last good readings. Check the device clocks, bind address and token. To unpair, remove the entry, refresh Connections and stop the helper.
+NodeHQ accepts loopback or a numeric address currently listed for the paired device by the dashboard’s local `tailscale status --json`. Use brackets for IPv6. A missing or mismatched entry prevents the request. The stock Docker image lacks the Tailscale CLI, so remote helpers stay offline there even if the host runs Tailscale Serve. Use a native dashboard with working Tailscale status for remote monitoring. Check for conflicting VPN routes, since the status check verifies address ownership at polling time and cannot pin the OS route. NodeHQ refuses redirects and sends only readings and status to the browser.
+
+Refresh Connections, select **Live** and expand **Other Tailnet Nodes** if needed. The visible view polls again five seconds after each attempt. A dash marks an unavailable counter, including whole-system CPU on Windows machines with multiple processor groups. **Stale** means the sample time differs by more than 30 seconds. **Helper offline** covers verification failures, failed authentication and timeouts. Both keep the last good readings. Check the device clocks, Tailscale status, bind address and token. To unpair, remove the entry, refresh Connections and stop the helper.
 
 ### Host and model telemetry
 

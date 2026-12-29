@@ -24,8 +24,12 @@ def _read_devices(path: Path, identity: tuple[int, int, int]) -> dict[str, Any]:
         return {}
 
 
+def devices_path() -> Path:
+    return Path(os.getenv("NODEHQ_DEVICES_FILE", "").strip() or "devices.local.json").absolute()
+
+
 def local_devices() -> dict[str, Any]:
-    path = Path(os.getenv("NODEHQ_DEVICES_FILE", "").strip() or "devices.local.json").absolute()
+    path = devices_path()
     try:
         stat = path.stat()
     except FileNotFoundError:

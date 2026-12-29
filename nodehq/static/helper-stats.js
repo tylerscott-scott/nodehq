@@ -31,6 +31,11 @@ export function helperStats(sample) {
   </div>`;
 }
 
+async function fetchSamples(signal) {
+  const response = await fetch("/api/fleet/helpers", {signal});
+  if (response.ok) return response.json();
+}
+
 let activePoll;
 export function watchHelpers(grid, fleet, reloadFleet) {
   activePoll?.abort();
@@ -40,29 +45,62 @@ export function watchHelpers(grid, fleet, reloadFleet) {
   const {signal} = controller;
   const devices = new Map(fleet.devices.map(d => [d.id, d]));
 
+  const cards = [...grid.querySelectorAll(".helper-stats")].map(block => ({
+    block, device: devices.get(block.closest("[data-device-id]").dataset.deviceId),
+  }));
+
+  // Expire the label independently of network activity, including a hidden tab.
+  function showStatus(card) {
+    clearTimeout(card.expiry);
+    const note = card.block.querySelector(".helper-note");
+    const {state, timestamp} = card.device.helper;
+    const text = notes[state] || "";
+    if (note.textContent !== text) note.textContent = text;
+    if (state === "live") {
+      const age = Math.max(0, Date.now() - timestamp * 1000);
+      card.expiry = setTimeout(() => {
+        card.device.helper.state = "stale";
+        note.textContent = notes.stale;
+      }, Math.max(0, 30000 - age));
+    }
+  }
+
+  let timer;
+  let request;
+  signal.addEventListener("abort", () => {
+    clearTimeout(timer);
+    for (const card of cards) clearTimeout(card.expiry);
+    request?.abort();
+  }, {once: true});
+
   async function update() {
-    if (!document.hidden && grid.getClientRects().length) {
+    try {
+      if (document.hidden || !grid.getClientRects().length) return;
+      request = new AbortController();
+      const deadline = setTimeout(() => request.abort(), 9000);
       let samples;
       try {
-        const response = await fetch("/api/fleet/helpers", {signal});
-        if (response.ok) samples = await response.json();
+        const cancelled = new Promise(resolve => {
+          request.signal.addEventListener("abort", () => resolve(null), {once: true});
+        });
+        samples = await Promise.race([fetchSamples(request.signal), cancelled]);
       } catch {
-        // Preserve the last reading on a dashboard connection failure.
+        // Keep the last reading and mark it offline until a poll succeeds.
+      } finally {
+        clearTimeout(deadline);
       }
       if (signal.aborted) return;
-      for (const block of grid.querySelectorAll(".helper-stats")) {
-        const d = devices.get(block.closest("[data-device-id]").dataset.deviceId);
-        if (samples && !Object.hasOwn(samples, d.id)) return reloadFleet();
-        d.helper = samples?.[d.id] ?? {...d.helper, state: "offline"};
-        block.querySelector(".helper-values").innerHTML = rows(d.helper);
-        const note = block.querySelector(".helper-note");
-        const text = notes[d.helper.state] || "";
-        if (note.textContent !== text) note.textContent = text;
+      for (const card of cards) {
+        const {block, device} = card;
+        if (samples && !Object.hasOwn(samples, device.id)) return reloadFleet();
+        device.helper = samples?.[device.id] ?? {...device.helper, state: "offline"};
+        block.querySelector(".helper-values").innerHTML = rows(device.helper);
+        showStatus(card);
       }
+    } finally {
+      if (!signal.aborted) timer = setTimeout(update, 5000);
     }
-    if (!signal.aborted) timer = setTimeout(update, 5000);
   }
-  let timer;
-  signal.addEventListener("abort", () => clearTimeout(timer), {once: true});
+  cards.forEach(showStatus);
   update();
 }

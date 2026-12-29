@@ -210,3 +210,166 @@ def test_file_browser_blocks_device_secrets(client, tmp_root, monkeypatch, name)
     for verb in ("preview", "download"):
         response = client.get(f"/api/files/{verb}", params={"path": name})
         assert response.status_code == 403 and token not in response.text
+
+
+def _config(monkeypatch, keys, host="127.0.0.1"):
+    helpers = {key: {"url": f"http://{host}:8841", "token": secrets.token_urlsafe(32)}
+               for key in keys}
+    monkeypatch.setattr(remote, "local_devices", lambda: {"helpers": helpers})
+    return helpers
+
+
+@pytest.mark.parametrize(("key", "expected"), [
+    ("node", ["node"]),  # The other device has this short hostname.
+    ("shared", []),
+    ("linked", ["other"]),
+    ("NODE.EXAMPLE.TEST.", ["other"]),
+    ("shared.a.test", ["a"]),
+    ("shared.a.test.", ["a"]),
+])
+def test_unique_pairing_and_dns_root(monkeypatch, key, expected):
+    _config(monkeypatch, [key])
+    devices = [
+        {"id": "other", "hostname": "node.example.test", "lan_id": "linked"},
+        {"id": "node", "hostname": "host.example.test"},
+        {"id": "a", "hostname": "shared.a.test."},
+        {"id": "b", "hostname": "shared.b.test"},
+    ]
+    stats = remote.HelperStats()
+    stats.attach(devices)
+    assert [d["id"] for d in devices if "helper" in d] == expected
+
+
+def test_id_config_wins_and_duplicate_ids_fail_closed(monkeypatch):
+    helpers = _config(monkeypatch, ["box", "id"])
+    devices = [{"id": "id", "hostname": "box.example.test"}]
+    stats = remote.HelperStats()
+    stats.attach(devices)
+    assert stats.targets["id"] == remote.pairing(helpers["id"])
+    stats.attach([{"id": "id", "hostname": name} for name in ("box", "another")])
+    assert not stats.targets
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("device_id", "host"), [
+    ("local", "100.64.10.11"), ("peer", "100.64.10.12"), ("peer", "[fd7a:115c:a1e0::3]"),
+])
+async def test_only_current_device_addresses_receive_auth(monkeypatch, device_id, host):
+    from nodehq.services import tailscale
+
+    config = _config(monkeypatch, [device_id], host)
+    status = {"BackendState": "Running",
+              "Self": {"ID": "local", "TailscaleIPs": ["100.64.10.11"]},
+              "Peer": {"p": {"ID": "peer", "TailscaleIPs": ["100.64.10.12", "fd7a:115c:a1e0:0::3"]}}}
+    monkeypatch.setattr(tailscale, "read_status", lambda: status)
+    requests = []
+
+    async def send(self, request):
+        requests.append(request.url.host)
+        assert request.headers["Authorization"] == "Bearer " + config[device_id]["token"]
+        return httpx.Response(200, headers={"Content-Type": "application/json"},
+                              stream=Body(json.dumps(sample()).encode()))
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    stats = remote.HelperStats()
+    stats.attach([{"id": device_id, "hostname": "box"}])
+    previous = (await stats.poll())[device_id]
+    assert previous["state"] == "live"
+    # Keep the view open while the local daemon changes or loses the peer.
+    for status in (
+        {**status, "BackendState": "Stopped"},
+        {"BackendState": "Running", "Self": {"ID": "unrelated", "TailscaleIPs": [host.strip("[]")]}},
+        {"BackendState": "Running", "Self": {"ID": device_id, "TailscaleIPs": host.strip("[]")}},
+        {"BackendState": "Running", "Self": {}, "Peer": None},
+        None,
+    ):
+        stats.next_poll = 0
+        result = await stats.poll()
+        assert result[device_id] == {**previous, "state": "offline"}
+        assert requests == [host.strip("[]")]
+
+
+def test_lan_placeholder_never_contacts_unlisted_ip(client, paired, monkeypatch, tmp_path):
+    import nodehq.services.tailscale as tailscale
+
+    path = tmp_path / "devices.local.json"
+    paired("http://100.64.10.12:8841")
+    config = json.loads(path.read_text())
+    config["lan_devices"] = [{"id": "linux-box", "lan_ip": "100.64.10.12"}]
+    path.write_text(json.dumps(config))
+    monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: None)
+    monkeypatch.setattr(tailscale, "read_status", lambda: None)
+    send = AsyncMock(return_value=httpx.Response(401))
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    assert client.get("/api/fleet").json()["devices"][0]["status"] == "not_joined"
+    assert client.get("/api/fleet/helpers").json() == {"linux-box": {"state": "offline"}}
+    send.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_queued_helper_gets_full_timeout(monkeypatch):
+    keys = [f"box-{i}" for i in range(17)]
+    config = _config(monkeypatch, keys)
+    stats = remote.HelperStats()
+    stats.attach([{"id": key, "hostname": key} for key in keys])
+    pool = asyncio.Semaphore(16)
+    peak = active = 0
+
+    async def send(self, request):
+        nonlocal peak, active
+        active += 1
+        peak = max(active, peak)
+        try:
+            async with pool:
+                if request.headers["Authorization"] != "Bearer " + config[keys[-1]]["token"]:
+                    await asyncio.Event().wait()
+                await asyncio.sleep(0.01)
+                return httpx.Response(200, headers={"Content-Type": "application/json"},
+                                      stream=Body(json.dumps(sample()).encode()))
+        finally:
+            active -= 1
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    monkeypatch.setattr(remote, "TIMEOUT", 0.1)
+    samples = await stats.poll()
+    assert samples[keys[-1]]["state"] == "live"
+    assert peak == 16
+    assert all(samples[key]["state"] == "offline" for key in keys[:-1])
+
+
+def test_reflected_auth_never_logged(client, paired, caplog):
+    import logging
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    class Reflector(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response_only(401)
+            self.send_header("X-Reflection", self.headers["Authorization"])
+            self.end_headers()
+
+    with HTTPServer(("127.0.0.1", 0), Reflector) as server:
+        token = paired(f"http://127.0.0.1:{server.server_port}")
+        thread = Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+        thread.start()
+        try:
+            client.get("/api/fleet")
+            with caplog.at_level(logging.DEBUG), caplog.at_level(logging.DEBUG, "httpcore.http11"):
+                result = client.get("/api/fleet/helpers")
+            assert result.json()["peer"] == {"state": "offline"}
+            leaked = token in caplog.text or token in result.text
+            assert not leaked
+        finally:
+            server.shutdown()
+            thread.join(timeout=2)
+
+
+def test_config_resolving_inside_share_cannot_pair(client, paired, monkeypatch, tmp_root, tmp_path):
+    paired()
+    config = tmp_path / "devices.local.json"
+    target = config.rename(tmp_root / "inventory.json")
+    config.symlink_to(target)
+    send = AsyncMock()
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", send)
+    assert "helper" not in client.get("/api/fleet").json()["devices"][1]
+    assert client.get("/api/fleet/helpers").json() == {}
+    send.assert_not_called()

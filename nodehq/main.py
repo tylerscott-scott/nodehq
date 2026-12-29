@@ -329,7 +329,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "read_only": cfg.hosted_demo}
 
     # --- Fleet & Constellation & WoL ---
-    helpers = HelperStats()
+    helpers = HelperStats(cfg.file_browser_root)
 
     @app.get("/api/fleet")
     async def api_fleet(demo: bool | None = Query(default=None)) -> dict[str, Any]:

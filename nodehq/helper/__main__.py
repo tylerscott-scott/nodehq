@@ -11,18 +11,71 @@ import socket
 import socketserver
 import stat
 import sys
+import threading
+from http.client import HTTPException, HTTPResponse
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any
 
 from nodehq import __version__
-from nodehq.helper import PORT, address, allowed, valid_token
+from nodehq.helper import PORT, address, allowed, listed_ips, valid_token
 from nodehq.helper.metrics import collect
+
+
+DAEMON_SOCKET = "/var/run/tailscaled.socket" if sys.platform == "darwin" else "/var/run/tailscale/tailscaled.sock"
+
+
+def _local_status() -> dict[str, Any] | None:
+    """Ask only the local daemon, without subprocesses, DNS or HTTP proxies."""
+    if os.name != "posix" or not hasattr(socket, "AF_UNIX"):
+        return None
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as local:
+            local.settimeout(2)
+            local.connect(DAEMON_SOCKET)
+            local.sendall(b"GET /localapi/v0/status?peers=false HTTP/1.1\r\n"
+                          b"Host: local-tailscaled.sock\r\nConnection: close\r\n\r\n")
+            with HTTPResponse(local) as response:
+                response.begin()
+                if response.status != 200:
+                    return None
+                status = json.loads(response.read(1024 * 1024))
+                return status if isinstance(status, dict) else None
+    except (OSError, HTTPException, ValueError, RecursionError):
+        return None
+
+
+def _check_bind(host: str) -> None:
+    ip = address(host)
+    if ip.is_loopback:
+        return
+    if not allowed(ip):
+        raise ValueError("Refusing bind outside loopback or Tailscale")
+    status = _local_status() or {}
+    local = status.get("Self")
+    if (status.get("BackendState") != "Running" or not isinstance(local, dict)
+            or ip not in listed_ips(local)):
+        raise ValueError("Cannot verify this bind with the local Tailscale daemon. Use loopback")
 
 
 class MetricsHandler(BaseHTTPRequestHandler):
     server: MetricsServer
     timeout = 3
+
+    def handle(self) -> None:
+        # A socket inactivity timeout alone can be reset by a trickle of bytes.
+        deadline = threading.Timer(self.timeout, self._expire)
+        deadline.start()
+        try:
+            super().handle()
+        finally:
+            deadline.cancel()
+
+    def _expire(self) -> None:
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass  # The handler already closed the connection.
 
     def log_message(self, format: str, *args: Any) -> None:
         # Even invalid request lines may contain credentials.
@@ -56,18 +109,36 @@ class MetricsHandler(BaseHTTPRequestHandler):
 
 class MetricsServer(socketserver.ThreadingTCPServer):
     # TCPServer avoids HTTPServer's hostname lookup at bind time.
+    max_handlers = 8
     daemon_threads = True
     allow_reuse_address = os.name == "posix"
 
     def __init__(self, host: str, port: int, token: str, *, allow_public: bool = False):
         ip = address(host)
-        if not allowed(ip) and not allow_public:
-            raise ValueError("Use a loopback or Tailscale IP")
+        if not allow_public:
+            _check_bind(host)
+        self._slots = threading.BoundedSemaphore(self.max_handlers)
         if not valid_token(token):
             raise ValueError("Invalid helper token")
         self.address_family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
         self.authorization = f"Bearer {token}".encode("ascii")
         super().__init__((str(ip), port), MetricsHandler)
+
+    def process_request(self, request: socket.socket, client_address: Any) -> None:
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request: socket.socket, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
 
     def handle_error(self, request: socket.socket, client_address: Any) -> None:
         # Never log a client address or untrusted input on disconnect.
@@ -145,10 +216,13 @@ def main(argv: list[str] | None = None) -> None:
             serve.exit(2, f"Use a numeric IP or localhost.\n{serve.epilog}\n")
         if not 1 <= args.port <= 65535:
             serve.exit(2, "Port must be 1–65535. Example: nodehq-helper serve --port 8841\n")
-        if not allowed(ip):
-            if not args.allow_public:
-                serve.exit(2, f"Refusing bind outside loopback or Tailscale.\n{serve.epilog}\n")
+        if args.allow_public and not ip.is_loopback:
             print("Warning: unsafe bind. HTTP exposes credentials outside a trusted network.", file=sys.stderr)
+        elif not allowed(ip) or args.dry_run:
+            try:
+                _check_bind(args.bind)
+            except ValueError as exc:
+                serve.exit(2, f"{exc}.\n{serve.epilog}\n")
         url = f"http://{f'[{ip}]' if ip.version == 6 else ip}:{args.port}/metrics"
         if args.dry_run:
             print(f"Would serve {url}")
@@ -169,6 +243,8 @@ def main(argv: list[str] | None = None) -> None:
         with MetricsServer(str(ip), args.port, token, allow_public=args.allow_public) as server:
             print(f"Serving {url}", flush=True)
             server.serve_forever()
+    except ValueError as exc:
+        serve.exit(2, f"{exc}.\n{serve.epilog}\n")
     except OSError:
         serve.exit(1, "Cannot listen. Check the local IP and port. Example: nodehq-helper serve --port 8842\n")
     except KeyboardInterrupt:

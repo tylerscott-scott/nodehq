@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from nodehq.security import PathTraversalError, is_denied_path_segment, resolve_safe_path
+from nodehq.security import PathTraversalError, check_device_config, is_denied_path_segment, resolve_safe_path
 
 MAX_PREVIEW_BYTES = 128 * 1024
 MAX_LIST_ENTRIES = 500
@@ -126,8 +126,12 @@ def open_shared_file(root: Path, rel_path: str):
             fd = os.open(parts[-1], flags | os.O_NONBLOCK, dir_fd=parent)
     else:
         fd = os.open(target, os.O_RDONLY | getattr(os, "O_BINARY", 0))
-    info = os.fstat(fd)
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise PathTraversalError("Only regular single-link files are accessible")
+        check_device_config(target, info)
+        return os.fdopen(fd, "rb")
+    except BaseException:
         os.close(fd)
-        raise PathTraversalError("Only regular single-link files are accessible")
-    return os.fdopen(fd, "rb")
+        raise

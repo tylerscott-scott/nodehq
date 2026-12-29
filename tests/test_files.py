@@ -72,3 +72,35 @@ def test_sensitive_files_hidden_and_rejected_on_read_and_upload(client: TestClie
         assert client.get("/api/files/preview", params={"path": name}).status_code == 403, name
         assert client.get("/api/files/download", params={"path": name}).status_code == 403, name
         assert client.post("/api/files/upload/init", json={"filename": name, "total_size": 0}).status_code == 403, name
+
+
+def test_hidden_config_symlink_target(client, tmp_root, tmp_path, monkeypatch):
+    target = tmp_root / "inventory.json"
+    target.write_text("{}")
+    config = tmp_path / "pairings.json"
+    config.symlink_to(target)
+    monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(config))
+    names = {entry["name"] for entry in client.get("/api/files/list").json()["entries"]}
+    assert target.name not in names
+    for action in ("preview", "download"):
+        assert client.get(f"/api/files/{action}", params={"path": target.name}).status_code == 403
+
+
+def test_config_alias_checked_after_open(client, tmp_root, tmp_path, monkeypatch):
+    # Different path strings can name the same file (e.g. Windows short names).
+    # Simulate that identity at open time, after the path checks have run.
+    config = tmp_path / "pairings.json"
+    config.write_text("{}")
+    monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(config))
+    alias = tmp_root / "PAIRIN~1.JSO"
+    alias.touch()
+    real_open = os.open
+
+    def open_alias(path, flags, *args, **kwargs):
+        if Path(path).name == alias.name:
+            return real_open(config, flags)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", open_alias)
+    for action in ("preview", "download"):
+        assert client.get(f"/api/files/{action}", params={"path": alias.name}).status_code == 403

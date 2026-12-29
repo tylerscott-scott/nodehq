@@ -278,3 +278,63 @@ export async function verifyLive(browser, url, screenshot, checkWidth) {
     console.log("Live loopback browser checks passed at " + width + "px.");
   }
 }
+
+// Use a mixed fleet without exposing the browser to any pairing configuration.
+export async function verifyHelperCards(browser, url, screenshot, checkWidth) {
+  for (const width of [1440, 390]) {
+    const page = await browser.newPage({
+      viewport: {width, height: width === 390 ? 844 : 900},
+      extraHTTPHeaders: {"Tailscale-User-Login": "operator@example.test"},
+    });
+    const sample = {state: "live", cpu_pct: 23, gpu_pct: 10, ram: {used: 2 ** 30, total: 2 ** 32}, disk: {used: 2 ** 36, total: 2 ** 38}};
+    let paired = false;
+    await page.route("**/api/fleet?*", async route => {
+      const response = await route.fetch();
+      const fleet = await response.json();
+      const box = {...fleet.devices[0], tier: "primary"};
+      const peer = {...box, id: "peer", name: "Peer"};
+      if (paired) peer.helper = {...sample, timestamp: Date.now() / 1000};
+      await route.fulfill({json: {...fleet, devices: [box, peer]}});
+    });
+    await page.goto(url);
+    await page.waitForSelector(".hw-card");
+    await page.click('.view-switch-btn[data-view="live"]');
+    const actions = page.locator(".hw-live .hw-acts").first();
+    const offset = () => actions.evaluate(el =>
+      el.getBoundingClientRect().top - el.closest("article").getBoundingClientRect().top);
+    const before = await offset();
+    await page.clock.install();
+    await page.evaluate(sample => {
+      const fetch = window.fetch;
+      let polls = 0;
+      window.fetch = async (url, options) => {
+        if (url !== "/api/fleet/helpers") return fetch(url, options);
+        if (++polls === 1) {
+          // Headers arrived, but the response body hangs until aborted.
+          return {ok: true, json: () => new Promise((resolve, reject) =>
+            options.signal.addEventListener("abort", () => reject(options.signal.reason), {once: true}))};
+        }
+        return Response.json({peer: {...sample, cpu_pct: 41, timestamp: Date.now() / 1000}});
+      };
+    }, sample);
+    paired = true;
+    await page.click("#refresh-btn");
+    const cpu = page.getByRole("meter", {name: "CPU usage"});
+    await cpu.waitFor();
+    const after = await offset();
+    await checkWidth(page, "mixed helper fleet " + width);
+    await screenshot(page, "mixed-helpers-" + width + ".png");
+    await page.clock.fastForward(10000);
+    assert.equal(await page.textContent(".helper-note"), "Helper offline");
+    assert.equal(await cpu.getAttribute("value"), "23");
+    await page.clock.fastForward(5100);
+    await page.waitForSelector('meter[aria-label="CPU usage"][value="41"]', {timeout: 2000});
+    assert.equal(await page.textContent(".helper-note"), "");
+    assert.ok(Math.abs(before - after) <= 1, "Helper moved unpaired actions at " + width);
+    await page.locator("#fleet-grid").evaluate(grid => { grid.hidden = true; });
+    await page.clock.fastForward(31000);
+    assert.equal(await page.textContent(".helper-note"), "Stale");
+    await page.close();
+    console.log("Mixed cards, timed-out poll and recovery passed at " + width + "px.");
+  }
+}

@@ -15,6 +15,7 @@ from starlette.requests import HTTPConnection
 from fastapi import HTTPException, WebSocket
 
 from nodehq.config import LOOPBACK_HOSTS, Settings
+from nodehq.devices import devices_path
 
 LOOPBACK_PEERS = {"127.0.0.1", "::1"}
 DENIED_FILE_PATTERNS = ("*.pem", "*.key", "id_*", "*.db", "*.sqlite", "*.sqlite3",
@@ -42,6 +43,18 @@ def is_denied_path_segment(name: str) -> bool:
     if config and low == Path(config).name.lower():
         return True
     return any(fnmatch.fnmatch(low, pat) for pat in DENIED_FILE_PATTERNS)
+
+
+def check_device_config(target: Path, info: os.stat_result) -> None:
+    """Protect config symlink targets and aliases, including Windows short names."""
+    config = devices_path()
+    try:
+        if target.resolve() == config.resolve() or os.path.samestat(info, config.stat()):
+            raise PathTraversalError("Device configuration is private")
+    except FileNotFoundError:
+        return  # No local configuration.
+    except (OSError, RuntimeError) as exc:
+        raise PathTraversalError("Cannot verify device configuration") from exc
 
 
 def resolve_safe_path(root: Path, rel_path: str = "") -> Path:
@@ -78,6 +91,8 @@ def resolve_safe_path(root: Path, rel_path: str = "") -> Path:
         return candidate
     if not stat.S_ISDIR(info.st_mode) and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
         raise PathTraversalError("Only regular single-link files are accessible")
+    if stat.S_ISREG(info.st_mode):
+        check_device_config(candidate, info)
     return candidate
 
 

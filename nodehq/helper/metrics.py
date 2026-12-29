@@ -37,6 +37,11 @@ def _cpu_ticks() -> tuple[int, int]:
         user, system, idle, nice = _mach_stats(3)
         return user + system + idle + nice, idle
     if sys.platform == "win32":
+        # GetSystemTimes only covers the calling thread's primary group.
+        groups = ct.windll.kernel32.GetActiveProcessorGroupCount
+        groups.restype = ct.c_ushort
+        if groups() != 1:
+            raise OSError
         idle, kernel, user = ct.c_uint64(), ct.c_uint64(), ct.c_uint64()
         if not ct.windll.kernel32.GetSystemTimes(ct.byref(idle), ct.byref(kernel), ct.byref(user)):
             raise OSError
