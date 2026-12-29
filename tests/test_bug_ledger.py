@@ -164,7 +164,9 @@ def check_ledger(text: str, root: Path, swift_tests: set[str] | None = None) -> 
             assert date.fromisoformat(day).isoformat() == day, bug
         except ValueError:
             raise AssertionError(f"{bug}: invalid date {day}") from None
-        assert re.fullmatch(r"#[1-9]\d*", fix), f"{bug}: invalid PR"
+        prs = fix.split(", ") if state == "fixed" else [fix]
+        valid = all(re.fullmatch(r"#[1-9][0-9]*", pr) for pr in prs)
+        assert valid and len(prs) == len(set(prs)), f"{bug}: invalid PR {fix}"
         for ref in references.split(", "):
             match = re.fullmatch(
                 r"`(scripts/smoke-wheel\.py|tests/test_\w+\.py|tests/e2e/\w+\.mjs|"
@@ -241,6 +243,30 @@ def example_ledger_root(tmp_path_factory: pytest.TempPathFactory) -> Path:
     (root / "tests/test_example.py").write_text("def test_save(): pass")
     check_ledger(sample(), root)
     return root
+
+
+def test_ledger_records_original_and_followup_fixes(example_ledger_root: Path) -> None:
+    check_ledger(sample().replace("#5", "#5, #18"), example_ledger_root)
+    for invalid in ("#5,", "#5, pending", "#5, #5", "#5, #0"):
+        with pytest.raises(AssertionError, match="invalid PR"):
+            check_ledger(sample().replace("#5", invalid), example_ledger_root)
+    opened = sample().replace("#5", "#5, #18").splitlines()[-1]
+    open_ledger = (
+        sample().replace("BUG-001", "BUG-002") + chr(10) * 2 + OPEN_HEADER + chr(10) + opened
+    )
+    with pytest.raises(AssertionError, match="invalid PR"):
+        check_ledger(open_ledger, example_ledger_root)
+
+    rows = {}
+    for line in (ROOT / "docs/BUG_LEDGER.md").read_text(encoding="utf-8").splitlines():
+        if line.startswith("| BUG-"):
+            cells = [c.strip() for c in line.split("|")]
+            rows[cells[1]] = cells[5]
+    for bug, original in {
+        "BUG-031": "#6", "BUG-033": "#6", "BUG-035": "#6",
+        "BUG-078": "#14", "BUG-106": "#5", "BUG-107": "#5",
+    }.items():
+        assert rows[bug].split(", ") == [original, "#18"], bug
 
 
 @pytest.mark.parametrize("broken", [
