@@ -763,10 +763,12 @@ function revertModelSelects() {
   }
 }
 
+let modelSwitchId = 0;
 async function handleModelSwitch(modelId) {
   if (state.readOnly) return;
   if (!state.demo && state.lastLocalAI?.models?.switch_supported !== true) return;
   const feedback = beginFeedback();
+  const request = ++modelSwitchId;
   try {
     const res = await apiFetch(apiUrl("/api/local-ai/switch"), {
       method: "POST",
@@ -775,7 +777,7 @@ async function handleModelSwitch(modelId) {
     });
     if (res.ok) {
       const data = await res.json().catch(() => ({}));
-      if (!feedback.current()) return;
+      if (request !== modelSwitchId) return;
       feedback.show(data.message || "Model switched");
       if (qs("side-model-label") && data.active_model?.label) qs("side-model-label").textContent = data.active_model.label;
       fetchLocalAI();
@@ -783,11 +785,11 @@ async function handleModelSwitch(modelId) {
     }
     const err = await res.json().catch(() => ({}));
     feedback.show("Model switch failed: " + (err.detail || ("HTTP " + res.status)));
-    if (feedback.current()) revertModelSelects();
+    if (request === modelSwitchId) revertModelSelects();
   } catch (e) {
     console.error(e);
     feedback.show("Model switch failed. Check the connection and try again.");
-    if (feedback.current()) revertModelSelects();
+    if (request === modelSwitchId) revertModelSelects();
   }
 }
 
@@ -838,7 +840,7 @@ async function runSpeedTest() {
         .map((s) => '<div class="speed-bar-col" style="height:' + Math.max(15, (s.tps / maxT) * 100).toFixed(0) + '%" title="Sec ' + escapeHtml(s.sec) + ": " + escapeHtml(s.tps) + ' tok/s"></div>')
         .join("");
     }
-    if (feedback.current()) fetchLocalAI();
+    fetchLocalAI();
   } catch (e) {
     const msg = "Speed test failed: " + (e?.message || "request error");
     feedback.show(msg);
@@ -1217,7 +1219,6 @@ function renderServices(data) {
           });
           const resJson = await r.json().catch(() => ({}));
           const msg = r.ok ? (resJson.message || "Action complete") : (resJson.detail || ("Action failed (HTTP " + r.status + ")"));
-          if (!feedback.current()) return;
           feedback.show(msg, "service-toast");
           fetchServices();
         } catch {
@@ -1300,6 +1301,7 @@ function updateTerminalKeys(attached) {
 async function sendTmuxKey(key) {
   if (!state.liveTmux || state.ws?.readyState !== WebSocket.OPEN) return;
   const session = state.activeSession;
+  const socket = state.ws;
   const feedback = beginFeedback();
   try {
     const res = await apiFetch(apiUrl("/api/terminal/key"), {
@@ -1309,9 +1311,9 @@ async function sendTmuxKey(key) {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "Key delivery failed");
-    if (feedback.current() && session === state.activeSession) appendTermLines(["Sent " + key]);
+    if (session === state.activeSession && (feedback.current() || socket === state.ws)) appendTermLines(["Sent " + key]);
   } catch (error) {
-    if (feedback.current() && session === state.activeSession) appendTermLines([error.message]);
+    if (session === state.activeSession && (feedback.current() || socket === state.ws)) appendTermLines([error.message]);
   }
 }
 
@@ -1492,26 +1494,30 @@ function previewUnavailable(detail) {
   dl.removeAttribute("href");
 }
 
+let previewRequest = 0;
 async function fetchPreview(relPath) {
   state.selectedFile = relPath;
   const feedback = beginFeedback();
+  const request = ++previewRequest;
+  const visit = tabVisit;
+  const current = () => request === previewRequest && visit === tabVisit && state.selectedFile === relPath;
   let d;
   try {
     const res = await apiFetch(apiUrl("/api/files/preview?path=" + encodeURIComponent(relPath)));
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
-      if (!feedback.current()) return;
+      if (!current()) return;
       const message = err.detail || ("HTTP " + res.status);
       feedback.show(message);
       return previewUnavailable(message);
     }
     d = await res.json();
   } catch {
-    if (!feedback.current()) return;
+    if (!current()) return;
     feedback.show("Preview unavailable. Check the connection and try again.");
     return previewUnavailable("Check the connection and try again.");
   }
-  if (!feedback.current()) return;
+  if (!current()) return;
   qs("preview-title").textContent = d.name;
   qs("preview-meta").textContent = d.path + " · " + fmtBytes(d.size);
   const dl = qs("preview-download");

@@ -19,9 +19,11 @@ The browser regressions run through `tests/test_mobile_e2e.py::test_mobile_live`
 | Delivered text was too light | Glacier reused a bright accent for small text. Darken the transfer blue and check the composited contrast. | `checkTextContrast` |
 | Desktop recovery and action checks were missing on touch | Diverging runners and optional controls concealed gaps. Share scenarios and exercise the complete conditional command list. | `checkQuickActions`, `checkQuickDestinations`, `regressions.mjs` functions `verifyLinkedRefresh`, `verifyLiveCommand`, `verifyLiveRecovery` |
 | Map lost keyboard focus when long labels switched it to paired rows | The fallback render replaced the focused node and lost its ID. Pass the original focused ID to the fallback. | `checkMapFallbackFocus`, `checkMapFocusRedraw` |
+| Completed actions lost their state when the user moved on | Notification tracking also controlled clipboard clearing, previews and data refreshes. Track each operation separately and use notification tracking only for messages. | `regressions.mjs` function `verifyDelayedCompletion` |
 
 ## Lessons learned
 
 - Test what is visible after scrolling, wrapping, switching tabs and receiving late responses.
 - Match each device and link by stable identity, including when names coincide.
 - Run one shared set of live scenarios on both navigation layouts.
+- Suppressing an outdated notification must not discard the result of a completed action.

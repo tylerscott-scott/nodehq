@@ -32,6 +32,7 @@ export function initClipboard({ state, apiFetch, apiUrl, showDeckToast: toast, b
   let loading = false;
   let clockOffset = 0;
   let poll, countdown;
+  let editorSession = 0;
 
   function render(items) {
     // Leave selection, focus and horizontal scroll intact on unchanged polls.
@@ -118,6 +119,7 @@ export function initClipboard({ state, apiFetch, apiUrl, showDeckToast: toast, b
       } catch { feedback.show("Couldn’t copy. Check clipboard access."); }
     }, masked);
     if (clip.pinned) action("edit", "Edit", () => {
+      editorSession++;
       editor.dataset.id = clip.id;
       draft.value = clip.body;
       editor.showModal();
@@ -201,6 +203,9 @@ export function initClipboard({ state, apiFetch, apiUrl, showDeckToast: toast, b
   async function mutate(button, method, suffix, payload) {
     if (state.readOnly || (suffix && state.demo)) return toast("Read-only demo");
     const feedback = beginFeedback();
+    const editedId = method === "PUT" ? editor.dataset.id : null;
+    const startedEditor = editorSession;
+    const sameEditor = () => editor.open && editor.dataset.id === editedId && editorSession === startedEditor;
     button.disabled = true;
     try {
       const res = await apiFetch(apiUrl(api + suffix), {
@@ -210,14 +215,17 @@ export function initClipboard({ state, apiFetch, apiUrl, showDeckToast: toast, b
         const data = await res.json().catch(() => ({}));
         throw new Error(data.detail || "Couldn’t update the clipboard.");
       }
-      if (!feedback.current()) return;
+      // Retire only the old notification; a completed write still updates the data.
       if (!suffix && input.value === payload.body) input.value = "";
-      if (method === "PUT") editor.close();
+      if (method === "PUT" && sameEditor() && (feedback.current() || draft.value === payload.body)) editor.close();
       hideRevealed();
       await fetchClipboard();
       feedback.show(!suffix ? "Clip sent" : method === "DELETE" ? "Clip deleted" : "Clip updated");
     } catch (err) {
-      if (!feedback.current()) return;
+      if (!feedback.current()) {
+        if (method === "PUT" && sameEditor()) error.textContent = err.message;
+        return;
+      }
       if (editor.open) error.textContent = err.message;
       else if (!suffix && err instanceof TypeError) feedback.show("Couldn’t send the clip. Check the connection and try again.");
       else feedback.show(err.message);
@@ -248,7 +256,11 @@ export function initClipboard({ state, apiFetch, apiUrl, showDeckToast: toast, b
     ttl.options[0].disabled = sensitive.checked;
   });
   byId("clip-cancel").addEventListener("click", () => editor.close());
-  editor.addEventListener("close", () => { draft.value = ""; error.textContent = ""; });
+  editor.addEventListener("close", () => {
+    if (editor.open) return;
+    editorSession++;
+    draft.value = ""; error.textContent = "";
+  });
   byId("clip-save").addEventListener("click", event => {
     if (!draft.value.trim()) { error.textContent = "Enter text to save."; return; }
     mutate(event.currentTarget, "PUT", "/" + editor.dataset.id, { body: draft.value });

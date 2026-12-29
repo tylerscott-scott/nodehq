@@ -210,11 +210,82 @@ export const fixtureFailure = (status, detail) => route => route.fulfill({
   status, json: {detail}, headers: {"X-Fixture-Failure": "expected"},
 });
 
+// Notification lifetime must not decide whether completed actions update state.
+async function verifyDelayedCompletion(page) {
+  const mobile = (page.viewportSize()?.width || 1440) <= 768;
+  const tab = name => page.click(mobile ? '.mobile-bottom-nav [data-tab="' + name + '"]' : "#tab-btn-" + name);
+  const api = "**/api/clipboard?*";
+  for (const newerDraft of [false, true]) {
+    let release, reached;
+    const held = new Promise(resolve => { release = resolve; });
+    const started = new Promise(resolve => { reached = resolve; });
+    const handler = async route => {
+      if (route.request().method() !== "POST") return route.continue();
+      reached();
+      await held;
+      await route.fulfill({status: 200, json: {ok: true}});
+    };
+    await page.route(api, handler);
+    try {
+      await page.fill("#clipboard-input", "Delayed clipboard item");
+      await page.click("#clipboard-push-btn");
+      await started;
+      await tab("connections");
+      if (newerDraft) {
+        await tab("files");
+        await page.fill("#clipboard-input", "Newer unsent draft");
+      }
+      release();
+      await page.waitForFunction(() => !document.querySelector("#clipboard-push-btn").disabled);
+      if (!newerDraft) {
+        assert.equal(await page.inputValue("#clipboard-input"), "", "A sent clip remained after changing tabs");
+        assert.ok(await page.isHidden("#deck-toast"), "Delayed clipboard result appeared on another tab");
+        await tab("files");
+      } else {
+        assert.equal(await page.inputValue("#clipboard-input"), "Newer unsent draft");
+      }
+    } finally {
+      release();
+      await page.unroute(api, handler);
+    }
+  }
+  await page.fill("#clipboard-input", "");
+
+  const preview = "**/api/files/preview?*";
+  let release, reached;
+  const held = new Promise(resolve => { release = resolve; });
+  const started = new Promise(resolve => { reached = resolve; });
+  const handler = async route => {
+    reached();
+    await held;
+    await route.fulfill({json: {name: "Delayed preview", content: "Completed preview", is_binary: false}});
+  };
+  const original = await page.textContent("#preview-title");
+  await page.route(preview, handler);
+  try {
+    await page.locator('.file-row[data-path="sample.txt"]').click();
+    await started;
+    await page.click(".clip-latest .clip-copy");
+    await toast(page, "Copied");
+    release();
+    await visibleText(page, "#preview-title", "Delayed preview");
+    assert.equal(await page.textContent("#preview-content"), "Completed preview");
+    await toast(page, "Copied");
+  } finally {
+    release();
+    await page.unroute(preview, handler);
+  }
+  // Restore the preview that the preceding test opened.
+  await page.locator('.file-row[data-path="sample.txt"]').click();
+  await page.waitForFunction(title => document.querySelector("#preview-title").textContent === title, original);
+}
+
 // Each caller starts with an isolated live share and empty clipboard.
 export async function verifyLiveFiles(page) {
   await verifyClipboard(page);
   await verifyTransfers(page);
   await verifyPreview(page);
+  await verifyDelayedCompletion(page);
 }
 
 export async function verifySetup(url) {
