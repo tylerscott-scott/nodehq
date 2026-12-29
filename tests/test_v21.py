@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 from nodehq.services.fleet import friendly_peer_name, parse_tailscale_status

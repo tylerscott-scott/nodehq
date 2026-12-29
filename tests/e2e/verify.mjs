@@ -171,14 +171,16 @@ echo '{"BackendState":"Running","Self":{"HostName":"lab","OS":"linux","Online":t
 
 const browser = await chromium.launch(launchOptions);
 try {
-  await withServer("live", async url => {
-    await verifyLive(browser, url, screenshot, assertNoHorizontalOverflow);
-    await verifyHelperCards(browser, url, screenshot, assertNoHorizontalOverflow);
-  });
+  await withServer("live", verifyLiveWithHelpers);
   await withServer("hosted", url => verifyReadOnly(browser, url));
   await withServer("demo", verifyDemo);
 } finally {
   await browser.close();
+}
+
+async function verifyLiveWithHelpers(url) {
+  await verifyLive(browser, url, screenshot, assertNoHorizontalOverflow);
+  await verifyHelperCards(browser, url, screenshot, assertNoHorizontalOverflow);
 }
 
 async function verifyDemo(BASE_URL) {

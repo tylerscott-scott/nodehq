@@ -149,6 +149,12 @@
                     <span class="side-k mono" id="side-prompt-tps">-- prefill</span>
                     <svg class="side-spark" id="side-spark-gen" viewBox="0 0 180 28" aria-hidden="true"></svg>
                   </div>
+                  <details class="side-k" id="side-reading-sources" hidden>
+                    <summary>Reading sources</summary>
+                    <div id="side-gen-tps-source"></div>
+                    <div id="side-draft-pct-source"></div>
+                    <div id="side-prompt-tps-source"></div>
+                  </details>
                 </div>
 
                 <!-- 24h Local Economics Block -->
@@ -245,16 +251,19 @@
               <span class="side-k">Generation Speed</span>
               <div class="kpi-num-row"><span class="kpi-num mono accent-mint" id="kpi-gen-tps">--</span><span class="side-k">tok/s</span></div>
               <span class="side-k mono" id="kpi-speedup"></span>
+              <span class="side-k" id="kpi-gen-tps-source" hidden></span>
             </article>
             <article class="glass-card kpi-card">
               <span class="side-k">Speculative Draft Accept</span>
               <div class="kpi-num-row"><span class="kpi-num mono" id="kpi-draft-pct">—</span></div>
               <span class="side-k mono" id="kpi-draft-counts">-- / -- draft tokens</span>
+              <span class="side-k" id="kpi-draft-pct-source" hidden></span>
             </article>
             <article class="glass-card kpi-card">
               <span class="side-k">Prompt Eval</span>
               <div class="kpi-num-row"><span class="kpi-num mono" id="kpi-prompt-tps">--</span><span class="side-k">tok/s</span></div>
               <span class="side-k mono" id="kpi-ttft"></span>
+              <span class="side-k" id="kpi-prompt-tps-source" hidden></span>
             </article>
             <article class="glass-card kpi-card">
               <span class="side-k">Context Window</span>
