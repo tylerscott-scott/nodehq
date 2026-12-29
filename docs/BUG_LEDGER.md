@@ -15,6 +15,8 @@ See [Contributing](../CONTRIBUTING.md#pull-requests) for the entry format.
 - **Test discovery.** Keep the required checks in both contributor guides in sync. Confirm pytest collects the test and the browser scenario runs to completion. Check optional dependencies at setup and require them in the designated CI job. Exercise the production entry point even when a helper has its own tests.
 - **Browser behavior.** Finish a pending poll after a successful action and check which response renders. Test focus after refresh, restricted browser APIs and screen-reader announcements. A happy-path response alone misses these failures.
 
+- **README media.** README media must be captured at 2x from the current release. Refresh every tour and still image when visible labels change, and check the rendered README on GitHub.
+
 ### Live stats and shared configuration
 
 - Cache both a file's metadata and its resolved path, and check the count on every supported Python version.
@@ -251,6 +253,7 @@ Reviewers must check whether the cited assertions would catch the reported failu
 | BUG-203 | 2026-12-29 | The public demo and its map named the gaming PC "Alienware R7" instead of "Alienware PC". | The simulated fleet and constellation used a separate model-specific label. | #31 | `tests/test_hosted_demo.py::test_hosted_demo_uses_consistent_public_gaming_pc_name` |
 | BUG-204 | 2026-12-29 | The live stats rollout still displayed v1.1.0 on the live dashboard. | The first v1.2 feature merged without a release version bump in the package or Compose image. | #31 | `tests/test_hosted_demo.py::test_release_version_is_consistent` |
 | BUG-205 | 2026-12-29 | Repeated live Screen and trackpad actions produced HTTP 429 console errors and hid the host display. | Each trackpad action requested a screen capture 150 ms later, faster than the server's one-capture-per-second limit, and the browser treated a rate limit like an unavailable screen. | #31 | `tests/screen-refresh.test.mjs::screenRapidRefreshKeepsFrame`, `tests/screen-refresh.test.mjs::screenRateLimitRetainsFrameAndStopsWhenLeaving` |
+| BUG-206 | 2026-12-29 | The README walkthrough looked blurry, and the README animation and hero image still labeled a device "Alienware R7". | The walkthrough was an 800 × 450 GIF with palette dithering, enlarged to fit the README. The hero and tour were not recaptured after the device was renamed. | #1 | `tests/test_readme_media.py::test_readme_uses_current_high_resolution_media` |
 
 ## Open bugs
 
