@@ -121,7 +121,8 @@ def test_extract_draft_acceptance_from_slot_timings_fallback() -> None:
     assert tot == 200
 
 
-def test_local_ai_live_snapshot_parses_endpoints_and_honest_gpu() -> None:
+def test_local_ai_live_snapshot_parses_endpoints_and_honest_gpu(monkeypatch) -> None:
+    monkeypatch.setattr("nodehq.helper.gpu.gpu_details", lambda: {})
     svc = LocalAITelemetryService("http://127.0.0.1:8080")
     snap = svc.build_live_snapshot(
         health={"status": "ok"},
@@ -138,7 +139,7 @@ def test_local_ai_live_snapshot_parses_endpoints_and_honest_gpu() -> None:
     assert snap["performance"]["draft_accept_pct"] == pytest.approx(82.0)
     assert snap["slots"]["active"] == 1
     assert snap["hardware"]["gpu_load_pct"] is None
-    assert "powermetrics" in snap["hardware"]["gpu_status"]
+    assert snap["hardware"]["gpu_status"] == "Unavailable"
 
 
 def test_local_ai_demo_snapshot_clearly_labeled_demo(client: TestClient) -> None:
@@ -155,7 +156,8 @@ def test_local_ai_demo_snapshot_clearly_labeled_demo(client: TestClient) -> None
 
 
 @pytest.mark.anyio
-async def test_local_ai_unreachable_live_degrades_gracefully() -> None:
+async def test_local_ai_unreachable_live_degrades_gracefully(monkeypatch) -> None:
+    monkeypatch.setattr("nodehq.helper.gpu.gpu_details", lambda: {})
     def _fail(_request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("connection refused")
 
@@ -170,7 +172,8 @@ async def test_local_ai_unreachable_live_degrades_gracefully() -> None:
     assert snap["hardware"]["gpu_load_pct"] is None
 
 
-def test_macos_non_root_telemetry_parsers() -> None:
+def test_macos_non_root_telemetry_parsers(monkeypatch) -> None:
+    monkeypatch.setattr("nodehq.helper.gpu.gpu_details", lambda: {"gpu_pct": 26})
     vm_sample = """Mach Virtual Memory Statistics: (page size of 16384 bytes)
 Pages free:                               102400.
 Pages active:                             800000.
@@ -194,8 +197,8 @@ Pages occupied by compressor:             100000.
     assert cpu["used_pct"] == pytest.approx(31.0)
 
     host = collect_host_telemetry()
-    assert host["gpu_load_pct"] is None
-    assert "powermetrics" in host["gpu_status"]
+    assert host["gpu_load_pct"] == 26
+    assert host["gpu_status"] == "Measured"
 
 def test_unmeasured_live_performance_and_slots_stay_unknown():
     service = LocalAITelemetryService("http://localhost:8080")

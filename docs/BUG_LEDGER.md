@@ -1,5 +1,14 @@
 # Bug ledger
 
+## 2026-12-28 · CC-390 · Hardware readings
+
+Local changes on `cc390-apple-silicon-temps-gpu-smart`. No pull request opened.
+
+| Symptom | Cause and fix | Regression |
+| --- | --- | --- |
+| Missing macOS pressure data could appear normal | The parser defaulted to normal even on unrecognized output. Require a valid label, percentage or usable page counts. | `tests/test_hardware_health_and_apple_silicon.py::test_pressure_parser`, `tests/test_hardware_health_and_apple_silicon.py::test_pressure_precedence_and_vm_fallback` |
+| Host GPU always appeared unavailable | Host telemetry hardcoded a missing value and the UI only accepted demo utilization. Use the validated helper counters and render measured loads. | `tests/test_hardware_health_and_apple_silicon.py::test_extended_and_original_contracts`, `tests/test_local_ai_and_telemetry.py::test_macos_non_root_telemetry_parsers` |
+
 ## 2026-12-28 · CC-382 · Live stats review round 5
 
 Local fixes on `cc7-nodehq-live-stats-helper`. No pull request opened.

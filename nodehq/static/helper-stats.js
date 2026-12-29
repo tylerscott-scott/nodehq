@@ -1,3 +1,5 @@
+import { showHealth } from "./hardware-health.js";
+
 // Live cards update in place so a poll never replaces focused actions or open menus.
 const notes = {pending: "Checking helper…", stale: "Stale", offline: "Helper offline", simulated: "Simulated"};
 
@@ -27,6 +29,7 @@ function rows(sample) {
 export function helperStats(sample) {
   return `<div class="helper-stats" role="group" aria-label="Device stats">
     <div class="helper-values">${rows(sample)}</div>
+    <div class="hardware-health"></div>
     <div class="helper-note" aria-hidden="true">${notes[sample.state] || ""}</div>
     <span class="sr-only" role="status" aria-atomic="true">${notes[sample.state] || ""}</span>
   </div>`;
@@ -105,13 +108,14 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
   activePoll = new AbortController();
   const {signal} = activePoll;
   preserveLiveRows(grid, signal);
-  if (fleet.mode !== "live") return;
 
   const cards = [...grid.querySelectorAll(".helper-stats")].map(block => {
     const device = devices.get(block.closest("[data-device-id]").dataset.deviceId);
     if (restored.has(device.id)) block.querySelector(".helper-values").innerHTML = rows(device.helper);
     return {block, device};
   });
+  for (const {block, device} of cards) showHealth(block.querySelector(".hardware-health"), device.helper);
+  if (fleet.mode !== "live") return;
 
   // Expire the label independently of network activity, including a hidden tab.
   function showStatus(card) {
@@ -168,6 +172,7 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
         device.helper = samples?.[device.id] ?? {...device.helper, state: "offline"};
         remember(device, started);
         block.querySelector(".helper-values").innerHTML = rows(device.helper);
+        showHealth(block.querySelector(".hardware-health"), device.helper);
         showStatus(card);
       }
     } finally {

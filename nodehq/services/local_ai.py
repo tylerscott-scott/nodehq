@@ -13,7 +13,7 @@ import httpx
 
 from nodehq.config import llm_endpoint
 from nodehq.services.demo_models import DEMO_MODELS
-from nodehq.services.telemetry import collect_host_telemetry
+from nodehq.services.telemetry import HostReadings, collect_host_telemetry, demo_hardware
 from nodehq.services.token_store import TokenUsageStore
 
 _PLACEHOLDER_MODEL_NAMES = {"Not connected", "Not configured", "No model loaded", "Unknown model", "llama-server model", ""}
@@ -190,7 +190,9 @@ class LocalAITelemetryService:
         token_store: TokenUsageStore | None = None,
         cloud_input_usd_per_1m: float = 3.0,
         cloud_output_usd_per_1m: float = 15.0,
+        host_readings: HostReadings | None = None,
     ) -> None:
+        self.host_readings = host_readings
         self.endpoint = llm_endpoint(base_url)
         self.base_url = base_url.partition("?")[0].partition("#")[0].rstrip("/")
         # Identify this backend across restarts without persisting its private URL path.
@@ -270,9 +272,6 @@ class LocalAITelemetryService:
         ctx_total = model["ctx_total"]
         ctx_used = point["ctx_used"]
         ctx_pct = round((ctx_used / ctx_total) * 100.0, 1)
-        mem_total_gb = 32.0
-        mem_used_gb = point["mem_used_gb"]
-        mem_pct = round((mem_used_gb / mem_total_gb) * 100.0, 1)
 
         draft_total = 1600 if point["draft_accept_pct"] is not None else None
         draft_accepted = round(draft_total * point["draft_accept_pct"] / 100) if draft_total else None
@@ -330,23 +329,12 @@ class LocalAITelemetryService:
                 "queued": 0,
                 "items": slots,
             },
-            "hardware": {
-                "source": "demo",
-                "host": "Local host (Demo)",
-                "unified_mem_used_gb": mem_used_gb,
-                "unified_mem_total_gb": mem_total_gb,
-                "unified_mem_pct": mem_pct,
-                "memory_pressure_level": "normal",
-                "memory_pressure_free_pct": round(100.0 - mem_pct, 1),
-                "swap_used_gb": 0.0,
-                "cpu_load_pct": 34.2,
-                "gpu_load_pct": point["gpu_pct"],
-                "gpu_status": "Demo (simulated)",
-                "ane_status": "Demo (simulated)",
-                "metal_active": None,
-            },
+            "hardware": demo_hardware(used=point["mem_used_gb"], gpu=point["gpu_pct"]),
             "history": list(self._demo_history),
         }
+
+    def _hardware(self) -> dict[str, Any]:
+        return self.host_readings.snapshot(wait=True) if self.host_readings else collect_host_telemetry()
 
     def build_live_snapshot(
         self,
@@ -361,7 +349,7 @@ class LocalAITelemetryService:
     ) -> dict[str, Any]:
         t = now if now is not None else time.time()
         metrics = parse_prometheus_metrics(metrics_text or "")
-        hw = host_telemetry if host_telemetry is not None else collect_host_telemetry()
+        hw = host_telemetry if host_telemetry is not None else self._hardware()
 
         def metric(name: str) -> float | None:
             return metrics.get(f"llamacpp:{name}", metrics.get(f"llamacpp_{name}"))
@@ -517,7 +505,7 @@ class LocalAITelemetryService:
         details = current.get("details") if isinstance(current.get("details"), dict) else {}
         name = str(current.get("name") or current.get("model") or ("No model loaded" if running == [] else "Unknown model"))
         t = time.time()
-        hw = await asyncio.to_thread(collect_host_telemetry)
+        hw = await asyncio.to_thread(self._hardware)
         point = {
             "ts": round(t, 2),
             "gen_tps": None,
@@ -636,13 +624,13 @@ class LocalAITelemetryService:
 
             metrics_finished_at = time.time()
             return self.build_live_snapshot(health_data, props_data, slots_data, metrics_text,
-                                            host_telemetry=await asyncio.to_thread(collect_host_telemetry),
+                                            host_telemetry=await asyncio.to_thread(self._hardware),
                                             now=metrics_finished_at, metrics_started_at=metrics_started_at)
         except Exception as exc:
             ollama = await self._ollama_snapshot(http)
             if ollama is not None:
                 return ollama
-            hw = await asyncio.to_thread(collect_host_telemetry)
+            hw = await asyncio.to_thread(self._hardware)
             t = time.time()
             return {
                 "mode": "live",

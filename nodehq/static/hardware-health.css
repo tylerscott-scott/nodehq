@@ -1,0 +1,76 @@
+#live-hardware { margin-bottom: 16px; }
+#live-hardware h2 { margin: 0 0 10px; }
+.hardware-health {
+  container-type: inline-size;
+  color: #102844;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.hardware-health:not(:empty) {
+  padding: 8px 14px;
+  background: #f6faff;
+  border-radius: 16px;
+  box-shadow: inset 0 1px 0 white;
+}
+.helper-stats .hardware-health:not(:empty) { margin-top: 10px; padding-inline: 10px; }
+.health-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 232px), 1fr));
+  gap: 0 24px;
+  margin: 0;
+}
+.health-list > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  padding-block: 8px;
+  border-bottom: 1px solid #dae6f3;
+}
+.health-list dt { color: #405773; }
+.health-list dd { margin: 0 0 0 auto; font-weight: 650; }
+.health-list .health-status { color: #405773; font-weight: 500; }
+.health-pill {
+  color: #044a9e;
+  border-radius: var(--radius-pill);
+  padding: 2px 9px;
+  background: #deedff;
+}
+.health-warning, .health-pill.attention { background: #004da7; color: white; }
+.health-warning { border-radius: 10px; padding: 8px 10px; margin-bottom: 4px; }
+.health-list .health-bar { flex: 1 0 100%; width: 100%; }
+.health-list meter {
+  display: block;
+  appearance: none;
+  width: 100%;
+  height: 5px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: #d6e4f5;
+}
+.health-list meter::-webkit-meter-bar { background: transparent; border: 0; }
+.health-list meter::-webkit-meter-optimum-value { background: #0065ce; border-radius: inherit; }
+.health-list meter::-moz-meter-bar { background: #0065ce; border-radius: inherit; }
+@container (max-width: 175px) {
+  .health-list > div { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .health-list dd { margin: 0; justify-self: start; }
+}
+@media (max-width: 640px) {
+  .hw-live:has(.hardware-health:not(:empty)) { grid-column: 1 / -1; }
+  .hw-live:has(.hardware-health:not(:empty)) .hw-live-head { flex-direction: row; align-items: center; }
+}
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  body .glass-card:has(.hardware-health) {
+    background: var(--sheet-bg);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  .hardware-health:not(:empty) { background: white; box-shadow: none; }
+  .health-list dt, .health-list .health-status { color: #102844; }
+  .health-list > div { border-color: #526982; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .glass-card:has(.hardware-health), .health-list meter { animation: none; transition: none; }
+}

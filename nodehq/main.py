@@ -36,6 +36,7 @@ from nodehq.services.fleet import get_fleet_status
 from nodehq.services.local_ai import LocalAITelemetryService
 from nodehq.services.remote_helper import HelperStats
 from nodehq.services.screen import capture_live_screen, get_screen_info, render_demo_snapshot_png
+from nodehq.services.telemetry import HostReadings, demo_hardware
 from nodehq.services.terminal import TerminalManager
 from nodehq.services.transfers import TransferError, TransferStore
 from nodehq.services.token_store import TokenUsageStore
@@ -301,8 +302,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.audit = audit
     app.state.settings = cfg
     app.state.token_store = TokenUsageStore(":memory:" if cfg.demo_mode else cfg.fleet_db_path)
+    host_readings = HostReadings()
     app.state.local_ai = LocalAITelemetryService(
         cfg.llama_server_url,
+        host_readings=host_readings,
         token_store=app.state.token_store,
         cloud_input_usd_per_1m=cfg.cloud_input_usd_per_1m,
         cloud_output_usd_per_1m=cfg.cloud_output_usd_per_1m,
@@ -405,8 +408,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             wol_allowlist=cfg.wol_allowlist,
         )
         if not _is_demo(demo):
+            fleet["hardware"] = host_readings.snapshot()
             await helpers.attach(fleet["devices"])
         return fleet
+
+    @app.get("/api/telemetry/host")
+    def api_host(demo: bool | None = Query(default=None)) -> dict[str, Any]:
+        return demo_hardware() if _is_demo(demo) else host_readings.snapshot(wait=True)
 
     @app.get("/api/fleet/helpers")
     async def api_helpers(demo: bool | None = Query(default=None)) -> dict[str, Any]:

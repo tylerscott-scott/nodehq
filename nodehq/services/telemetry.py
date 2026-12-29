@@ -1,91 +1,21 @@
+"""Dashboard projection of the same bounded readings used by paired devices."""
+
 from __future__ import annotations
 
 import platform
 import re
-import subprocess
+import threading
+import time
 from typing import Any
 
-PAGE_SIZE_RE = re.compile(r"page size of (\d+) bytes")
-VM_STAT_LINE_RE = re.compile(r"^([^:]+):\s+(\d+)\.?$")
-MEM_PRESSURE_FREE_RE = re.compile(r"System-wide memory free percentage:\s*(\d+(?:\.\d+)?)%")
-SWAP_RE = re.compile(
-    r"total\s*=\s*([\d.]+)([MGK])\s+used\s*=\s*([\d.]+)([MGK])\s+free\s*=\s*([\d.]+)([MGK])",
-    re.IGNORECASE,
-)
+from nodehq.helper import metrics
+from nodehq.helper.readings import FIELDS, empty_health
+from nodehq.helper.sensors import parse_memory_pressure, parse_swapusage, parse_vm_stat
+
 TOP_CPU_RE = re.compile(
     r"CPU usage:\s*([\d.]+)%\s*user,\s*([\d.]+)%\s*sys,\s*([\d.]+)%\s*idle",
     re.IGNORECASE,
 )
-
-
-def _to_gb(val: float, unit: str) -> float:
-    u = unit.upper()
-    if u == "G":
-        return val
-    if u == "M":
-        return val / 1024.0
-    if u == "K":
-        return val / (1024.0 * 1024.0)
-    return val
-
-
-def parse_vm_stat(text: str) -> dict[str, Any]:
-    """Parse macOS vm_stat output into GB breakdown without root."""
-    page_size = 16384
-    m_ps = PAGE_SIZE_RE.search(text)
-    if m_ps:
-        page_size = int(m_ps.group(1))
-
-    pages: dict[str, int] = {}
-    for raw in text.splitlines():
-        m = VM_STAT_LINE_RE.match(raw.strip())
-        if m:
-            pages[m.group(1).strip().lower()] = int(m.group(2))
-
-    def gb(key: str) -> float:
-        return round((pages.get(key, 0) * page_size) / (1024.0**3), 2)
-
-    active = gb("pages active")
-    wired = gb("pages wired down")
-    compressed = gb("pages occupied by compressor")
-    free = gb("pages free")
-    inactive = gb("pages inactive")
-    used = round(active + wired + compressed, 2)
-    return {
-        "page_size_bytes": page_size,
-        "active_gb": active,
-        "wired_gb": wired,
-        "compressed_gb": compressed,
-        "free_gb": free,
-        "inactive_gb": inactive,
-        "used_gb": used,
-    }
-
-
-def parse_memory_pressure(text: str) -> dict[str, Any]:
-    """Parse macOS memory_pressure output."""
-    free_pct: float | None = None
-    m = MEM_PRESSURE_FREE_RE.search(text)
-    if m:
-        free_pct = float(m.group(1))
-    level = "normal"
-    low = text.lower()
-    if "critical" in low:
-        level = "critical"
-    elif "warn" in low:
-        level = "warn"
-    return {"free_pct": free_pct, "level": level}
-
-
-def parse_swapusage(text: str) -> dict[str, float | None]:
-    """Parse macOS sysctl vm.swapusage output."""
-    m = SWAP_RE.search(text)
-    if not m:
-        return {"total_gb": None, "used_gb": None, "free_gb": None}
-    total_gb = round(_to_gb(float(m.group(1)), m.group(2)), 2)
-    used_gb = round(_to_gb(float(m.group(3)), m.group(4)), 2)
-    free_gb = round(_to_gb(float(m.group(5)), m.group(6)), 2)
-    return {"total_gb": total_gb, "used_gb": used_gb, "free_gb": free_gb}
 
 
 def parse_top_cpu(text: str) -> dict[str, float | None]:
@@ -104,93 +34,75 @@ def parse_top_cpu(text: str) -> dict[str, float | None]:
     }
 
 
-def _run_cmd(argv: list[str], timeout: float = 2.0) -> str | None:
-    try:
-        proc = subprocess.run(
-            argv,
-            shell=False,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-        if proc.returncode == 0 and proc.stdout:
-            return proc.stdout
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-        pass
-    return None
-
-
 def collect_host_telemetry() -> dict[str, Any]:
-    """Collect honest non-root host telemetry. Never fabricates GPU/ANE utilization."""
-    sys_name = platform.system()
-    arch = platform.machine()
-    host_label = f"{sys_name} · {arch}"
-
-    if sys_name == "Darwin":
-        memsize_out = _run_cmd(["sysctl", "-n", "hw.memsize"])
-        vm_out = _run_cmd(["vm_stat"])
-        mp_out = _run_cmd(["memory_pressure"])
-        swap_out = _run_cmd(["sysctl", "vm.swapusage"])
-        top_out = _run_cmd(["top", "-l", "1", "-n", "0", "-stats", "cpu,mem"])
-
-        total_gb = round(int(memsize_out.strip()) / (1024.0**3), 1) if memsize_out and memsize_out.strip().isdigit() else None
-        vm_info = parse_vm_stat(vm_out) if vm_out else {}
-        mp_info = parse_memory_pressure(mp_out) if mp_out else {"free_pct": None, "level": "unknown"}
-        swap_info = parse_swapusage(swap_out) if swap_out else {"total_gb": None, "used_gb": None, "free_gb": None}
-        cpu_info = parse_top_cpu(top_out) if top_out else {"used_pct": None}
-
-        used_gb = vm_info.get("used_gb")
-        mem_pct = round((used_gb / total_gb) * 100.0, 1) if (used_gb is not None and total_gb) else None
-
-        return {
-            "source": "live",
-            "host": f"macOS · {arch}",
-            "unified_mem_used_gb": used_gb,
-            "unified_mem_total_gb": total_gb,
-            "unified_mem_pct": mem_pct,
-            "memory_pressure_level": mp_info.get("level"),
-            "memory_pressure_free_pct": mp_info.get("free_pct"),
-            "swap_used_gb": swap_info.get("used_gb"),
-            "cpu_load_pct": cpu_info.get("used_pct"),
-            "gpu_load_pct": None,
-            "gpu_status": "Requires sudo powermetrics",
-            "ane_status": "Requires sudo powermetrics",
-            "metal_active": None,
-        }
-
-    # Linux / non-macOS host fallback via /proc/meminfo (read-only, no sudo)
-    used_gb = None
-    total_gb = None
-    mem_pct = None
-    try:
-        meminfo: dict[str, int] = {}
-        with open("/proc/meminfo", encoding="utf-8") as fh:
-            for line in fh:
-                parts = line.split(":")
-                if len(parts) == 2:
-                    num = parts[1].strip().split()[0]
-                    if num.isdigit():
-                        meminfo[parts[0].strip()] = int(num)
-        if "MemTotal" in meminfo and "MemAvailable" in meminfo:
-            total_gb = round(meminfo["MemTotal"] / (1024.0 * 1024.0), 1)
-            used_gb = round((meminfo["MemTotal"] - meminfo["MemAvailable"]) / (1024.0 * 1024.0), 1)
-            mem_pct = round((used_gb / total_gb) * 100.0, 1) if total_gb else None
-    except OSError:
-        pass
-
+    sample = metrics.collect(hardware=True)
+    ram = sample["ram"]
+    system = platform.system()
     return {
+        **{key: sample[key] for key in FIELDS},
         "source": "live",
-        "host": host_label,
-        "unified_mem_used_gb": used_gb,
-        "unified_mem_total_gb": total_gb,
-        "unified_mem_pct": mem_pct,
-        "memory_pressure_level": "normal" if mem_pct is not None and mem_pct < 80 else "warn",
-        "memory_pressure_free_pct": round(100.0 - mem_pct, 1) if mem_pct is not None else None,
-        "swap_used_gb": None,
-        "cpu_load_pct": None,
-        "gpu_load_pct": None,
-        "gpu_status": "Requires sudo powermetrics",
-        "ane_status": "Requires sudo powermetrics",
-        "metal_active": False,
+        "host": f"{'macOS' if system == 'Darwin' else system} · {platform.machine()}",
+        "unified_mem_used_gb": round(ram["used"] / 2**30, 2) if ram else None,
+        "unified_mem_total_gb": round(ram["total"] / 2**30, 2) if ram else None,
+        "unified_mem_pct": round(100 * ram["used"] / ram["total"], 1) if ram else None,
+        "cpu_load_pct": sample["cpu_pct"],
+        "gpu_load_pct": sample["gpu_pct"],
+        "gpu_status": "Measured" if sample["gpu_pct"] is not None else "Unavailable",
+        "ane_status": "Unavailable",
+        "metal_active": None,
+    }
+
+
+class HostReadings:
+    """Single flight per dashboard. Fleet responses never wait for native counters."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._updated = float("-inf")
+        self._sample: dict[str, Any] = {}
+        self._pending: threading.Event | None = None
+
+    def _refresh(self, ready: threading.Event) -> None:
+        try:
+            sample = collect_host_telemetry()
+        except Exception:
+            # A native adapter failure must not log host-specific diagnostics.
+            sample = {**empty_health(), "source": "live", "unavailable": True}
+        with self._lock:
+            self._sample = sample
+            self._updated = time.monotonic()
+            self._pending = None
+            ready.set()
+
+    def snapshot(self, *, wait: bool = False) -> dict[str, Any]:
+        with self._lock:
+            if time.monotonic() - self._updated < 2:
+                return self._sample
+            if self._pending is None:
+                self._pending = threading.Event()
+                try:
+                    threading.Thread(target=self._refresh, args=(self._pending,), daemon=True).start()
+                except RuntimeError:
+                    self._pending = None
+                    return {**empty_health(), "source": "live", "unavailable": True}
+            ready = self._pending
+        if wait:
+            ready.wait(metrics.PROVIDER_TIMEOUT + 0.1)
+        with self._lock:
+            if time.monotonic() - self._updated < 30:
+                return self._sample
+        return {**empty_health(), "source": "live", "pending": True}
+
+
+def demo_hardware(*, used: float = 16.0, gpu: float = 78.0) -> dict[str, Any]:
+    return {
+        **empty_health(), "source": "demo", "host": "Mac Studio · macOS",
+        "chip": "Apple M2 Max", "gpu_memory_type": "unified",
+        "unified_mem_used_gb": used, "unified_mem_total_gb": 32.0,
+        "unified_mem_pct": round(100 * used / 32, 1),
+        "memory_pressure_level": "normal", "memory_pressure_free_pct": round(100 - 100 * used / 32, 1),
+        "swap_used_gb": 0.25, "swap_total_gb": 2.0, "swap_percent": 12.5,
+        "thermal_state": "nominal", "cpu_temp_c": 52.5, "cpu_load_pct": 34.2,
+        "gpu_load_pct": gpu, "gpu_temp_c": 49, "gpu_status": "Demo (simulated)",
+        "ane_status": "Demo (simulated)", "metal_active": None, "smart_status": "healthy",
     }

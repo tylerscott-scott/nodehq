@@ -9,6 +9,7 @@ from typing import Any
 
 from nodehq.devices import load_wol_allowlist, local_devices as _local_config
 from nodehq.services.tailscale import read_status
+from nodehq.services.telemetry import demo_hardware
 from nodehq.services.windows_telemetry import get_windows_telemetry
 
 DEVICE_DIR = "/static/devices/"
@@ -199,9 +200,9 @@ def _lan_placeholder(lan: dict[str, Any], demo: bool = False) -> dict[str, Any]:
 
 DEMO_LAN_DEVICE = {
     "id": "gaming-pc",
-    "name": "Alienware R7",
-    "hostname": "alienware-r7",
-    "match": ["alienware-r7", "gaming-pc"],
+    "name": "Alienware PC",
+    "hostname": "alienware-pc",
+    "match": ["alienware-pc", "gaming-pc"],
     "subtitle": "Studio LAN",
     "os": "Windows 11 · Local",
     "lan_ip": "",
@@ -220,6 +221,7 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
 
     return {
         "mode": "demo",
+        "hardware": demo_hardware(used=round(16.0 + 1.1 * wave2, 1), gpu=round(78.0 + 7.5 * wave, 1)),
         "tailnet": "example.tailnet.ts.net",
         "updated_at": round(t, 2),
         "summary": {
@@ -272,6 +274,9 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
                     "cpu_pct": win_tel["cpu_percent"],
                     "ram": {"used": round(win_tel["memory_used_gb"] * 2**30), "total": 32 * 2**30},
                     "gpu_pct": round(34 + 7 * wave, 1),
+                    "gpu_temp_c": 62, "cpu_temp_c": 54, "system_temp_c": 38,
+                    "vram_used_mb": 3584, "vram_total_mb": 8192, "gpu_memory_type": "dedicated",
+                    "smart_status": "warning", "smart_warnings": ["Disk 2 warning"],
                     "disk": {"used": round(581.6 * 2**30), "total": 1000 * 2**30},
                 },
                 "top_processes": win_tel["top_processes"][:3],

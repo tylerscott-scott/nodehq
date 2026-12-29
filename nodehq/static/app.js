@@ -3,6 +3,7 @@ import { liveDeviceSlug, showDeviceQR } from "./qr.js";
 import { initTransfers } from "./transfers.js";
 import { Sha256 } from "./sha256.js";
 import { helperStats, startStatsRequest, watchHelpers } from "./helper-stats.js";
+import { showHealth, watchHost } from "./hardware-health.js";
 
 const state = {
   activeTab: "connections",
@@ -437,6 +438,7 @@ function renderFleet(data, started) {
     html = '<p class="glass-card empty-state">' + escapeHtml(data.notice || "No devices found. Check Tailscale on this host.") + "</p>" + html;
   }
   grid.innerHTML = html;
+  watchHost(qs("live-hardware"), data, view === "live");
   watchHelpers(grid, data, fetchFleet, started);
   grid.querySelectorAll("[data-copy-ssh]").forEach((btn) => {
     btn.addEventListener("click", () => copySSH(findFleetDevice(btn.dataset.copySsh)));
@@ -711,19 +713,8 @@ function renderLocalAI(data) {
 
   const hw = data.hardware || {};
   qs("hw-host-label").textContent = hw.host || "Host telemetry";
-  qs("hw-source-badge").textContent = hw.source === "demo" ? "DEMO" : "LIVE (NO SUDO)";
-  const memText =
-    hw.unified_mem_used_gb != null && hw.unified_mem_total_gb != null
-      ? Number(hw.unified_mem_used_gb).toFixed(1) + " / " + Number(hw.unified_mem_total_gb).toFixed(1) + " GB"
-      : "Unavailable";
-  const gpuRow =
-    hw.gpu_load_pct != null && hw.source === "demo"
-      ? '<div class="list-row"><div class="card-head-row"><span>GPU Load (Demo)</span><strong class="mono">' + Number(hw.gpu_load_pct).toFixed(1) + '%</strong></div><div class="thin-bar"><div class="thin-bar-fill" style="width:' + Math.min(100, hw.gpu_load_pct).toFixed(1) + '%"></div></div></div>'
-      : '<div class="list-row"><div class="card-head-row"><span>GPU / ANE</span><span class="glass-badge">Honest Limit</span></div><span class="side-k">' + escapeHtml(hw.gpu_status || "Requires sudo powermetrics") + "</span></div>";
-
-  qs("hw-metrics").innerHTML =
-    '<div class="list-row"><div class="card-head-row"><span>Unified Memory</span><strong class="mono">' + escapeHtml(memText) + '</strong></div><div class="thin-bar"><div class="thin-bar-fill" style="width:' + Number(hw.unified_mem_pct || 0).toFixed(1) + '%"></div></div><span class="side-k">Pressure: ' + escapeHtml(hw.memory_pressure_level || "—") + "</span></div>" +
-    gpuRow;
+  qs("hw-source-badge").textContent = hw.source === "demo" ? "Demo" : "Live";
+  showHealth(qs("hw-metrics"), hw, true);
 }
 
 async function fetchLocalAI() {
