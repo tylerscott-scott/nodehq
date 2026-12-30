@@ -234,6 +234,34 @@ async function verifyQR(page, theme) {
   assert.deepEqual(errors, []);
 }
 
+async function verifyDeviceOptions(page) {
+  for (const [width, height] of [[844, 390], [390, 844]]) {
+    await page.setViewportSize({width, height});
+    await page.click('[data-menu-device="workstation"]');
+    await page.locator("#updates-panel").getByText("1 pending", {exact: true}).waitFor();
+    const sheet = page.locator("#cmd-sheet.device-scoped");
+    for (const end of [false, true]) {
+      const visible = await sheet.evaluate((el, end) => {
+        const list = el.querySelector("#cmd-list");
+        const panel = el.querySelector("#updates-panel");
+        list.scrollTop = end ? list.scrollHeight : 0;
+        panel.scrollTop = end ? panel.scrollHeight : 0;
+        const row = end ? list.lastElementChild : list.firstElementChild;
+        return [el.querySelector("#cmd-device-name"), el.querySelector("#cmd-close-btn"), row]
+          .every(item => {
+            const box = item.getBoundingClientRect();
+            return box.top >= 0 && box.bottom <= innerHeight && [box.top + 2, box.bottom - 2]
+              .every(y => item.contains(document.elementFromPoint(box.left + box.width / 2, y)));
+          });
+      }, end);
+      assert.ok(visible, `Device Options at ${width}×${height}, ${end ? "last" : "first"} action`);
+    }
+    await page.click("#cmd-close-btn");
+    await page.waitForSelector("#cmd-modal", {state: "hidden"});
+  }
+  await page.setViewportSize({width: 1440, height: 900});
+}
+
 async function verifyUpdates(page) {
   const {width, height} = page.viewportSize();
   const host = page.locator('[data-device-id="workstation"]');
@@ -813,6 +841,7 @@ async function verifyReleaseThemes(browser, url) {
     const light = theme === "glacier";
     const accent = light ? "rgb(0, 87, 194)" : "rgb(145, 223, 255)";
     await page.waitForSelector("body.theme-" + theme);
+    await verifyDeviceOptions(page);
     await page.waitForFunction(color => getComputedStyle(document.querySelector(".hw-star.on")).color === color, accent);
     assert.equal(await style(".tx-drop-icon", "stroke"), light ? "rgb(0, 89, 189)" : accent);
     assert.ok(await page.locator("#clipboard-sheet").evaluate(el => getComputedStyle(el).getPropertyValue("--clip-accent").trim()));

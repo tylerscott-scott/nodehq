@@ -26,7 +26,9 @@
 
 ## Upgrading
 
-Install the new package using the [README](../README.md). Docker users should follow the [configuration volume migration](../README.md#docker) before starting the updated container. Back up the current private configuration first. Existing helpers keep reporting basic counters. Upgrade helpers to receive the optional hardware, network and update fields. Missing readings stay unavailable.
+Install the new package using the [README](../README.md). Existing helpers keep reporting basic counters. Upgrade helpers to receive the optional hardware, network and update fields. Missing readings stay unavailable.
+
+**Docker upgrades from 1.2** move device settings from the host bind mount to `nodehq-config` at `/app/config/devices.local.json`. Back up `./devices.local.json` and enable the commented read-only bind in Compose for the first start, or [import through stdin](../README.md#upgrading-docker-from-12) before starting 1.3. Skipping both leaves a fresh volume empty. NodeHQ preserves existing volume settings. Verify your devices, remove the temporary mount and keep the original for rollback.
 
 The release excludes the device allowlist and access-control changes in #26. No alert receiver is enabled by an upgrade.
 

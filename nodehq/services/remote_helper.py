@@ -558,8 +558,7 @@ class HelperStats:
         for key in targets:
             if key not in self.samples:
                 self.samples[key] = {"state": "pending", "series": self._new_series()}
-            if not self.suspended:
-                self._pair_generations.setdefault(key, object())
+            self._pair_generations.setdefault(key, object())
         self.targets = targets
         self.next_poll = 0
 

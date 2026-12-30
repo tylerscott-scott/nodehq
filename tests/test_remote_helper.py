@@ -40,6 +40,27 @@ def paired(monkeypatch, tmp_path):
     return configure
 
 
+def test_apply_restores_pair_generations_after_suspension():
+    stats = remote.HelperStats()
+    stats.names = {"peer": ("peer",), "new": ("new",)}
+    stats._apply({"peer": None})
+    previous = stats._pair_generations["peer"]
+    series = stats.samples["peer"]["series"]
+    stats._apply(None)
+    assert stats.suspended and not stats._pair_generations
+
+    entries = {"peer": None, "new": None}
+    stats._apply(entries)
+    assert not stats.suspended
+    assert stats.samples["peer"]["series"] == series
+    assert stats.samples["new"]["state"] == "pending"
+    restored = stats._pair_generations.copy()
+    assert restored.keys() == entries.keys()
+    assert restored["peer"] is not previous
+    stats._apply(entries)
+    assert stats._pair_generations == restored
+
+
 def test_real_token_poll_and_unpaired_card(client, paired, monkeypatch, caplog):
     # Transport must ignore proxy environment settings.
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")

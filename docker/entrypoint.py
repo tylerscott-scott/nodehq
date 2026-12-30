@@ -8,18 +8,57 @@ connects to NodeHQ from 127.0.0.1. Compose publishes 8840 only on the host's
 loopback address.
 
 Set NODEHQ_DOCKER_FORWARD=0 to skip the forwarder and run NodeHQ directly.
+Use import-devices to seed the volume from stdin instead of a legacy bind.
 Other commands (for example `nodehq init` or `--help`) run unchanged.
 """
 
+import json
 import os
+from pathlib import Path
 import signal
 import socket
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 
 PUBLIC_PORT = 8840
 INTERNAL_PORT = 18840
+LEGACY_DEVICES = Path("/app/devices.local.json")
+
+
+def _import_devices(target: Path, *, stdin: bool = False) -> None:
+    """Publish a complete, private file once, even if two containers start together."""
+    if target.exists() and not stdin:
+        return
+    try:
+        if stdin:
+            data = sys.stdin.buffer.read()
+        else:
+            try:
+                mode = LEGACY_DEVICES.stat().st_mode
+            except FileNotFoundError:
+                print("No device configuration found. For a 1.2 upgrade, import devices.local.json "
+                      "before saving settings. See README > Docker.", file=sys.stderr)
+                return
+            if not stat.S_ISREG(mode):
+                raise ValueError
+            data = LEGACY_DEVICES.read_bytes()
+        if not isinstance(json.loads(data.decode("utf-8")), dict):
+            raise ValueError
+        with tempfile.NamedTemporaryFile(dir=target.parent) as staging:
+            staging.write(data)
+            staging.flush()
+            try:
+                os.link(staging.name, target)
+            except FileExistsError:
+                if stdin:
+                    raise SystemExit("Device configuration already exists. Nothing was overwritten.")
+                # A concurrent import or settings save won.
+    except (OSError, ValueError) as error:
+        raise SystemExit("Cannot import devices.local.json. Check file access and JSON, "
+                         "or use the stdin import in README > Docker.") from error
 
 
 def _pipe(src: socket.socket, dst: socket.socket) -> None:
@@ -65,6 +104,14 @@ def _forward() -> None:
 
 def main() -> None:
     args = sys.argv[1:] or ["nodehq"]
+    target = os.environ.get("NODEHQ_DEVICES_FILE")
+    if args == ["import-devices"]:
+        if not target:
+            raise SystemExit("Set NODEHQ_DEVICES_FILE to the volume file first.")
+        _import_devices(Path(target), stdin=True)
+        return
+    if args == ["nodehq"] and target:
+        _import_devices(Path(target))
     passthrough = (
         args[0] != "nodehq"
         or len(args) > 1
@@ -72,6 +119,7 @@ def main() -> None:
     )
     if passthrough:
         os.execvp(args[0], args)
+        return
 
     env = dict(os.environ)
     env["NODEHQ_HOST"] = "127.0.0.1"

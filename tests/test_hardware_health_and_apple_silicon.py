@@ -1,5 +1,6 @@
 """Synthetic host and wire fixtures. No physical disk, GPU or platform tools needed."""
 
+import ctypes
 from dataclasses import replace
 from io import BytesIO
 import json
@@ -256,6 +257,48 @@ def test_windows_predict_failure(monkeypatch):
     assert smart._probe()["smart_status"] == "healthy"
     smart.diagnostic.return_value = "Access denied"
     assert smart._probe()["smart_status"] == "unknown"
+
+
+@pytest.mark.parametrize("name,relative", [
+    ("predict", "WindowsPowerShell/v1.0/powershell.exe"),
+    ("nvidia", "nvidia-smi.exe"),
+])
+def test_windows_diagnostics_trust_system_directory_only(monkeypatch, tmp_path, name, relative):
+    system = tmp_path / "Windows" / "System32"
+    binary = system / relative
+    binary.parent.mkdir(parents=True)
+    fake_root = tmp_path / "other"
+    fake = fake_root / "System32" / relative
+    fake.parent.mkdir(parents=True)
+    fake.touch()
+    monkeypatch.setattr(commands, "os", SimpleNamespace(
+        name="nt", path=os.path, environ={"SystemRoot": str(fake_root)}))
+
+    def system_directory(buffer, capacity):
+        buffer.value = str(system)
+        return len(buffer.value)
+
+    kernel = SimpleNamespace(GetSystemDirectoryW=system_directory)
+    monkeypatch.setattr(ctypes, "windll", SimpleNamespace(kernel32=kernel), raising=False)
+    launch = Mock(side_effect=OSError)
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    assert commands.diagnostic(name) == ""
+    launch.assert_not_called()
+    binary.symlink_to(fake)
+    assert commands.diagnostic(name) == ""
+    launch.assert_not_called()
+    binary.unlink()
+    binary.touch()
+    commands.diagnostic(name)
+    assert launch.call_count == 1
+    args, kwargs = launch.call_args
+    assert args[0][0] == str(binary)
+    assert kwargs["env"] == {"SystemRoot": str(system.parent), "PATH": str(system)}
+    assert kwargs["cwd"] == str(binary.parent)
+    assert not kwargs["shell"]
+    kernel.GetSystemDirectoryW = lambda buffer, capacity: 0
+    assert commands.diagnostic(name) == ""
+    assert launch.call_count == 1
 
 
 def test_diagnostics_allowlist_timeout_and_missing_binary(monkeypatch):

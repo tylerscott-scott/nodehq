@@ -81,7 +81,7 @@ Grok Build and other PaaS hosts can publish a public sample dashboard without Ta
 
 ## Docker
 
-Run NodeHQ in a container with Docker Compose. The image runs as a non-root user and keeps NodeHQ on loopback inside the container; Compose publishes it only on the host's loopback address.
+**Upgrading from 1.2?** [Import your device list](#upgrading-docker-from-12) before running the new container. For a fresh install, use the commands below. The image runs as a non-root user and keeps NodeHQ on loopback inside the container; Compose publishes it only on the host's loopback address.
 
 ```sh
 git clone https://github.com/tylerscott-scott/nodehq
@@ -92,15 +92,21 @@ docker compose up -d --build
 
 Compose stores `/app/config/devices.local.json` in the writable `nodehq-config` volume. The directory is private to the container user (UID 10001). Atomic saves need space to create and rename a temporary file in that same directory. The first save creates the file.
 
-When upgrading from the old single-file mount, import your existing file once **before starting the new container**. The command refuses to overwrite an existing configuration. Keep your original as a backup.
+### Upgrading Docker from 1.2
+
+Version 1.2 mounted `./devices.local.json` directly. Version 1.3 reads the named volume instead. **Back up the host file and stop the old container before upgrading.** Without an import, an empty volume starts with no saved devices.
+
+1. In `docker-compose.yml`, uncomment the six lines starting with `- type: bind` under `volumes`. This gives the container read-only access to the old file.
+2. Run `docker compose up -d --build`. On first start NodeHQ copies the JSON object to `/app/config/devices.local.json` with mode `0600`. If that file already exists, NodeHQ leaves it unchanged. If the mounted file is unreadable or invalid, startup stops without saving a partial copy.
+3. Check your devices in Device Settings. Comment out the bind block again and run `docker compose up -d`. Subsequent saves go to the volume. Keep the original file private for rollback to 1.2 with its original Compose file. It will lack later edits.
+
+If UID 10001 cannot read your host file, leave the bind block commented out and use this one-time stdin import **before starting 1.3**. The command checks the JSON and refuses to overwrite an existing configuration.
 
 ```sh
-docker compose run --build --rm --no-deps -T nodehq sh -c '
-  umask 077
-  set -C
-  cat > "$NODEHQ_DEVICES_FILE"
-' < devices.local.json
+docker compose run --build --rm --no-deps -T nodehq import-devices < devices.local.json && docker compose up -d
 ```
+
+### Docker access
 
 For an instant local demo preview, set `NODEHQ_DEMO=1` and `NODEHQ_ALLOW_NO_AUTH=1` in `.env` (or uncomment those lines in `docker-compose.yml`). That preview is simulated, and demo uploads and clipboard entries can still be changed. For a strictly read-only demo, also set `NODEHQ_HOSTED_DEMO=1`, start the container, and open `http://127.0.0.1:8840/`. For live use, leave Demo off, set `TAILSCALE_ALLOWED_USERS` in `.env`, and run `tailscale serve --bg --https=8840 http://127.0.0.1:8840` on the Docker host. Use Device Settings for display changes. Restart after changing Wake-on-LAN targets. Check status with `docker compose ps`.
 

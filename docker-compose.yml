@@ -16,6 +16,14 @@ services:
     #   NODEHQ_DEMO: "1"
     #   NODEHQ_ALLOW_NO_AUTH: "1"
     volumes:
+      # Upgrading from 1.2? Back up the file, then uncomment this block for
+      # the first start only. See README > Docker for the stdin alternative.
+      # - type: bind
+      #   source: ./devices.local.json
+      #   target: /app/devices.local.json
+      #   read_only: true
+      #   bind:
+      #     create_host_path: false
       # Atomic saves create a sibling temporary file and rename it.
       - nodehq-config:/app/config
       - nodehq-data:/app/data

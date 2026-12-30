@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from concurrent.futures import Future
+from pathlib import Path
 from typing import IO
 
 MAX_OUTPUT_BYTES = 512 * 1024
@@ -92,6 +93,15 @@ def _bounded_output(process: subprocess.Popen[bytes], deadline: float, name: str
             reader.join(timeout=max(0, deadline - time.monotonic()))
 
 
+def _windows_system_directory() -> Path | None:
+    # Ask Windows directly. SystemRoot in the parent environment can be overridden.
+    import ctypes
+
+    buffer = ctypes.create_unicode_buffer(32768)
+    size = ctypes.windll.kernel32.GetSystemDirectoryW(buffer, len(buffer))
+    return Path(buffer.value) if 0 < size < len(buffer) else None
+
+
 def diagnostic(name: str, *, disk: str | None = None, timeout: float = 0.2) -> str:
     """No request-supplied switches, search path, stdin, profiles or inherited secrets."""
     if name == "temperature" and disk is None:
@@ -109,13 +119,21 @@ def diagnostic(name: str, *, disk: str | None = None, timeout: float = 0.2) -> s
         return ""
     env = {"PATH": "/usr/bin:/usr/sbin:/bin:/sbin", "LC_ALL": "C"}
     if os.name == "nt":
-        root = os.environ.get("SystemRoot", r"C:\Windows")
-        system = os.path.join(root, "System32")
-        directory = os.path.join(system, "WindowsPowerShell", "v1.0") if name == "predict" else system
-        binary = os.path.join(directory, args[0] if name == "predict" else "nvidia-smi.exe")
-        if name not in ("predict", "nvidia") or not os.path.isabs(binary):
+        if name not in ("predict", "nvidia"):
             return ""
-        env = {"SystemRoot": root, "PATH": system}
+        try:
+            system = _windows_system_directory()
+            if not system or not system.is_absolute():
+                return ""
+            system = system.resolve(strict=True)
+            relative = "WindowsPowerShell/v1.0/powershell.exe" if name == "predict" else "nvidia-smi.exe"
+            executable = system / relative
+            if executable.resolve(strict=True) != executable or not executable.is_file():
+                return ""
+        except (OSError, RuntimeError, ValueError):
+            return ""
+        binary = str(executable)
+        env = {"SystemRoot": str(system.parent), "PATH": str(system)}
     elif name == "temperature":
         binary = args[0]
     else:
