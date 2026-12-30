@@ -180,3 +180,26 @@
   #activity-sheet, #activity-open { background: white; -webkit-backdrop-filter: none; backdrop-filter: none; }
   #activity-sheet { --secondary: #18304c; --divider: #647991; --action: #004aad; }
 }
+
+:is(.theme-slate, .theme-dusk) #activity-open {
+  background: var(--sheet-bg);
+  border-color: var(--glass-border);
+  color: var(--accent);
+  box-shadow: inset 0 1px var(--glass-border);
+}
+:is(.theme-slate, .theme-dusk) #activity-sheet {
+  --ink: var(--text);
+  --action: var(--accent);
+  --focus-color: var(--accent);
+  --secondary: inherit;
+  --divider: inherit;
+  color-scheme: dark;
+  background: var(--sheet-bg);
+  border-color: var(--divider);
+}
+:is(.theme-slate, .theme-dusk) #activity-sheet .activity-body { background: var(--inset); }
+:is(.theme-slate, .theme-dusk) #activity-sheet #activity-test:disabled,
+:is(.theme-slate, .theme-dusk) #activity-sheet :is(select, button:disabled, button:enabled:hover),
+:is(.theme-slate, .theme-dusk) #activity-open:hover { background: var(--raised); }
+:is(.theme-slate, .theme-dusk) #activity-sheet #activity-test:enabled { background: #0057c2; }
+:is(.theme-slate, .theme-dusk) #activity-notify:disabled { background: #526982; }

@@ -100,6 +100,13 @@ export async function verifyJobControls(browser, baseUrl, screenshot, checkWidth
     assert.ok(await stop.isEnabled());
     assert.ok(await page.isEnabled("#term-input"));
     assert.ok(await page.isHidden("#connection-error"));
+    for (const [status, text] of [[403, "permission to stop"], [404, "no longer available"]]) {
+      await page.route("**/api/terminal/sessions/*/stop?*", r => r.fulfill({status, body: "Error"}), {times: 1});
+      await press(stop);
+      await press(page.locator("#stop-confirm"));
+      await page.locator("#deck-toast").filter({hasText: text}).waitFor();
+      await stop.waitFor();
+    }
     await press(stop);
     const request = page.waitForRequest(req => req.url().includes("/build/stop?"));
     await press(page.locator("#stop-confirm"));
@@ -138,6 +145,15 @@ export async function verifyJobControls(browser, baseUrl, screenshot, checkWidth
     await page.click('[data-tmux-key="C-c"]');
     await keySent;
     assert.deepEqual(keys, [{ session: "build-next", session_id: "$1", generation: "42-90-100", pane_id: "%3", key: "C-c" }]);
+
+    // Proxy-generated errors may have no JSON body.
+    await page.route("**/api/terminal/key?*", r => r.fulfill({status: 502, body: "<html>Unavailable</html>"}), {times: 1});
+    await page.click('[data-tmux-key="C-c"]');
+    await page.locator("#term-output").filter({hasText: "Key delivery failed (HTTP 502)"}).waitFor();
+    assert.doesNotMatch(await page.textContent("#term-output"), /SyntaxError|Unexpected token/);
+    await page.click('[data-tmux-key="Escape"]');
+    await page.locator("#term-output").filter({hasText: "Sent Escape"}).waitFor();
+    assert.ok(await page.isHidden("#connection-error"));
 
     failListing = true;
     await tab("terminal");

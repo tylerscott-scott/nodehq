@@ -34,7 +34,7 @@
 .job-progress[data-state="stalled"] {
   color: #07162e;
   background: #fff;
-  border-color: #a65a00;
+  border-color: var(--idle);
   font-weight: 700;
 }
 #panel-services .card-head-row, #slot-list .card-head-row { flex-wrap: wrap; gap: 8px; }
@@ -130,4 +130,25 @@ body.theme-glacier #panel-terminal .term-output { background: #f8fbff; color: #0
 @media (prefers-reduced-motion: reduce) {
   .session-stop, .stop-actions button { transition: none; }
   .session-stop:enabled:active, .stop-actions button:enabled:active { transform: none; }
+}
+
+:is(.theme-slate, .theme-dusk) :is(#jobs-strip, #stop-sheet, #term-session-list .session-btn) {
+  color-scheme: dark;
+  background: var(--sheet-bg);
+  color: var(--text);
+  border-color: var(--divider);
+}
+:is(.theme-slate, .theme-dusk) :is(#jobs-strip .job-k, #stop-description, .session-windows) {
+  color: var(--secondary);
+}
+:is(.theme-slate, .theme-dusk) :is(.job-progress, .session-stop, #stop-cancel) {
+  background: var(--inset);
+  color: var(--accent);
+  box-shadow: none;
+}
+:is(.theme-slate, .theme-dusk) .job-progress[data-state="stalled"] { border-color: var(--idle); }
+:is(.theme-slate, .theme-dusk) #jobs-strip .job-chip:hover,
+:is(.theme-slate, .theme-dusk) #term-session-list .session-btn.active {
+  background: var(--raised);
+  border-color: var(--accent);
 }

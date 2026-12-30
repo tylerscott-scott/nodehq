@@ -6,6 +6,20 @@ import NodeHQNotchCore
 
 @MainActor
 struct SettingsTests {
+    @Test("HUD uses the dashboard status colors for peers")
+    func peerStatusPalette() throws {
+        for status in ["idle", "stalled", "degraded", "warning"] {
+            #expect(DeviceStatusKind(rawStatus: status) == .idle)
+        }
+        for (color, rgb) in [(GlacierTheme.statusOnline, [16, 185, 129]),
+                             (GlacierTheme.statusIdle, [245, 158, 11]),
+                             (GlacierTheme.statusOffline, [148, 163, 184])] {
+            let srgb = try #require(NSColor(color).usingColorSpace(.sRGB))
+            let channels = [srgb.redComponent, srgb.greenComponent, srgb.blueComponent]
+            #expect(channels.map { Int(($0 * 255).rounded()) } == rgb)
+        }
+    }
+
     private actor Recorder: HTTPClientProtocol {
         var requests: [(URL, [String: String])] = []
         var onFirstRequest: (@Sendable () async -> Void)?

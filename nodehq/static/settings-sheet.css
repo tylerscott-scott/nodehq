@@ -68,8 +68,6 @@ body.theme-glacier .top-icon-btn:hover {
   --stg-danger: #003c8f;
   --stg-danger-bg: rgba(0, 74, 158, 0.10);
   --stg-danger-border: rgba(0, 74, 158, 0.52);
-  --stg-online: #10B981;
-  --stg-neutral: #64748b;
 
   width: min(760px, calc(100vw - 24px));
   max-width: 100%;
@@ -109,7 +107,6 @@ body:not(.theme-glacier) .settings-dialog {
   --stg-danger: #c4e6ff;
   --stg-danger-bg: rgba(124, 199, 255, 0.16);
   --stg-danger-border: rgba(152, 216, 255, 0.62);
-  --stg-online: #4ade80;
   color-scheme: dark;
 }
 
@@ -352,13 +349,7 @@ body:not(.theme-glacier) .settings-dialog {
   width: 8px;
   height: 8px;
   border-radius: 999px;
-  background: var(--stg-neutral);
   flex-shrink: 0;
-}
-
-.stg-dot-idle { background: #a65a00; }
-.stg-dot-online {
-  background: var(--stg-online);
 }
 
 .stg-host-key {

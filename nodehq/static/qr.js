@@ -217,7 +217,7 @@ function penalty({ size, modules, getModule }) {
 }
 
 function validate(ecc, min, max) {
-  if (!Object.hasOwn(GROUPS, ecc) || !Number.isInteger(min) || !Number.isInteger(max) ||
+  if (!Object.prototype.hasOwnProperty.call(GROUPS, ecc) || !Number.isInteger(min) || !Number.isInteger(max) ||
       min < 1 || min > max || max > 10) throw new RangeError("Invalid QR options");
 }
 

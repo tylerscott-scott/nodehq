@@ -97,7 +97,7 @@ public enum DeviceStatusKind: String, Sendable, Equatable, Codable {
         switch rawStatus.lowercased() {
         case "online":
             self = .online
-        case "idle":
+        case "idle", "stalled", "degraded", "warning":
             self = .idle
         case "offline":
             self = .offline

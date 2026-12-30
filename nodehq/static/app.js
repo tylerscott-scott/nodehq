@@ -529,7 +529,7 @@ function renderFleet(data, started) {
       '<button type="button" class="other-toggle glass-pill" id="other-nodes-toggle" aria-expanded="' + (open ? "true" : "false") + '">Other Tailnet Nodes <span>' + other.length + "</span></button>" +
       '<div class="other-grid"' + (open ? "" : " hidden") + ">" + other.map(paint).join("") + "</div></section>";
   }
-  if (!state.demo && (data.notice || !devices.length)) {
+  if (!devices.length || (!state.demo && data.notice)) {
     html = '<p class="glass-card empty-state">' + escapeHtml(data.notice || "No devices found. Check Tailscale on this host.") + "</p>" + html;
   }
   const restoreFocus = fleetFocus(grid);
@@ -928,7 +928,7 @@ function renderLocalAI(data) {
 
   // Full Local AI View
   qs("local-ai-source-badge").textContent = isDemo ? "DEMO" : "LIVE";
-  qs("local-ai-source-badge").className = "glass-badge " + (isDemo ? "badge-info" : "badge-mint");
+  qs("local-ai-source-badge").className = "glass-badge " + (isDemo ? "badge-info" : "badge-accent");
   qs("local-ai-status-badge").className = "glass-badge " + (data.reachable ? "badge-active" : "badge-offline");
   qs("local-ai-status-badge").textContent = data.reachable ? "Healthy" : "Unreachable";
   qs("local-ai-model-name").textContent = model.name || "No active model";
@@ -1174,8 +1174,8 @@ function renderTopology(data) {
   const pal = {
     direct: "#0066D6", relay: light ? "#0284C7" : "#7dd3fc",
     unlinked: light ? "rgba(11,27,51,0.35)" : "rgba(255,255,255,0.35)",
-    online: light ? "#10B981" : "#4ade80",
-    idle: light ? "#a65a00" : "#fbbf24",
+    online: "#10B981",
+    idle: "#F59E0B",
     offline: light ? "#64748B" : "#9ca3af",
     labelBg: light ? "rgba(255,255,255,0.92)" : "rgba(15,35,65,0.94)",
     labelText: light ? "#0B1B33" : "#fff",
@@ -1381,9 +1381,9 @@ function renderTopology(data) {
       const target = nodeMap.get(l.to);
       return (
         '<div class="list-row"><div class="card-head-row">' +
-        '<span><strong>' + escapeHtml(target ? target.label : l.to) + '</strong> <span class="glass-badge ' + (l.transport === "DIRECT" ? "badge-mint" : "badge-amber") + '">' + escapeHtml(l.transport === "DERP" ? "Relay" + (l.relay ? " " + l.relay : "") : l.transport) + "</span></span>" +
+        '<span><strong>' + escapeHtml(target ? target.label : l.to) + '</strong> <span class="glass-badge ' + (l.transport === "DIRECT" ? "badge-accent" : "badge-info") + '">' + escapeHtml(l.transport === "DERP" ? "Relay" + (l.relay ? " " + l.relay : "") : l.transport) + "</span></span>" +
         (data.mode === "demo" ? "" : '<span class="mono">' + escapeHtml(pingText(l)) + "</span>") + "</div>" +
-        (vals.length > 1 ? '<svg width="100" height="22" viewBox="0 0 100 22"><polyline fill="none" stroke="#0066d6" stroke-width="1.8" points="' + pts + '"/></svg>' : "") + "</div>"
+        (vals.length > 1 ? '<svg width="100" height="22" viewBox="0 0 100 22"><polyline fill="none" stroke="' + chartPalette().line + '" stroke-width="1.8" points="' + pts + '"/></svg>' : "") + "</div>"
       );
     })
     .join("");
@@ -1695,8 +1695,10 @@ async function sendTmuxKey(key) {
       body: JSON.stringify({ session: session.name, session_id: session.session_id,
         generation: session.generation, pane_id: session.pane_id, key }),
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "Key delivery failed");
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.ok) {
+      throw new Error(typeof data?.detail === "string" ? data.detail : "Key delivery failed (HTTP " + res.status + ").");
+    }
     if (session === state.activeSession) appendTermLines(["Sent " + key]);
   } catch (error) {
     if (session === state.activeSession) appendTermLines([error.message]);
@@ -2178,16 +2180,6 @@ function toggleStar(id) {
   return idx < 0;
 }
 
-function findTopologyNode(topo, deviceId, dev) {
-  const nodes = topo?.nodes || [];
-  const exact = nodes.find((x) => x.id === deviceId);
-  if (exact) return exact;
-  if (!dev) return null;
-  if (fleetDevices().filter((x) => x.name === dev.name).length !== 1) return null;
-  const labelMatches = nodes.filter((x) => x.label === dev.name);
-  return labelMatches.length === 1 ? labelMatches[0] : null;
-}
-
 function focusConstellationNode(deviceId) {
   switchTab("constellation");
   focusConstellationTimers.forEach(clearTimeout);
@@ -2196,7 +2188,7 @@ function focusConstellationNode(deviceId) {
     if (isAuthDenied()) return false;
     const topo = state.lastTopology;
     const dev = findFleetDevice(deviceId);
-    const n = topo ? resolveTopologyNode(topo.nodes, deviceId, dev?.name) : null;
+    const n = topo ? resolveTopologyNode(topo.nodes, deviceId, dev?.name, fleetDevices()) : null;
     if (n) {
       qs("focus-node-title").textContent = n.label;
       qs("focus-node-sub").textContent = n.sub + " · Status: " + statusLabel(n.status);
@@ -2672,6 +2664,7 @@ async function init() {
   syncTransfersMode();
   initSettingsSheet({
     state,
+    dotClassFor,
     apiFetch,
     apiUrl,
     showDeckToast,

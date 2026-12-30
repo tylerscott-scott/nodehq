@@ -76,3 +76,14 @@
   .map-label-bg { fill: Canvas; stroke: CanvasText; }
   .const-node-title, .const-node-sub, .map-label-value { fill: CanvasText; }
 }
+
+:is(.theme-slate, .theme-dusk) .map-overlays {
+  color: var(--text);
+  background: var(--inset);
+  border-color: var(--divider);
+}
+:is(.theme-slate, .theme-dusk) .map-overlays input:focus-visible + span { outline-color: var(--accent); }
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  :is(.theme-slate, .theme-dusk) #panel-constellation .constellation-card { background: var(--sheet-bg); }
+  :is(.theme-slate, .theme-dusk) .const-pill-bg { fill: var(--inset); }
+}

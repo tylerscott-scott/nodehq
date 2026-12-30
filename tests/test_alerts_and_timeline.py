@@ -722,3 +722,39 @@ def test_demo_query_never_selects_live_activity(client, query):
     assert len(live.recent()) == 1
     with client.websocket_connect("ws://localhost/ws/terminal?" + query, headers={"Origin": "http://localhost"}) as ws:
         assert ws.receive_json()["mode"] == "demo"
+
+
+def test_activity_without_posix_flags(tmp_path, monkeypatch):
+    path = tmp_path / "activity.jsonl"
+    monkeypatch.delattr(os, "O_NONBLOCK", raising=False)
+    monkeypatch.delattr(os, "fchmod", raising=False)
+    event = Activity(path).add("device.online", "lab")
+    assert Activity(path).recent() == [event]
+
+
+def test_dotted_device_alert_and_timeline(tmp_path):
+    path = tmp_path / "activity.jsonl"
+    feed = Alerts(Activity(path), AlertConfig(grace_seconds=0))
+    feed.observe_fleet(snapshot(device="office.pc"), now=1)
+    event, = feed.observe_fleet(snapshot("offline", device="office.pc"), now=2)
+    assert event["code"] == "alert.offline" and event["device_id"] == "office.pc"
+    restored = Alerts(Activity(path), AlertConfig())
+    assert restored.timeline(1, "alert", "office.pc")[0]["id"] == event["id"]
+    assert restored.activity.recent(device_id="office.pc")[0]["id"] == event["id"]
+
+
+def test_blank_timeline_filters(client):
+    events = client.get("/api/timeline?demo=1").json()["events"]
+    assert events and client.get("/api/timeline?demo=1&kind=&device_id=").json()["events"] == events
+    filtered = client.get("/api/timeline?demo=1&kind=device&device_id=").json()["events"]
+    assert filtered == [e for e in events if e["kind"] == "device"]
+
+
+@pytest.mark.parametrize("path", ["/api/terminal/key", "/api/transfers"])
+@pytest.mark.parametrize("local", [True, False])
+def test_demo_rejects_before_body_validation(settings, path, local):
+    with authenticated(replace(settings, demo_mode=local)) as client:
+        response = client.post(path if local else path + "?demo=1&demo=0", json={})
+        assert response.status_code == 403
+        expected = "Terminal keys require live tmux" if path == "/api/terminal/key" else "Read-only demo"
+        assert response.json()["detail"] == expected

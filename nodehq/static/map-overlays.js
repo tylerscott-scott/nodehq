@@ -72,13 +72,13 @@ export function nextLatencyExpiryMs(items, nowMs = Date.now()) {
   return Number.isFinite(earliest) ? earliest : null;
 }
 
-export function resolveTopologyNode(nodes, deviceId, deviceName = "") {
+export function resolveTopologyNode(nodes, deviceId, deviceName = "", devices = null) {
   const list = Array.isArray(nodes) ? nodes : [];
   if (deviceId != null && deviceId !== "") {
     const exact = list.find(n => n && n.id === deviceId);
     if (exact) return exact;
   }
-  if (!deviceName) return null;
+  if (!deviceName || (devices && devices.filter(d => d.name === deviceName).length !== 1)) return null;
   const labelMatches = list.filter(n => n && n.label === deviceName);
   return labelMatches.length === 1 ? labelMatches[0] : null;
 }

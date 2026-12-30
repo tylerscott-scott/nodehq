@@ -16,8 +16,8 @@ enum GlacierTheme {
     static let inkMuted = Color(red: 0.412, green: 0.475, blue: 0.561)      // #64748B
 
     // Semantic telemetry statuses
-    static let statusOnline = Color(red: 0.0, green: 0.341, blue: 0.761)    // #0057C2
-    static let statusIdle = glacierBlue
+    static let statusOnline = Color(red: 0.063, green: 0.725, blue: 0.506)  // #10B981
+    static let statusIdle = Color(red: 0.961, green: 0.620, blue: 0.043)    // #F59E0B
     static let statusOffline = Color(red: 0.580, green: 0.639, blue: 0.722) // #94A3B8
     static let statusAlert = inkPrimary
 

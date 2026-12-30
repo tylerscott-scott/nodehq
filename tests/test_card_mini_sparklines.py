@@ -476,3 +476,16 @@ def test_demo_cards_are_repeatable_and_isolated(monkeypatch, settings, mode):
                 assert values == [p[key] for p in readings[-count:]]
         if mode == "query":
             assert client.get("/api/fleet/workstation/history").json()["points"] == []
+
+
+def test_pending_host_keeps_last_observation():
+    history = MetricsHistory()
+    history.set_host_id("local")
+    host = {"id": "local", "is_self": True, "status": "online"}
+    history.record_host({"observed_at": time.time() - 2, "cpu_load_pct": 23})
+    history.record_host({"source": "live", "pending": True})
+    history.attach_sparklines([host], 24, demo=False)
+    assert host["sparklines"]["cpu_percent"] == [23]
+    history.record_host({"observed_at": time.time()})
+    history.attach_sparklines([host], 24, demo=False)
+    assert "sparklines" not in host

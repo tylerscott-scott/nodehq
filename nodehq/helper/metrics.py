@@ -230,12 +230,13 @@ def collect(providers: Providers | None = None, *, deadline: float = float("inf"
             if key != "gpu_pct" or not hardware}
     reasons: dict[str, str] = {}
     result: dict[str, Any] = {"version": 1, "reasons": reasons}
+    if hardware:
+        details = {key: _health_workers[key].submit(read) for key, read in _details().items()}
     if providers is None and updates:
         result["updates"] = collect_updates(max(0, min(0.1, deadline - time.monotonic())))
     if network:
         result.update(collect_network(deadline=deadline))
     if hardware:
-        details = {key: _health_workers[key].submit(read) for key, read in _details().items()}
         result.update(empty_health())
         result["gpu_pct"] = None
         for job, expires in details.values():

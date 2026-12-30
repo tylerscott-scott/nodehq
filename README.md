@@ -277,7 +277,7 @@ Only the explicit `nodehq-helper pair` command creates a key or displays the tok
 **On the dashboard host**, add a top-level `helpers` object to the existing gitignored `devices.local.json`. For a remote helper, copy the device’s stable `ID` exactly (including case) from `tailscale status --json` as the key. Update any existing remote hostname keys. Unique hostnames and LAN aliases work only for loopback URLs. Replace both placeholders below and keep the file outside the shared folder and the public static directory.
 
 - **Native macOS or Linux** — As the user running NodeHQ, run `chmod 600 devices.local.json`.
-- **Linux Docker** — Keep the Compose mount read-only (`./devices.local.json:/app/devices.local.json:ro`). For a new owner-only file on a host with POSIX ACLs, run `chmod 600 devices.local.json` followed by `setfacl -m u:10001:r-- devices.local.json`. This grants the container user read access. For rootless Docker or user namespaces, substitute the host UID mapped to container UID 10001. Verify with `docker compose exec nodehq test -r /app/devices.local.json`. Recheck the ACL after replacing the file or changing its mode.
+- **Linux Docker** — Store the file in the writable `nodehq-config` volume. Follow the Compose import steps above when migrating an existing file. Verify the directory with `docker compose exec nodehq test -w /app/config`. After importing or saving settings, run `docker compose exec nodehq test -r /app/config/devices.local.json` to check file access.
 
 ```json
 {

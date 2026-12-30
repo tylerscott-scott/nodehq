@@ -112,7 +112,7 @@ function chart(key, points, summary, end, seconds, demo) {
   plot.addEventListener("keydown", event => {
     const keys = {ArrowLeft: index - 1, ArrowDown: index - 1, ArrowRight: index + 1,
       ArrowUp: index + 1, Home: 0, End: last};
-    if (!Object.hasOwn(keys, event.key)) return;
+    if (!Object.prototype.hasOwnProperty.call(keys, event.key)) return;
     event.preventDefault();
     select(keys[event.key]);
   });

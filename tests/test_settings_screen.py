@@ -1213,15 +1213,10 @@ def constellation_and_topology_checks():
     const src = fs.readFileSync("./nodehq/static/app.js", "utf8");
 
     // 1. Constellation node resolution prioritizes exact ID before unique label fallback.
-    const findStart = src.indexOf("function findTopologyNode(");
-    const findEnd = src.indexOf("function focusConstellationNode(");
-    if (findStart < 0 || findEnd <= findStart) {
-      throw new Error("Could not locate findTopologyNode in app.js");
-    }
-    const makeFinder = (devices) => new Function(
-      "fleetDevices",
-      src.slice(findStart, findEnd) + "\nreturn findTopologyNode;",
-    )(() => devices);
+    import { resolveTopologyNode } from "./nodehq/static/map-overlays.js";
+    if (src.includes("function findTopologyNode(")) throw new Error("Duplicate map resolver");
+    const makeFinder = devices => (topo, id, device) =>
+      resolveTopologyNode(topo.nodes, id, device.name, devices);
 
     const dupDevices = [
       { id: "device-aaa", name: "localhost" },

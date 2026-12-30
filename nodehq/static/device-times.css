@@ -51,3 +51,15 @@
   }
   .device-key-warning { border-color: currentColor; }
 }
+
+:is(.theme-slate, .theme-dusk) .device-key-warning {
+  background: var(--raised);
+  color: var(--accent);
+  border-color: var(--divider);
+}
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  :is(.theme-slate, .theme-dusk) :is(.device-last-seen, .device-offline) {
+    background: var(--inset);
+    color: var(--text);
+  }
+}

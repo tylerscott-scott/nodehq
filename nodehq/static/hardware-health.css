@@ -74,3 +74,15 @@
 @media (prefers-reduced-motion: reduce) {
   .glass-card:has(.hardware-health), .health-list meter { animation: none; transition: none; }
 }
+
+:is(.theme-slate, .theme-dusk) .hardware-health:not(:empty) {
+  color: var(--text);
+  background: var(--inset);
+  box-shadow: none;
+}
+:is(.theme-slate, .theme-dusk) .health-list :is(dt, .health-status) { color: var(--secondary); }
+:is(.theme-slate, .theme-dusk) .health-list > div { border-color: var(--divider); }
+:is(.theme-slate, .theme-dusk) .health-pill:not(.attention) { color: var(--accent); background: var(--raised); }
+:is(.theme-slate, .theme-dusk) .health-list meter { background: var(--divider); }
+:is(.theme-slate, .theme-dusk) .health-list meter::-webkit-meter-optimum-value { background: var(--accent); }
+:is(.theme-slate, .theme-dusk) .health-list meter::-moz-meter-bar { background: var(--accent); }

@@ -126,7 +126,7 @@ def test_map_and_cards_use_status_colors(render, topology):
     ]
     topology["links"] = []
     result = render(topology, "host")
-    assert result["dots"] == ["#10B981", "#64748B", "#64748B"] + ["#a65a00"] * 4
+    assert result["dots"] == ["#10B981", "#64748B", "#64748B"] + ["#F59E0B"] * 4
     assert result["cards"] == ["dot-green", "dot-gray", "dot-gray"] + ["dot-amber"] * 4
 
 

@@ -211,8 +211,8 @@ export function initJobControls({ state, apiFetch, apiUrl, showDeckToast, attach
       url.searchParams.set("session_id", session_id);
       url.searchParams.set("generation", selected.generation);
       const response = await apiFetch(url.pathname + url.search, { method: "POST", signal: controller.signal });
-      const result = await response.json();
-      const stopped = response.ok && result.ok && result.stopped && result.session === name;
+      const result = response.ok ? await response.json() : null;
+      const stopped = result?.ok && result.stopped && result.session === name;
       if (stopped) {
         message = "Stopped session ‘" + name + "’.";
       } else if (response.status === 404) {

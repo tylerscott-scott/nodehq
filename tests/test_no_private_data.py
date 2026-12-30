@@ -162,6 +162,13 @@ def test_public_proof_rejects_private_paths() -> None:
         assert "sample" not in str(error.value)
 
 
+def test_release_exclusion_is_impersonal():
+    note = next(line for line in (ROOT / "docs/RELEASE_NOTES_1.3.0.md").read_text().splitlines()
+                if "#26" in line).split(". ", 1)[0] + "."
+    exclusions = [line for line in (ROOT / "PROGRESS.md").read_text().splitlines() if "#26" in line]
+    assert exclusions == [note]
+
+
 if __name__ == "__main__":
     import sys
 

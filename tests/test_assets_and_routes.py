@@ -211,3 +211,16 @@ def test_generated_preview_uses_dashboard_palette():
     with Image.open(BytesIO(render_demo_snapshot_png())) as preview:
         colors = preview.convert("RGB").getcolors(maxcolors=preview.width * preview.height)
         assert_blue_or_neutral("demo snapshot", {color for _, color in colors})
+
+
+def test_syntax_gate_covers_all_dashboard_scripts():
+    commands = (ROOT / "scripts/test.sh").read_text().splitlines()
+    for script in STATIC_DIR.glob("*.js"):
+        assert f"node --check {script.relative_to(ROOT).as_posix()}" in commands
+
+
+def test_companion_status_colors():
+    style = (ROOT / "companion/macos-notch/Sources/nodehq-notch/GlacierGlassStyle.swift").read_text()
+    for name, expected in [("Online", "10b981"), ("Idle", "f59e0b"), ("Offline", "94a3b8")]:
+        match = re.search(rf"status{name} = Color\(red: ([\d.]+), green: ([\d.]+), blue: ([\d.]+)\)", style)
+        assert match and bytes(round(float(c) * 255) for c in match.groups()).hex() == expected

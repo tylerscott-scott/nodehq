@@ -195,3 +195,12 @@ test("matching poll and detail display readings with the earliest expiry", async
   assert.equal(await f.detail(live(11, 6, 5000)), "dl");
   assert.deepEqual([...f.timers.values()], [1500]);
 });
+
+test("a 503 detail response leaves a fresh paired badge intact", async function unavailableDetail(t) {
+  const f = fixture(t);
+  f.render(live(100, 6));
+  t.mock.method(globalThis, "fetch", async () => ({ok: false, status: 503}));
+  await showUpdates({id: "peer"}, path => path);
+  f.count(6);
+  assert.deepEqual([...f.timers.values()], [5000]);
+});

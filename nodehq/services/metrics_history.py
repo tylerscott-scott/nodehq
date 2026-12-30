@@ -204,6 +204,8 @@ class MetricsHistory:
 
     def record_host(self, hardware: dict[str, Any]) -> None:
         """Accept both Local AI hardware and the Windows host telemetry schema."""
+        if hardware.get("pending"):
+            return  # The reader is still working. There is no new observation yet.
         self.record(None, Point(
             hardware.get("observed_at", time.time()),
             _percent(hardware.get("cpu_load_pct", hardware.get("cpu_percent"))),

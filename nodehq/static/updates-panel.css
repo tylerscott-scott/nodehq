@@ -91,3 +91,18 @@
   #updates-body dl { animation: updates-appear 160ms ease-out; }
   @keyframes updates-appear { from { opacity: 0.6; } }
 }
+
+:is(.theme-slate, .theme-dusk) #updates-panel {
+  color: var(--text);
+  background: var(--inset);
+  box-shadow: inset 0 1px var(--divider), inset 0 -1px var(--divider);
+}
+:is(.theme-slate, .theme-dusk) #updates-body,
+:is(.theme-slate, .theme-dusk) #updates-body :is(small, dd) {
+  color: var(--secondary);
+  background: transparent;
+  border-color: var(--divider);
+}
+:is(.theme-slate, .theme-dusk) #updates-body dd { color: var(--text); }
+:is(.theme-slate, .theme-dusk) #updates-body dl > div + div { border-color: var(--divider); }
+:is(.theme-slate, .theme-dusk) .update-pill { color: var(--accent); background: var(--raised); }

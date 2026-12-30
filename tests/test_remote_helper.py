@@ -1701,3 +1701,23 @@ async def test_cancelled_config_calls_keep_slots_until_threads_finish() -> None:
     finally:
         release.set()
         await stats.close()
+
+
+def test_updates_reject_inconclusive_inventory(client, paired, monkeypatch, tmp_path):
+    paired()
+    network(monkeypatch)
+    url = "/api/fleet/peer/updates"
+    previous = client.get(url).json()["helper"]
+    assert previous["state"] == "live"
+    path = tmp_path / "devices.local.json"
+    original = path.read_bytes()
+    path.write_text("{")
+    response = client.get(url)
+    assert response.status_code == 503 and response.headers["retry-after"] == "5"
+    path.write_bytes(original)
+    assert client.get(url).json()["helper"]["series"] == previous["series"]
+    with monkeypatch.context() as outage:
+        outage.setattr("nodehq.services.fleet.read_status", lambda: None)
+        assert client.get(url).status_code == 503
+    path.write_text("{}")
+    assert client.get(url).json()["helper"] is None

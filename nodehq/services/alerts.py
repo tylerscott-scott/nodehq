@@ -20,7 +20,8 @@ from urllib.parse import urlsplit
 import httpx
 
 from nodehq.config import Settings, numeric_env
-from nodehq.services.activity import Activity, DEVICE_ID, Event, LIMIT
+from nodehq.services.activity import Activity, Event, LIMIT
+from nodehq.services.metrics_history import valid_id
 from nodehq.devices import DeviceSnapshot
 from nodehq.services.fleet import get_fleet_status
 from nodehq.services.v2_services import UnknownDeviceError, inspect_render_progress, validate_device_id
@@ -239,7 +240,7 @@ class Alerts:
     def _wake_key(device: str) -> str:
         # A wake can precede the first fleet read. Keep non-history aliases
         # linkable without persisting their original text.
-        if DEVICE_ID.fullmatch(device):
+        if "." not in device and valid_id(device):
             return device
         return "wol-" + hashlib.sha256(device.encode()).hexdigest()
 
@@ -253,11 +254,16 @@ class Alerts:
         # LAN ID before applying filters and limits, without rewriting history.
         with self._lock:
             links = self._links.copy()
+        # A dotted fleet ID is public to this timeline, but an unlinked
+        # Wake alias still uses its private key until discovery identifies it.
+        selected = device_id
         if device_id:
-            device_id = self._wake_key(device_id)
+            key = self._wake_key(device_id)
+            selected = links.get(key, device_id)
+            if key != device_id and key not in links:
+                links[key] = device_id
         if not links:
-            return self.activity.recent(limit, kind, device_id)
-        selected = links.get(device_id, device_id) if device_id else device_id
+            return self.activity.recent(limit, kind, selected)
         events = self.activity.recent(LIMIT, kind)
         for event in events:
             if event["code"] == "wake.sent":
@@ -305,7 +311,7 @@ class Alerts:
                 if not isinstance(row, dict):
                     continue
                 device = row.get("id")
-                if not isinstance(device, str) or not DEVICE_ID.fullmatch(device):
+                if not valid_id(device):
                     continue
                 self._seen[device] = now
                 # The fleet adapter supplies wol_id only for allowlisted devices.

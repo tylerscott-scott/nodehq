@@ -10,9 +10,9 @@ services:
     env_file:
       - path: .env
         required: false
-    # Instant read-only preview at http://127.0.0.1:8840/ (leave off for live use):
     environment:
       NODEHQ_DEVICES_FILE: /app/config/devices.local.json
+    # Local simulated preview allows changes. Add NODEHQ_HOSTED_DEMO=1 for read-only access.
     #   NODEHQ_DEMO: "1"
     #   NODEHQ_ALLOW_NO_AUTH: "1"
     volumes:

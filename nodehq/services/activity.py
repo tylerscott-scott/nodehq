@@ -18,6 +18,7 @@ from typing import Any, Iterator
 from uuid import uuid4
 
 from nodehq.config import Settings
+from nodehq.services.metrics_history import valid_id
 
 LIMIT = 500
 MESSAGES = {
@@ -49,7 +50,6 @@ MESSAGES = {
     "audit.failed": "Screen action unavailable or denied",
     "audit.clipboard": "Clipboard updated",
 }
-DEVICE_ID = re.compile(r"[a-zA-Z0-9_-]{1,128}")
 Event = dict[str, Any]
 
 
@@ -87,12 +87,13 @@ class Activity:
 
     def _restore(self, path: Path) -> None:
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
             with os.fdopen(fd, "rb") as stream:
                 info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                     raise ValueError("Activity requires a single-link regular file")
-                os.fchmod(fd, 0o600)
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fd, 0o600)
                 # A private checkpoint precedes the bounded event tail. Older files
                 # contain events only. Never expose checkpoint data through recent().
                 header = stream.readline(1024 * 1024)
@@ -108,7 +109,7 @@ class Activity:
                         code = row["code"]
                         device = row["device_id"]
                         if (code not in MESSAGES or not re.fullmatch("[0-9a-f]{32}", row["id"])
-                                or not DEVICE_ID.fullmatch(device)
+                                or not valid_id(device)
                                 or not 0 <= row["time"] < 1e12
                                 or type(row["time"]) not in (int, float)
                                 or not re.fullmatch("[0-9a-f]{32}|", row["alert_id"])):
@@ -125,7 +126,7 @@ class Activity:
 
     def _restore_checkpoint(self, state: dict[str, Any]) -> None:
         full, cooldowns = state["full"], state["cooldowns"]
-        if not isinstance(full, list) or not all(DEVICE_ID.fullmatch(device) for device in full):
+        if not isinstance(full, list) or not all(valid_id(device) for device in full):
             return
         watermarks = {"active": state.get("active"), "stalled": state["stalled"], "completed": state.get("completed")}
         render_id = state.get("render_id")
@@ -147,7 +148,7 @@ class Activity:
         restored = []
         for code, device, when in cooldowns:
             if (code not in ("alert.disk", "alert.stalled", "alert.online", "alert.offline")
-                    or not DEVICE_ID.fullmatch(device) or type(when) not in (int, float) or not 0 <= when < 1e12):
+                    or not valid_id(device) or type(when) not in (int, float) or not 0 <= when < 1e12):
                 return
             restored.append((code, device, when))
         self._checkpoint = {"full": full, **watermarks, "render_id": render_id, "cooldowns": restored}
@@ -194,7 +195,7 @@ class Activity:
                     tmp.unlink(missing_ok=True)
 
     def add(self, code: str, device_id: str = "host", *, now: float | None = None, alert_id: str = "") -> Event:
-        if code not in MESSAGES or not DEVICE_ID.fullmatch(device_id):
+        if code not in MESSAGES or not valid_id(device_id):
             raise ValueError("Invalid activity")
         event = {"id": uuid4().hex, "time": time.time() if now is None else now,
                  "code": code, "device_id": device_id, "alert_id": alert_id}

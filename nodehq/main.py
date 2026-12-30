@@ -372,12 +372,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         query_demo = requested_demo(request)
         if query_demo and len(request.query_params.getlist("demo")) > 1:
             request.scope["query_string"] += b"&demo=1"
-        # Enforce read-only before body validation, including an empty PUT.
-        # Keep the original collection POST available to the local demo.
-        readonly_clip = mutating and (
-            path.startswith("/api/clipboard/") or path == "/api/settings/devices"
-        ) and _is_demo(
-            any(v.lower() in {"1", "true", "yes", "on", "t", "y"} for v in request.query_params.getlist("demo"))
+        # Reject live-only operations before parsing their request bodies.
+        # The local demo still supports simulated clipboard posts and uploads.
+        readonly_demo = mutating and _is_demo(query_demo) and (
+            path.startswith(("/api/clipboard/", "/api/transfers/"))
+            or path in {"/api/settings/devices", "/api/terminal/key", "/api/transfers"}
         )
         try:
             expected = verify_host(request, cfg)
@@ -389,11 +388,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 request.state.actor = verify_request_access(request, cfg)
                 if mutating:
                     verify_mutating_origin(request, cfg, expected)
-                    if readonly_clip:
+                    if readonly_demo:
+                        if path == "/api/terminal/key":
+                            raise HTTPException(403, "Terminal keys require live tmux")
                         raise HTTPException(403, "Read-only demo")
         except HTTPException as exc:
             error = {"detail": exc.detail}
-            if readonly_clip and exc.status_code == 403:
+            if readonly_demo and exc.status_code == 403:
                 error["error"] = "demo_readonly"
             response = JSONResponse(error, status_code=exc.status_code)
         else:
@@ -465,7 +466,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                      device_id: str | None = None, demo: bool = False):
         feed = demo_alerts if _is_demo(demo) else alerts
         return {"mode": "demo" if _is_demo(demo) else "live",
-                "events": feed.timeline(limit, kind, device_id)}
+                "events": feed.timeline(limit, kind or None, device_id or None)}
     # --- Device Settings (names, icons, primary/groups) ---
     @app.get("/api/settings/devices")
     async def api_settings_devices_get(demo: bool | None = Query(default=None)) -> dict[str, Any]:
@@ -601,6 +602,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def api_device_updates(device_id: str, demo: bool | None = Query(default=None)) -> dict[str, Any]:
         simulated = _is_demo(demo)
         fleet = await load_fleet(simulated, counts=False)
+
+        def require_inventory() -> None:
+            # A missing helper is an unpairing only after a conclusive discovery.
+            if not simulated and (fleet.get("helpers_unavailable") or fleet.get("helpers_pending")
+                                  or helpers.suspended or not helpers.discovery_available):
+                raise HTTPException(503, "Fleet data unavailable", headers={"Retry-After": "5"})
+
+        require_inventory()
         matches = [d for d in fleet["devices"] if d["id"] == device_id]
         if len(matches) != 1:
             raise HTTPException(404, "Device unavailable")
@@ -610,6 +619,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if device["helper"]["state"] != "live":
                 device["helper"] = (await helpers.poll()).get(device_id, {})
         info = await asyncio.to_thread(updates.for_device, device, demo=simulated, timeout=1.5)
+        require_inventory()
         helper = device.get("helper", {}) if not simulated and not device.get("is_self") else {}
         freshness = {key: helper[key] for key in ("state", "series", "timestamp", "fresh_ms") if key in helper}
         return {"mode": fleet["mode"], "device_id": device_id,

@@ -51,7 +51,7 @@ function iconLabelFor(iconsCatalog, iconKey, effectiveKey) {
   return match ? match.label : iconKey;
 }
 
-export function initSettingsSheet({ state, apiFetch, apiUrl, showDeckToast, onSaved }) {
+export function initSettingsSheet({ state, dotClassFor, apiFetch, apiUrl, showDeckToast, onSaved }) {
   const openBtn = byId("settings-open-btn");
   const dialog = byId("settings-dialog");
   if (!openBtn || !dialog) return { open: () => {} };
@@ -96,7 +96,7 @@ export function initSettingsSheet({ state, apiFetch, apiUrl, showDeckToast, onSa
   function cloneRowsFromServer(data) {
     return (data.devices || []).map((dev) => {
       const keys = dev.override_keys?.length ? dev.override_keys : [dev.key];
-      const groupKey = keys.find(key => Object.hasOwn(data.groups || {}, key));
+      const groupKey = keys.find(key => Object.prototype.hasOwnProperty.call(data.groups || {}, key));
       const group = groupKey && typeof data.groups[groupKey] === "string" ? data.groups[groupKey] : "";
       const groupTag = reservedTier(group) ? "" : group;
       const tier = dev.primary || dev.is_self ? "primary" : "secondary";
@@ -312,7 +312,7 @@ export function initSettingsSheet({ state, apiFetch, apiUrl, showDeckToast, onSa
       const fields = el("div", "stg-fields");
       const metaBar = el("div", "stg-meta-bar");
       const hostLine = el("div", "stg-host-line");
-      const dot = el("span", "stg-dot" + (row.status === "online" ? " stg-dot-online" : row.status === "idle" ? " stg-dot-idle" : ""));
+      const dot = el("span", "stg-dot " + dotClassFor(row.status));
       const hostSpan = el("span", "stg-host-key mono", row.key);
       const osText = row.os ? " · " + row.os : "";
       hostLine.append(dot, hostSpan, el("span", "", osText));
@@ -475,10 +475,12 @@ export function initSettingsSheet({ state, apiFetch, apiUrl, showDeckToast, onSa
         options.body = JSON.stringify(buildPayload());
       }
       const res = await apiFetch(apiUrl(SETTINGS_API), options);
-      const data = await res.json();
+      const data = await res.json().catch(() => null);
       if (current !== generation || !dialog.open) return;
       controller.signal.throwIfAborted();
-      if (!res.ok) throw new Error(data.detail || "Device settings request failed.");
+      if (!res.ok || !data) {
+        throw new Error(typeof data?.detail === "string" ? data.detail : "Device settings request failed (HTTP " + res.status + ").");
+      }
       if (save) {
         saving = false;
         syncActionButtons();

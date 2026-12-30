@@ -118,6 +118,10 @@ async function checkStaleGet(page) {
   await page.locator("#settings-error-banner").filter({hasText: "Settings changed"}).waitFor();
   assert.equal(await page.inputValue(name), "Newer draft");
   assert.ok(await page.isEnabled(name));
+  await page.route(endpoint, route => route.fulfill({status: 502, body: "<html>Unavailable</html>"}), {times: 1});
+  await page.click(save);
+  await page.locator("#settings-error-banner").filter({hasText: "Device settings request failed (HTTP 502)"}).waitFor();
+  assert.equal(await page.inputValue(name), "Newer draft");
   await page.click(cancel);
 }
 

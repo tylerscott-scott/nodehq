@@ -14,6 +14,9 @@
 
 ## Integration fixes
 
+- Slate and Dusk now cover the new sheets, charts and map controls. Services fits on a phone in landscape. Connections explains what to check when the fleet is empty.
+- Device Options keeps the last fresh update count when discovery is inconclusive. The updates endpoint returns HTTP 503 with a five-second retry hint. Pending host reads leave the existing sparkline in place until it expires.
+- Activity accepts dotted device IDs and ignores empty timeline filters. Demo requests for terminal keys and transfers return HTTP 403 before body validation.
 - Online indicators are green, offline indicators are gray, and idle or stalled indicators are amber. The network graph has space around its Rx and Tx values.
 - The six-device phone map fits above navigation. Direct and Relay labels avoid device text, including the iPad route below Mac Studio. This preserves the collision fix from #33.
 - Demo Terminal retains the read-only notice from #34 and opens no terminal WebSocket. The sample gaming system is **Alienware PC**.

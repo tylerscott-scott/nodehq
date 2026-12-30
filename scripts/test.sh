@@ -29,7 +29,10 @@ node --check nodehq/static/map-overlays.js
 node --check nodehq/static/clipboard.js
 node --check nodehq/static/helper-stats.js
 node --check nodehq/static/history-charts.js
+node --check nodehq/static/hardware-health.js
+node --check nodehq/static/stats-observation.js
 node --check nodehq/static/stats-request.js
+node --check nodehq/static/updates-panel.js
 node --check nodehq/static/transfers.js
 node --check nodehq/static/sha256.js
 node --check nodehq/static/qr.js

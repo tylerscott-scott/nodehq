@@ -83,6 +83,7 @@ export function renderMap(input) {
 
   const start = app.indexOf("function constImageFor");
   const end = app.indexOf("let topologyReqSeq", start);
+  const colors = app.slice(app.indexOf("function chartPalette("), app.indexOf("let chartResizeTimer"));
   const statusStart = app.indexOf("function dotClassFor");
   const statusEnd = app.indexOf("\n}", statusStart) + 2;
   const escapeHtml = v => String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;")
@@ -94,7 +95,7 @@ export function renderMap(input) {
   };
   for (const key of ["layoutConstellation", "routeLink", "drawMapLabels", "freshLatencyMs"]) deps[key] = overlays[key];
   const renderer = new Function(...Object.keys(deps),
-    app.slice(start, end) + "\n" + app.slice(statusStart, statusEnd) + "\nreturn { renderTopology, dotClassFor };"
+    colors + app.slice(start, end) + "\n" + app.slice(statusStart, statusEnd) + "\nreturn { renderTopology, dotClassFor };"
   )(...Object.values(deps));
   renderer.renderTopology(input.data);
 

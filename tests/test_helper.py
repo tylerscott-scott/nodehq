@@ -320,7 +320,10 @@ def test_linux_docker_permissions_documented():
     readme = Path("README.md").read_text()
     assert "--uid 10001" in Path("Dockerfile").read_text()
     assert "nodehq-config:/app/config" in Path("docker-compose.yml").read_text()
-    assert "setfacl -m u:10001:r-- devices.local.json" in readme
+    docker = next(line for line in readme.splitlines() if line.startswith("- **Linux Docker**"))
+    assert "nodehq-config" in docker and "test -w /app/config" in docker
+    assert "test -r /app/config/devices.local.json" in docker
+    assert "/app/devices.local.json" not in readme and "setfacl" not in docker
     assert "chmod 600 devices.local.json" in readme
 
 
@@ -630,3 +633,17 @@ def test_token_rejects_truncated_prefix(tmp_path, monkeypatch):
     path.write_bytes(maximum + b"\n\nextra")
     with pytest.raises(ValueError):
         cli.load_token()
+
+
+def test_stalled_network_does_not_starve_hardware(monkeypatch):
+    release = threading.Event()
+    monkeypatch.setattr(metrics, "_network_worker", metrics._Worker())
+    monkeypatch.setattr(metrics, "_network", lambda: release.wait(3))
+    monkeypatch.setattr(metrics, "_details", lambda: {"gpu": lambda: {"gpu_pct": 42.0}})
+    providers = metrics.Providers(lambda: 20, lambda: (1, 2), lambda: None, lambda: (1, 3))
+    try:
+        result = metrics.collect(providers, hardware=True)
+        assert result["gpu_pct"] == 42 and result["cpu_pct"] == 20
+        assert result["net_rx_bps"] is None
+    finally:
+        release.set()

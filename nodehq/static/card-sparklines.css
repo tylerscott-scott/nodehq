@@ -80,3 +80,12 @@
 @media (prefers-reduced-motion: reduce) {
   body .hw-card:has(.card-sparklines:not(:empty)) { transition: none; transform: none; }
 }
+
+:is(.theme-slate, .theme-dusk) .card-sparklines {
+  --spark-blue: var(--accent);
+  --spark-slate: var(--secondary);
+  color: var(--secondary);
+  background: var(--inset);
+  box-shadow: inset 0 0 0 1px var(--glass-border);
+}
+:is(.theme-slate, .theme-dusk) .card-spark b { color: var(--text); }

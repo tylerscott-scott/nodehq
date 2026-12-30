@@ -182,3 +182,31 @@
   #history-sheet button:active, .hw-live [data-history]:active { transform: scale(.96); }
   @keyframes history-enter { from { transform: translateY(12px); opacity: 0; } }
 }
+
+:is(.theme-slate, .theme-dusk) #history-sheet {
+  --ink: var(--text);
+  --muted: var(--secondary);
+  --blue: var(--accent);
+  color-scheme: dark;
+  background: var(--sheet-bg);
+  border-color: var(--divider);
+  box-shadow: 0 20px 64px #07162e66;
+}
+:is(.theme-slate, .theme-dusk) .hw-live [data-history] {
+  color: var(--accent);
+  background: var(--raised);
+  border-color: var(--divider);
+}
+:is(.theme-slate, .theme-dusk) .hw-live [data-history]:hover,
+:is(.theme-slate, .theme-dusk) #history-sheet button[aria-pressed="true"] {
+  background: #0057c2;
+  color: white;
+}
+:is(.theme-slate, .theme-dusk) #history-sheet :is(form button, button:hover, .history-tip) {
+  background: var(--raised);
+}
+:is(.theme-slate, .theme-dusk) #history-plots { background: var(--divider); }
+:is(.theme-slate, .theme-dusk) .history-guide { stroke: var(--divider); }
+:is(.theme-slate, .theme-dusk) :is(.history-period, .history-metric) { background: var(--inset); }
+:is(.theme-slate, .theme-dusk) #history-sheet .history-plot { color: var(--accent); }
+:is(.theme-slate, .theme-dusk) #history-sheet::backdrop { background: #07162ecc; }

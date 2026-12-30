@@ -116,7 +116,7 @@ async function verifyDeviceTimes(page, openDetails = false) {
 function themeColors(theme) {
   return theme === "glacier"
     ? {info: "rgb(0, 102, 214)", online: "rgb(16, 185, 129)", line: "rgb(0, 102, 214)", fill: "rgb(0, 122, 255)"}
-    : {info: "rgb(135, 205, 255)", online: "rgb(74, 222, 128)", line: "rgb(145, 223, 255)", fill: "rgb(145, 223, 255)"};
+    : {info: "rgb(135, 205, 255)", online: "rgb(16, 185, 129)", line: "rgb(145, 223, 255)", fill: "rgb(145, 223, 255)"};
 }
 
 async function verifyPalette(page, theme) {
@@ -145,7 +145,7 @@ async function verifyPalette(page, theme) {
     };
   });
   assert.deepEqual(actual, {
-    idle: theme === "glacier" ? "rgb(166, 90, 0)" : "rgb(251, 191, 36)",
+    idle: "rgb(245, 158, 11)",
     mode: colors.info, online: colors.online, spark: colors.line, line: colors.line,
     fill: colors.fill, send: "rgb(0, 87, 194)", transfers: [danger, danger],
   }, theme + " dashboard palette");
@@ -447,6 +447,7 @@ async function verifyCardSparklines(page) {
 }
 
 async function verifyDemo(BASE_URL) {
+  await verifyReleaseThemes(browser, BASE_URL);
   await verifyLocalHardware(browser, BASE_URL);
   await verifyJobControls(browser, BASE_URL, screenshot, assertNoHorizontalOverflow);
   // 1. Desktop 1440x900 @ 2x
@@ -517,7 +518,7 @@ async function verifyDemo(BASE_URL) {
       const style = getComputedStyle(el);
       return [style.outlineColor, style.outlineStyle, style.outlineWidth];
     });
-    assert.deepEqual(outline, ["rgb(0, 87, 194)", "solid", "3px"], theme);
+    assert.deepEqual(outline, [theme === "glacier" ? "rgb(0, 87, 194)" : "rgb(145, 223, 255)", "solid", "3px"], theme);
     await page.keyboard.press("Escape");
     if (theme !== "glacier") await verifyQR(page, theme);
     await screenshot(page, "desktop-metrics-" + theme + ".png");
@@ -884,7 +885,7 @@ async function verifyDemo(BASE_URL) {
     await mPage.waitForSelector("body.theme-" + theme);
     const colors = themeColors(theme);
     const light = theme === "glacier";
-    assert.equal(await idle.evaluate(el => getComputedStyle(el).fill), light ? "rgb(166, 90, 0)" : "rgb(251, 191, 36)");
+    assert.equal(await idle.evaluate(el => getComputedStyle(el).fill), "rgb(245, 158, 11)");
     assert.equal(await relay.evaluate(el => getComputedStyle(el).stroke), light ? "rgb(2, 132, 199)" : "rgb(125, 211, 252)");
     assert.equal(await online.evaluate(el => getComputedStyle(el).fill), colors.online);
     assert.deepEqual(await direct.evaluateAll(lines => lines.map(el => getComputedStyle(el).stroke)),
@@ -977,4 +978,92 @@ async function verifyHardwareHealth(page) {
   assert.ok(await peer.getByRole("meter", {name: "VRAM"}).isVisible());
   assert.ok(await page.locator(".hardware-health:visible").evaluateAll(
     nodes => nodes.every(node => node.scrollWidth <= node.clientWidth + 1)));
+}
+
+async function verifyReleaseThemes(browser, url) {
+  const page = await browser.newPage({viewport: {width: 1440, height: 900}, reducedMotion: "reduce"});
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  await page.addInitScript(() => { Object.hasOwn = undefined; });
+  const statuses = ["online", "offline", "idle", "degraded", "warning", "stalled"];
+  await page.route("**/api/settings/devices?*", async route => {
+    const data = await (await route.fetch()).json();
+    data.devices.forEach((row, i) => { row.status = statuses[i]; });
+    await route.fulfill({json: data});
+  });
+  await page.goto(url);
+  assert.equal(await page.locator("#clipboard-editor textarea").getAttribute("id"), "clip-edit-text");
+  const style = (selector, property = "backgroundColor") =>
+    page.evaluate(([sel, key]) => getComputedStyle(document.querySelector(sel))[key], [selector, property]);
+  await page.click('[data-device-id="workstation"] .hw-star');
+  await page.click('.view-switch-btn[data-view="live"]');
+  const cdp = await page.context().newCDPSession(page);
+  for (const theme of ["glacier", "slate", "dusk"]) {
+    const light = theme === "glacier";
+    const accent = light ? "rgb(0, 87, 194)" : "rgb(145, 223, 255)";
+    await page.waitForSelector("body.theme-" + theme);
+    await page.waitForFunction(color => getComputedStyle(document.querySelector(".hw-star.on")).color === color, accent);
+    assert.equal(await style(".tx-drop-icon", "stroke"), light ? "rgb(0, 122, 255)" : accent);
+    assert.ok(await page.locator("#clipboard-sheet").evaluate(el => getComputedStyle(el).getPropertyValue("--clip-accent").trim()));
+    assert.notEqual(await style(".pill-icon-accent"), "rgba(0, 0, 0, 0)");
+    for (const button of ["#term-demo-install-link", "#transfer-pick-btn", "#run-speedtest-btn"]) {
+      assert.equal(await style(button), light ? "rgb(0, 102, 214)" : "rgba(89, 178, 255, 0.24)", button);
+    }
+    await page.click("#settings-open-btn");
+    await page.waitForSelector(".stg-dot");
+    const dots = await page.locator(".stg-dot").evaluateAll(nodes => nodes.map(n => getComputedStyle(n).backgroundColor));
+    assert.equal(dots.filter(c => c === "rgb(245, 158, 11)").length, 4);
+    assert.ok(dots.includes("rgb(16, 185, 129)"));
+    await page.keyboard.press("Escape");
+    await page.click('[data-device-id="windows-pc"] [data-history]');
+    const slider = page.locator('.history-plot[role="slider"]').first();
+    await slider.press("Home");
+    assert.equal(await slider.getAttribute("aria-valuenow"), "0");
+    await page.keyboard.press("Escape");
+    if (!light) {
+      assert.equal(await style("#side-saved-usd", "color"), accent);
+      await page.click("#activity-open");
+      assert.ok(await page.isDisabled("#activity-test"));
+      assert.equal(await style("#activity-test"), "rgb(32, 62, 96)");
+      await page.keyboard.press("Escape");
+      for (const selector of ["#activity-open", "#activity-sheet", ".activity-body", "#history-sheet",
+        ".hw-live [data-history]", "#live-hardware .hardware-health", ".hw-card .hardware-health:not(:empty)",
+        ".card-sparklines", ".device-key-warning", "#updates-panel", "#stop-sheet", "#jobs-strip"]) {
+        assert.match(await style(selector), /^rgb\((15|20|32), /, theme + " " + selector);
+      }
+      assert.equal(await style(".spark-line", "stroke"), accent);
+    }
+    await page.click("#tab-btn-constellation");
+    await page.waitForFunction(line => {
+      const trace = document.querySelector("#constellation-links-list polyline");
+      return trace && getComputedStyle(trace).stroke === line;
+    }, themeColors(theme).line, {timeout: 3000});
+    assert.notEqual(await style("#constellation-links-list .badge-info"), "rgba(0, 0, 0, 0)");
+    if (!light) {
+      for (const features of [[], [{name: "prefers-reduced-transparency", value: "reduce"}]]) {
+        await cdp.send("Emulation.setEmulatedMedia", {features});
+        assert.equal(await style(".map-overlays"), "rgb(15, 32, 54)");
+        assert.equal(await style(".map-overlays input:not(:checked) + span", "color"), "rgb(255, 255, 255)");
+      }
+      await cdp.send("Emulation.setEmulatedMedia", {features: []});
+    }
+    await page.click("#tab-btn-connections");
+    await page.click("#theme-cycle-btn");
+  }
+  await cdp.detach();
+  await page.setViewportSize({width: 844, height: 390});
+  await page.waitForFunction(() => [".left-rail", "#tab-btn-services"].every(selector => {
+    const box = document.querySelector(selector).getBoundingClientRect();
+    return box.height >= 40 && box.top >= 0 && box.bottom <= innerHeight;
+  }), null, {timeout: 3000});
+  await page.click("#tab-btn-services");
+  assert.ok(await page.isVisible("#panel-services"));
+  await page.route("**/api/fleet?*", route => route.fulfill({json: {mode: "demo", devices: [], hardware: null}}));
+  for (const [width, height] of [[1440, 900], [390, 844]]) {
+    await page.setViewportSize({width, height});
+    await page.reload();
+    await page.locator("#fleet-grid .empty-state").filter({hasText: "No devices found"}).waitFor();
+  }
+  assert.deepEqual(errors, []);
+  await page.close();
 }
