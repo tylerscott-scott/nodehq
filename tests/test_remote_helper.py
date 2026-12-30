@@ -122,10 +122,11 @@ def test_demo_never_polls(monkeypatch, settings, paired, mode):
         send.assert_not_called()
 
 
-class _RequestDeadlines:
-    """Expire HTTP requests on demand while retaining real authorization and poll deadlines."""
+class _ControlledDeadlines:
+    """Drive one operation's deadlines while keeping real authorization and poll timeouts."""
 
-    def __init__(self):
+    def __init__(self, operation=remote.HelperStats._request):
+        self.operation = operation
         self.requests = []
         self.expired = 0
 
@@ -134,8 +135,11 @@ class _RequestDeadlines:
 
     def timeout(self, delay):
         caller = sys._getframe(1)
-        if caller.f_code is remote.HelperStats._request.__code__:
-            assert delay == remote.TIMEOUT and delay > 0
+        if caller.f_code is self.operation.__code__:
+            if self.operation is remote.HelperStats.attach:
+                assert delay == remote.ATTACH_TIMEOUT == 0.25
+            else:
+                assert delay == remote.TIMEOUT and delay > 0
             # After forced cancellation, queued and recovery requests use the real budget.
             deadline = asyncio.timeout(delay if self.expired else None)
             self.requests.append(deadline)
@@ -212,7 +216,7 @@ def test_preserve_previous_and_recover(client, paired, monkeypatch, failure):
 
     network(monkeypatch, send)
     # Exercise the production deadline setting without depending on runner speed.
-    deadlines = _RequestDeadlines()
+    deadlines = _ControlledDeadlines()
     monkeypatch.setattr(remote, "asyncio", deadlines)
     # Expire the poll throttle without changing asyncio's monotonic clock.
     clock = type("Clock", (), {"monotonic": lambda: 3 * len(calls), "time": time.time})
@@ -375,7 +379,7 @@ async def test_queued_helper_gets_full_timeout(monkeypatch, queued):
     config = _config(monkeypatch, keys)
     stats = remote.HelperStats()
     await stats.attach([{"id": key, "hostname": key} for key in keys])
-    deadlines = _RequestDeadlines()
+    deadlines = _ControlledDeadlines()
     monkeypatch.setattr(remote, "asyncio", deadlines)
     peak = active = 0
 
@@ -597,8 +601,59 @@ async def test_late_poll_discovery_cannot_restore_removed_peer(monkeypatch):
     assert await polling == {} and not writes
 
 
+@pytest.fixture
+def inventory_deadlines(monkeypatch):
+    # These two scenarios require confirmed inventory on specific requests.
+    # Control only the display timer. Keep the real file, worker, generation
+    # checks and independently bounded authorization and connection paths.
+    deadlines = _ControlledDeadlines(remote.HelperStats.attach)
+    monkeypatch.setattr(remote, "asyncio", deadlines)
+    yield deadlines
+    assert deadlines.requests and all(not timer.expired() for timer in deadlines.requests)
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("available", [True, False])
-def test_lan_inventory_retries_same_file_after_read_failure(client, monkeypatch, tmp_path, available):
+async def test_display_timeout_recovers_on_same_inventory(settings, tmp_path, monkeypatch, available):
+    """Exercise the real display deadline with the same loop across HTTP requests."""
+    path = tmp_path / "devices.local.json"
+    monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(path))
+    device = "peer" if available else "box"
+    host = "100.64.10.12" if available else "127.0.0.1"
+    pair = {"url": f"http://{host}:8841", "token": secrets.token_urlsafe(32)}
+    path.write_text(json.dumps({"lan_devices": [{"id": "box"}], "helpers": {device: pair}}))
+    monkeypatch.setattr("nodehq.services.fleet.read_status", network_status if available else lambda: None)
+    entered, release = asyncio.Event(), asyncio.Event()
+    display = remote.HelperStats._display_read
+    reads = []
+
+    async def held(self, snapshot):
+        reads.append(asyncio.current_task())
+        entered.set()
+        await release.wait()
+        return await display(self, snapshot)
+
+    monkeypatch.setattr(remote.HelperStats, "_display_read", held)
+    app = create_app(settings)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost",
+                           headers={"X-API-Token": settings.api_token}) as api:
+        try:
+            async with asyncio.timeout(3):
+                pending = (await api.get("/api/fleet")).json()
+            assert entered.is_set() and pending["helpers_pending"] and pending["helpers_unavailable"]
+            assert all("helper" not in d for d in pending["devices"])
+            assert len(reads) == 1 and not reads[0].done()
+        finally:
+            release.set()
+        await asyncio.wait_for(asyncio.shield(reads[0]), 2)
+        ready = (await api.get("/api/fleet")).json()
+        assert not ready.get("helpers_pending") and not ready.get("discovery_pending")
+        assert next(d for d in ready["devices"] if d["id"] == device)["helper"]["state"] == "pending"
+        assert len(reads) == 1
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_lan_inventory_retries_same_file_after_read_failure(client, monkeypatch, tmp_path, available, inventory_deadlines):
     from nodehq import devices
 
     path = tmp_path / "devices.local.json"
@@ -617,6 +672,7 @@ def test_lan_inventory_retries_same_file_after_read_failure(client, monkeypatch,
         box = next(d for d in recovered["devices"] if d["id"] == "box")
         assert box["helper"]["state"] == "pending"
     assert read.call_count == 2
+    assert len(inventory_deadlines.requests) == 2
 
 
 @pytest.mark.anyio
@@ -640,7 +696,7 @@ async def test_fallback_and_retained_device_share_one_pairing(monkeypatch, key):
     assert stable["helper"]["series"] == series
 
 
-def test_discovery_outage_preserves_only_unchanged_pairings(client, monkeypatch, tmp_path):
+def test_discovery_outage_preserves_only_unchanged_pairings(client, monkeypatch, tmp_path, inventory_deadlines):
     path = tmp_path / "devices.local.json"
     monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(path))
     pair = {"url": "http://100.64.10.12:8841", "token": secrets.token_urlsafe(32)}
@@ -649,7 +705,9 @@ def test_discovery_outage_preserves_only_unchanged_pairings(client, monkeypatch,
     monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: status)
     monkeypatch.setattr(remote.tailscale, "read_status", network_status)
     writes = network(monkeypatch)
-    client.get("/api/fleet")
+    initial = client.get("/api/fleet").json()
+    assert not initial.get("helpers_pending")
+    assert next(d for d in initial["devices"] if d["id"] == "peer")["helper"]["state"] == "pending"
     previous = client.get("/api/fleet/helpers").json()["peer"]
     assert previous["state"] == "live"
     previous.pop("fresh_ms")
