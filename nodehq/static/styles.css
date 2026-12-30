@@ -357,7 +357,15 @@ body.theme-slate .wallpaper-layer {
   font-size: 12.5px;
   font-weight: 500;
   color: var(--text-soft);
+  overflow-wrap: anywhere;
 }
+
+/* Filled circle for online, pause bars for idle and a square for offline. */
+:is(.hw-card, .hw-row) .dot-amber {
+  border-radius: 0;
+  clip-path: polygon(0 0, 36% 0, 36% 100%, 64% 100%, 64% 0, 100% 0, 100% 100%, 0 100%);
+}
+:is(.hw-card, .hw-row) .dot-gray { border-radius: 1px; }
 
 .hw-dots-btn {
   border: none;
@@ -961,7 +969,9 @@ body.theme-slate .wallpaper-layer {
   .hw-name { font-size: 14px; }
   .hw-spec { font-size: 10px; letter-spacing: -0.025em; }
   .hw-footer { display: none; }
-  .hw-status-pill span:last-child { display: none; }
+  .hw-card-top { flex-wrap: wrap; row-gap: 0; }
+  .hw-card-top .hw-top-actions { margin-inline-start: auto; }
+  .hw-status-detail { display: none; }
 
   /* Bottom Action Sheet on Mobile */
   .cmd-backdrop { align-items: flex-end; padding: 0; }

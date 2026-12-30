@@ -18,6 +18,9 @@ from nodehq.main import create_app
 
 @pytest.fixture(autouse=True)
 def isolate_host_adapters(monkeypatch, tmp_path):
+    for name in list(os.environ):
+        if name.startswith("NODEHQ_ALERT_"):
+            monkeypatch.delenv(name)
     monkeypatch.setenv("FILE_BROWSER_ROOT", str(tmp_path / "shared"))
     monkeypatch.setenv("NODEHQ_AUDIT_LOG", str(tmp_path / "audit.jsonl"))
 

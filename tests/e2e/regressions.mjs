@@ -377,6 +377,15 @@ export async function verifyReadOnly(browser, url) {
   assert.equal(await badge.textContent(), "Key expired");
   assert.equal(await page.textContent("#cmd-device-times .device-key-warning"), "Key expired — re-authenticate on device");
   await page.click("#cmd-close-btn");
+  await page.click("#activity-open");
+  await page.waitForSelector("#activity-list li");
+  assert.ok(await page.isDisabled("#activity-test"));
+  assert.ok(await page.isDisabled("#activity-notify"));
+  assert.equal(await page.locator("[data-ack]").count(), 0);
+  await page.selectOption("#activity-kind", "device");
+  await page.selectOption("#activity-device", "mini-pc");
+  assert.equal(await page.locator("#activity-list li").count(), 1);
+  await page.click("#activity-close");
   await page.click("#tab-btn-files");
   for (const id of ["quick-upload-btn", "nodehq-upload-btn", "clipboard-push-btn", "clipboard-pull-btn",
     "run-speedtest-btn", "side-speedtest-btn", "wol-device-btn", "clipboard-paste", "transfer-pick-btn"]) {
@@ -489,6 +498,20 @@ async function verifyTransfers(page, completed) {
   assert.equal(retried.id, failed.id);
   assert.ok(retried.response.ok());
   await retry.waitFor({state: "detached"});
+
+  // Publish a second copy, but hide the successful response from the uploader.
+  await page.route("**/api/transfers/*/complete?*", async route => {
+    const published = await route.fetch();
+    assert.ok(published.ok());
+    await route.fulfill({status: 400, json: {detail: "Confirmation unavailable"}});
+  }, {times: 1});
+  await page.setInputFiles("#transfer-file-input", file("sample.txt"));
+  await visibleText(page, "#transfer-live", "sample.txt failed");
+  const late = page.locator(".tx-row").filter({hasText: "Confirmation unavailable"});
+  await late.getByText("Cancel", {exact: true}).click();
+  await visibleText(page, "#transfer-live", "sample.txt completed");
+  await visibleText(page, '.tx-row[data-state="done"]', "Saved as sample (2).txt");
+  await page.locator(".file-row").getByText("sample (2).txt").waitFor();
   completed.add(verifyTransfers);
 }
 
@@ -715,12 +738,63 @@ async function verifyFleetRefresh(browser, url) {
   await page.close();
 }
 
+async function verifyDeepAlertFocus(page, width, screenshot) {
+  const events = Array.from({length: 50}, (_, index) => ({
+    id: "fixture-" + index, time: 1700000000 - index, device_id: "lab",
+    kind: "alert", message: "Disk nearly full", acked: false,
+  }));
+  const routes = /\/api\/(alerts|timeline)(\/|\?|$)/;
+  const respond = route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("/ack")) {
+      const event = events.find(item => item.id === path.split("/")[3]);
+      event.acked = true;
+      return route.fulfill({json: {alert: event}});
+    }
+    return route.fulfill({json: path.endsWith("/alerts")
+      ? {mode: "live", config: {}, alerts: events} : {mode: "live", events}});
+  };
+  await page.route(routes, respond);
+  try {
+    await page.click("#activity-open");
+    await page.selectOption("#activity-kind", "unread");
+    const button = index => page.locator('[data-ack="fixture-' + index + '"]');
+    for (const [current, next] of [[38, 39], [49, 48]]) {
+      await button(current).focus();
+      await page.keyboard.press("Enter");
+      await page.waitForSelector('[data-ack="fixture-' + next + '"]:focus');
+      assert.ok(await button(next).evaluate(el => {
+        const viewport = el.closest(".activity-body").getBoundingClientRect();
+        const rect = el.getBoundingClientRect();
+        return rect.top >= viewport.top && rect.bottom <= viewport.bottom;
+      }), "Focused acknowledgement must remain visible");
+    }
+    await screenshot(page, "activity-scrolled-" + width + ".png");
+    await page.keyboard.press("Escape");
+    await page.waitForSelector("#activity-open:focus");
+  } finally {
+    await page.unroute(routes, respond);
+  }
+}
+
 export async function verifyLive(browser, url, screenshot, checkWidth) {
   const completed = new Set();
   const setup = await fetch(url);
   assert.ok(setup.ok && (await setup.text()).includes("serve --bg --https=" + new URL(url).port));
   for (const days of [7, 0]) await verifyLiveKeyWindow(browser, url, days, screenshot, checkWidth);
   await verifyFleetRefresh(browser, url);
+  const preview = await browser.newPage({extraHTTPHeaders: {"Tailscale-User-Login": "operator@example.test"}});
+  for (const query of ["demo=true", "demo=0&demo=1", "demo=1&demo=0"]) {
+    const activity = endpoint => preview.waitForResponse(res => new URL(res.url()).pathname === "/api/" + endpoint);
+    const [alerts] = await Promise.all([activity("alerts"), preview.goto(url + "/?" + query)]);
+    const [timeline] = await Promise.all([activity("timeline"), preview.click("#activity-open")]);
+    for (const response of [alerts, timeline]) {
+      assert.deepEqual(new URL(response.url()).searchParams.getAll("demo"), ["1"], query);
+      assert.equal((await response.json()).mode, "demo", query);
+    }
+    assert.ok(await preview.isDisabled("#activity-test"));
+  }
+  await preview.close();
   for (const width of [1440, 390]) {
     const mobile = width === 390;
     const page = await browser.newPage({
@@ -742,6 +816,22 @@ export async function verifyLive(browser, url, screenshot, checkWidth) {
       errors.push(response.status() + " " + path);
     });
     const tab = name => page.click(mobile ? '.mobile-bottom-nav [data-tab="' + name + '"]' : "#tab-btn-" + name);
+    // Exercise opt-in and delivery without displaying a real system notification.
+    await page.addInitScript(() => {
+      window.alertProof = { prompts: 0, messages: [] };
+      Object.defineProperty(window, "Notification", {value: {
+        permission: "default",
+        async requestPermission() {
+          window.alertProof.prompts++;
+          return this.permission = "granted";
+        },
+      }});
+      Object.defineProperty(navigator, "serviceWorker", {value: {
+        async register() {
+          return { active: true, showNotification: (_, options) => window.alertProof.messages.push(options.body) };
+        },
+      }});
+    });
     const [meta] = await Promise.all([
       page.waitForResponse(res => new URL(res.url()).pathname === "/api/meta"),
       page.goto(url),
@@ -767,6 +857,28 @@ export async function verifyLive(browser, url, screenshot, checkWidth) {
     assert.equal((await refresh.json()).mode, "live");
     await page.waitForFunction(el => !el.isConnected, card);
     assert.ok(await page.locator("#refresh-btn:focus").count(), "Refresh stole focus back to the linked device");
+    await page.click("#activity-open");
+    assert.equal(await page.evaluate(() => window.alertProof.prompts), 0);
+    assert.ok(!await page.isChecked("#activity-notify"));
+    await page.check("#activity-notify");
+    await page.click("#activity-test");
+    await visibleText(page, "#activity-result", "Test alert added to the local feed.");
+    await page.waitForFunction(() => window.alertProof.messages.length > 0);
+    assert.deepEqual(await page.evaluate(() => window.alertProof), { prompts: 1, messages: ["NodeHQ test alert"] });
+    await page.selectOption("#activity-kind", "unread");
+    const testRow = page.locator("#activity-list li").filter({hasText: "NodeHQ test alert"});
+    await testRow.getByRole("button").waitFor();
+    assert.ok(await page.isVisible("#activity-badge"));
+    assert.ok(await page.locator("#activity-sheet").evaluate(el =>
+      el.matches(":modal") && el.scrollWidth <= el.clientWidth &&
+      el.querySelector(".activity-body").scrollWidth <= el.clientWidth));
+    await checkWidth(page, "activity " + width);
+    await screenshot(page, "activity-" + width + ".png");
+    await testRow.getByRole("button").click();
+    await testRow.waitFor({state: "detached"});
+    await page.keyboard.press("Escape");
+    await page.waitForSelector("#activity-open:focus");
+    await verifyDeepAlertFocus(page, width, screenshot);
     await tab("files");
     if (!mobile) {
       await verifyClipboard(page, completed);

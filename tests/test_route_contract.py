@@ -16,6 +16,8 @@ CONTENT = b"contract"
 # Request arguments for each method and route template. Uploads run in order to
 # exercise the actual ID issued by init, including checksum and publication.
 MUTATING_ROUTES = {
+    ("POST", "/api/alerts/test"): {},
+    ("POST", "/api/alerts/{id}/ack"): {},
     ("POST", "/api/fleet/wol"): {"json": {"device_id": "windows-pc"}},
     ("POST", "/api/local-ai/switch"): {"json": {"model_id": "demo-model-b"}},
     ("POST", "/api/local-ai/speedtest"): {},
@@ -105,7 +107,7 @@ def test_mutation_boundaries(settings, mode, monkeypatch):
     with TestClient(app, base_url="http://localhost", headers=headers, client=("127.0.0.1", 1234)) as client:
         for (method, template), request in MUTATING_ROUTES.items():
             path = template.replace("{session_name:nodehq_session}", "contract").format(
-                service_id="local-ai", clip_id="missing-clip", transfer_id="a" * 32, index=0)
+                service_id="local-ai", clip_id="missing-clip", transfer_id="a" * 32, index=0, id="missing-alert", device_id="contract")
             if method == "WS":
                 check_socket(client, mode, path, request)
                 continue
@@ -124,6 +126,8 @@ def test_mutation_boundaries(settings, mode, monkeypatch):
                 assert response.status_code == 403 and body["detail"] == "Terminal keys require live tmux"
             elif template in {
                 "/api/terminal/sessions/{session_name:nodehq_session}/stop",
+                "/api/alerts/test",
+                "/api/alerts/{id}/ack",
                 "/api/clipboard/{clip_id}",
                 "/api/clipboard/{clip_id}/pin",
                 "/api/clipboard/{clip_id}/unpin",

@@ -400,6 +400,16 @@ async function verifyDemo(BASE_URL) {
     if (theme === "dusk") {
       assert.match(await wallpaper.evaluate(el => getComputedStyle(el).backgroundBlendMode), /luminosity/);
     }
+    await page.click("#activity-open");
+    await page.waitForSelector("#activity-close:focus");
+    await page.keyboard.press("Tab");
+    await page.waitForSelector("#activity-sheet :focus-visible");
+    const outline = await page.locator("#activity-sheet :focus-visible").evaluate(el => {
+      const style = getComputedStyle(el);
+      return [style.outlineColor, style.outlineStyle, style.outlineWidth];
+    });
+    assert.deepEqual(outline, ["rgb(0, 87, 194)", "solid", "3px"], theme);
+    await page.keyboard.press("Escape");
     if (theme !== "glacier") await verifyQR(page, theme);
     await screenshot(page, "desktop-metrics-" + theme + ".png");
     await page.click("#theme-cycle-btn");
@@ -705,6 +715,15 @@ async function verifyDemo(BASE_URL) {
   await mPage.unroute("**/api/meta");
   await mPage.goto(`${BASE_URL}/`, { waitUntil: "networkidle" });
   await mPage.waitForFunction(() => document.querySelectorAll(".hw-card").length === 6);
+  await mPage.click("#other-nodes-toggle");
+  const status = id => mPage.locator('[data-device-id="' + id + '"] .hw-status-pill');
+  await status("ipad").waitFor({state: "visible"});
+  assert.equal(await status("workstation").innerText(), "Online");
+  assert.equal(await status("ipad").innerText(), "Idle");
+  const shape = id => status(id).locator(".status-dot").evaluate(el => getComputedStyle(el).clipPath);
+  assert.notEqual(await shape("workstation"), await shape("ipad"));
+  await mPage.click("#other-nodes-toggle");
+  await mPage.evaluate(() => window.scrollTo(0, 0));
   await assertNoHorizontalOverflow(mPage, "connections-390x844");
   await verifyCardSparklines(mPage);
   await screenshot(mPage, "v2-connections-home-390x844.png");

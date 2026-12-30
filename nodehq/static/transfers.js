@@ -345,8 +345,10 @@ export function initTransfers({ state, apiUrl, onDelivered }) {
     it.state = "cancelled";
     it.controller?.abort();
     if (it.id && !readOnly()) {
-      try { await call("/api/transfers/" + encodeURIComponent(it.id), { method: "DELETE" }); }
-      catch (error) {
+      try {
+        const result = await call("/api/transfers/" + encodeURIComponent(it.id), { method: "DELETE" });
+        if (result.done) { finish(it, result.path); return; }
+      } catch (error) {
         if (!(error instanceof HttpError && error.status === 404)) {
           // Keep the row so the error stays visible and Cancel can be retried.
           it.state = previous === "cancelled" ? "failed" : previous;

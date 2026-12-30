@@ -71,18 +71,24 @@ class TokenUsageStore:
                 )
             self._conn.commit()
 
+    def _prune_demo(self, now: float) -> None:
+        self._conn.execute(
+            "DELETE FROM token_events WHERE mode = 'demo' AND ts < ?", (now - WINDOW_24H_SECONDS,),
+        )
+
     def record_delta(self, mode: str, prompt_delta: int, gen_delta: int, ts: float | None = None) -> None:
         p = max(0, int(prompt_delta))
         g = max(0, int(gen_delta))
         if p == 0 and g == 0:
             return
         now = ts if ts is not None else time.time()
-        with self._lock:
+        with self._lock, self._conn:
+            if mode == "demo":
+                self._prune_demo(now)
             self._conn.execute(
                 "INSERT INTO token_events (mode, ts, prompt_delta, gen_delta) VALUES (?, ?, ?, ?)",
                 (mode, now, p, g),
             )
-            self._conn.commit()
 
     def record_benchmark(
         self, mode: str, prompt: int, generated: int, ts: float, cumulative_source: str | None,
@@ -91,6 +97,8 @@ class TokenUsageStore:
         if prompt <= 0 and generated <= 0:
             return
         with self._lock, self._conn:
+            if mode == "demo":
+                self._prune_demo(ts)
             self._conn.execute(
                 """
                 INSERT INTO token_events (mode, ts, prompt_delta, gen_delta)
@@ -114,6 +122,8 @@ class TokenUsageStore:
         with self._lock, self._conn:
             # Make the read/update/event atomic across workers as well as threads.
             self._conn.execute("BEGIN IMMEDIATE")
+            if mode == "demo":
+                self._prune_demo(now)
             for counter, value in (("prompt", prompt_total), ("gen", gen_total)):
                 if value is None or value < 0:
                     continue
