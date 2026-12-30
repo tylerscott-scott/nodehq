@@ -646,7 +646,12 @@ async def test_display_timeout_recovers_on_same_inventory(settings, tmp_path, mo
         finally:
             release.set()
         await asyncio.wait_for(asyncio.shield(reads[0]), 2)
+        # Reusing the finished read starts a separate generation check. Its
+        # worker can also outlast the display budget, even with a warm cache.
+        recovery = _ControlledDeadlines(remote.HelperStats.attach)
+        monkeypatch.setattr(remote, "asyncio", recovery)
         ready = (await api.get("/api/fleet")).json()
+        assert len(recovery.requests) == 1 and not recovery.requests[0].expired()
         assert not ready.get("helpers_pending") and not ready.get("discovery_pending")
         assert next(d for d in ready["devices"] if d["id"] == device)["helper"]["state"] == "pending"
         assert len(reads) == 1
