@@ -591,3 +591,14 @@ def test_demo_routes_share_hardware_sample(client, monkeypatch):
         assert card["ram_used_gb"] == host["unified_mem_used_gb"] == ai["history"][-1]["mem_used_gb"]
         samples.append(host["cpu_load_pct"])
     assert samples[0] != samples[1]
+
+
+def test_demo_uptime_follows_hardware_sample_clock(monkeypatch):
+    from nodehq.services import updates
+
+    tick = (updates._DEMO_START + 10) // 2 * 2
+    # Requests can cross a wall-clock second while projecting the same sample.
+    monkeypatch.setattr(updates, "time", SimpleNamespace(time=Mock(side_effect=[tick, tick + 1, tick + 2])))
+    first = telemetry.demo_hardware(tick)["updates"]
+    assert telemetry.demo_hardware(tick + 1.99)["updates"] == first
+    assert telemetry.demo_hardware(tick + 2)["updates"]["uptime_seconds"] == first["uptime_seconds"] + 2

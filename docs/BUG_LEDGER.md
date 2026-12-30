@@ -6,7 +6,7 @@ See [Contributing](../CONTRIBUTING.md#pull-requests) for the entry format.
 
 ## Lessons learned
 
-- **Combining features.** Exercise an older helper client, repeated hardware generations, replacement devices, revoked access and stopped sessions together. Preserve the timestamp and owner of each observation.
+- **Combining features.** Exercise an older helper client, repeated hardware generations, replacement devices, revoked access and stopped sessions together. Preserve the timestamp and owner of each observation. Check that derived readings agree across a wall-clock boundary within one sample.
 - **Status and layout.** Check computed colors in all themes and measure the visible chart, captions, map and navigation together. A valid SVG viewBox alone cannot prove a phone user can see the last device.
 
 - **Test isolation.** Never replace `os.environ` wholesale. Use `monkeypatch` to restore individual variables, including ones a parser adds. Work in `tmp_path` and stub inventory discovery. In #14, clearing the environment dropped `FILE_BROWSER_ROOT` and created `data/shared` in the checkout.
@@ -273,6 +273,7 @@ Reviewers must check whether the cited assertions would catch the reported failu
 | BUG-218 | 2026-12-29 | A simulated helper card hid the SMART warning and VRAM. | The demo path bypassed hardware rendering along with live polling. | #35 | `tests/e2e/verify.mjs::verifyHardwareHealth` |
 | BUG-219 | 2026-12-29 | A slow map request could be superseded by periodic polling or restore data after denial. | Explicit refresh and periodic polling used different cancellation rules. Skip busy polls and invalidate pending replies when access is lost. | #35 | `tests/e2e/regressions.mjs::verifyMapOverlayHardening` |
 | BUG-220 | 2026-12-29 | Quick actions and the settings list were difficult to navigate by keyboard. | A listbox contained ordinary buttons and scroll regions lacked a focus target. Use a labeled group and focusable regions. | #35 | `tests/test_assets_and_routes.py::test_keyboard_access_to_scroll_regions` |
+| BUG-221 | 2026-12-29 | Demo routes disagreed on uptime within one hardware sample. | Update tracking read the clock again instead of using the shared two-second sample timestamp. | #35 | `tests/test_hardware_health_and_apple_silicon.py::test_demo_uptime_follows_hardware_sample_clock` |
 
 ## Open bugs
 

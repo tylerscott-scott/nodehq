@@ -70,15 +70,16 @@ _DEMO = {
 _DEMO_START = int(time.time())
 
 
-def demo_updates(device_id: str) -> dict[str, Any]:
+def demo_updates(device_id: str, *, sampled_at: int | None = None) -> dict[str, Any]:
     name, version, pending, client, flag, running, days, age = _DEMO[device_id]
     boot = _DEMO_START - age if age is not None else None
+    now = int(time.time()) if sampled_at is None else sampled_at
     return {
         "os": {"name": name, "version": version, "pending_updates": pending},
         "tailscale": {"version": client, "update_available": flag},
         "containers": {"running": running, "oldest_image_age_days": days} if running is not None else None,
         "boot_time": datetime.fromtimestamp(boot, timezone.utc).isoformat() if boot else None,
-        "uptime_seconds": max(0, int(time.time()) - boot) if boot else None,
+        "uptime_seconds": max(0, now - boot) if boot else None,
         "reboot_required": True if device_id == "mini-pc" else None,
     }
 

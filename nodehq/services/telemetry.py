@@ -132,7 +132,8 @@ def demo_hardware(now: float | None = None) -> dict[str, Any]:
     gpu = round(78.0 + 7.5 * wave, 1)
     used = round(16.0 + 1.1 * math.cos(tick / 11.0), 1)
     return {
-        **empty_health(), "source": "demo", "updates": demo_updates("workstation"), "host": "Mac Studio · macOS",
+        **empty_health(), "source": "demo", "updates": demo_updates("workstation", sampled_at=tick),
+        "host": "Mac Studio · macOS",
         "chip": "Apple M2 Max", "gpu_memory_type": "unified",
         "unified_mem_used_gb": used, "unified_mem_total_gb": 32.0,
         "unified_mem_pct": round(100 * used / 32, 1),
