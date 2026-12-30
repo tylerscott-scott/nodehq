@@ -43,7 +43,7 @@ def mobile_browser() -> Iterator[BrowserRun]:
 
     # Share the Chrome process, never its page context or a server. The child
     # acknowledges each viewport only after all assertions and context close.
-    deadline = monotonic() + 180
+    deadline = monotonic() + 300
     with Popen([*command, "--batch"], cwd=ROOT, stdin=PIPE, stdout=PIPE, text=True) as child:
         assert child.stdin and child.stdout
         commands, replies = child.stdin, child.stdout
@@ -168,12 +168,12 @@ def test_viewports_share_remaining_time(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setattr(shutil, "which", lambda _: "node")
     fixture = mobile_browser.__wrapped__()
     run = next(fixture)
-    for now, width in zip((10, 40, 120, 189), (390, 375, 768, 320)):
+    for now, width in zip((10, 40, 120, 309), (390, 375, 768, 320)):
         clock.return_value = now
         child.stdout.readline.return_value = f"passed 1234 {width} 800\n"
         run(1234, width, 800)
-    assert reader.join.call_args_list == [call(timeout=t) for t in (180, 150, 70, 1)]
-    clock.return_value = 190
+    assert reader.join.call_args_list == [call(timeout=t) for t in (300, 270, 190, 1)]
+    clock.return_value = 310
     with pytest.raises(pytest.fail.Exception, match="budget exhausted"):
         run(1234, 320, 800)
     with pytest.raises(StopIteration):

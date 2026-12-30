@@ -87,3 +87,59 @@ test("screenRateLimitRetainsFrameAndStopsWhenLeaving",async function screenRateL
   assert.equal(f.img.src,"");
   assert.equal(f.card.classList.contains("hidden"),false);
 });
+
+test("screenSlowFetchDelaysFollowup",async function screenSlowFetchDelaysFollowup(){
+  const app=readFileSync("nodehq/static/app.js","utf8");
+  const start=app.indexOf("// The live server allows one capture per second.");
+  const end=app.indexOf("async function fetchScreen() {");
+  assert.ok(start>=0 && end>start);
+  let now=0, seq=0, resolveFetch=null;
+  const timers=new Map(), requests=[];
+  function element(){
+    const classes=new Set();
+    return {dataset:{},src:"",
+      classList:{add:c=>classes.add(c),remove:c=>classes.delete(c),contains:c=>classes.has(c)},
+      removeAttribute(){this.src="";},getAttribute(){return this.src||null;}};
+  }
+  const img=element(),card=element();
+  card.classList.add("hidden");
+  const state={screenEnabled:true,fetchingScreen:false,demo:false,activeTab:"screen"};
+  const context={
+    state,Date,performance:{now:()=>now},
+    qs:id=>id==="screen-snapshot-img"?img:card,
+    URL:{createObjectURL:()=> "blob:frame-"+(++seq),revokeObjectURL(){}},
+    setTimeout:(fn,ms)=>{const id=++seq;timers.set(id,{fn,at:now+ms});return id;},
+    clearTimeout:id=>timers.delete(id),
+    apiFetch:()=>{
+      requests.push(now);
+      if(requests.length===1)return new Promise(r=>{resolveFetch=r;});
+      return Promise.resolve({ok:true,status:200,headers:{get:()=> "image/png"},blob:async()=>({})});
+    },
+  };
+  runInNewContext(app.slice(start,end),context);
+  const flush=()=>new Promise(resolve=>setImmediate(resolve));
+  const first=context.refreshScreenFrame();
+  await flush();
+  assert.equal(requests.length,1);
+  now=500;
+  await context.refreshScreenFrame();
+  resolveFetch({ok:true,status:200,headers:{get:()=> "image/png"},blob:async()=>({})});
+  await first;
+  await flush();
+  // 800ms after response completion (t=1300) is still within the 1s server limit; must wait for >=1200ms after response.
+  const target1=1300;
+  while(true){
+    const next=[...timers.entries()].filter(([,t])=>t.at<=target1).sort((a,b)=>a[1].at-b[1].at)[0];
+    if(!next)break;
+    timers.delete(next[0]);now=next[1].at;next[1].fn();await flush();
+  }
+  assert.equal(requests.length,1);
+  const target2=1700;
+  while(true){
+    const next=[...timers.entries()].filter(([,t])=>t.at<=target2).sort((a,b)=>a[1].at-b[1].at)[0];
+    if(!next)break;
+    timers.delete(next[0]);now=next[1].at;next[1].fn();await flush();
+  }
+  assert.equal(requests.length,2);
+  assert.ok(requests[1]-500>=1200);
+});

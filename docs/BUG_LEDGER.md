@@ -49,6 +49,7 @@ See [Contributing](../CONTRIBUTING.md#pull-requests) for the entry format.
 - Run one shared set of live scenarios on both navigation layouts.
 - Suppressing an outdated notification must not discard the result of a completed action.
 - Keep status colors independent of accent colors: green for online, gray for offline, amber for idle or degraded, and blue only for accents.
+- Test phone landscape viewports (such as 844×390) with horizontal safe-area insets and short-height modals, because width-only mobile breakpoints miss landscape phones and can clip rails, touch targets, and dialogs.
 
 ## Fixed bugs
 
@@ -283,6 +284,9 @@ Reviewers must check whether the cited assertions would catch the reported failu
 | BUG-225 | 2026-12-29 | Desktop terminal test sometimes read the working directory before the session attached. | The socket connects before the server sends session details. Wait for the attached terminal mode and keep the exact directory assertion. Covered in tests/e2e/mobile.mjs by `verifyDesktop`. | #19 | `tests/test_mobile_e2e.py::test_mobile_live` |
 | BUG-226 | 2026-12-29 | Degraded map devices were gray while their device cards were amber. | The map and cards classified degraded devices differently. Use amber for idle, degraded and stalled devices in both views, and remove unused amber variables that held blue values. Covered in tests/e2e/mobile.mjs by `checkStatusColors`. | #19 | `tests/test_mobile_e2e.py::test_mobile_live` |
 | BUG-227 | 2026-12-29 | The dense map test sometimes checked the previous map on tablets and small phones. | It waited for a node ID that already existed in the preceding test's cached map. Wait for the exact node count and labels of the new map. | #19 | `tests/test_mobile_e2e.py::test_mobile_live` |
+| BUG-228 | 2026-12-29 | In phone landscape (844×390), the desktop left rail clipped off the bottom of the screen, horizontal iPhone notch and home-bar safe-area insets were missing, and touch targets dropped below 44 px. | The mobile shell, safe-area inset padding, bottom navigation, and 44 px target rules matched only `max-width: 768px`, excluding landscape phones wider than 768 px. Extend the mobile shell rules to `(max-width: 960px) and (max-height: 500px)` with a compact single-row 8-tab bottom nav and full safe-area padding while leaving desktop unchanged. | #19 | `tests/e2e/regressions.mjs::verifyMobileLandscape` |
+| BUG-229 | 2026-12-29 | On short landscape screens (844×390), the QR share modal clipped its heading and QR code, and the clipboard editor dialog lacked scroll and safe-area bounds. | `.qr-sheet:modal` kept a 232 px QR tile and large vertical margins on 390 px tall viewports, while `#clipboard-editor` omitted `max-height`, `overflow: auto`, `overscroll-behavior: contain`, and safe-area margins. Bound both dialogs inside viewport safe areas with scroll containment and compact QR spacing below 500 px height. | #19 | `tests/e2e/regressions.mjs::verifyMobileModals` |
+| BUG-230 | 2026-12-29 | A coalesced live Screen capture follow-up could hit HTTP 429 when the preceding snapshot request stayed in flight for more than 200 ms. | `lastScreenRequest` was recorded only before `apiFetch` started, so a delayed request could schedule its follow-up less than one second after the server completed the first capture. Stamp `lastScreenRequest` again when the response resolves. | #19 | `tests/screen-refresh.test.mjs::screenSlowFetchDelaysFollowup` |
 
 ## Open bugs
 

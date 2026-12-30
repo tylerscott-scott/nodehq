@@ -1258,3 +1258,153 @@ export async function verifyConstellationLayout(page, label) {
   }, label);
   assert.deepEqual(issues, [], issues.join("; "));
 }
+
+export async function verifyMobileLandscape(browser, BASE_URL) {
+  const configs = [
+    { name: "844x390", width: 844, height: 390, insets: { top: 0, bottom: 21, left: 59, right: 59 } },
+    { name: "430x932", width: 430, height: 932, insets: { top: 59, bottom: 34, left: 0, right: 0 } },
+  ];
+  for (const cfg of configs) {
+    const ctx = await browser.newContext({
+      viewport: { width: cfg.width, height: cfg.height },
+      deviceScaleFactor: 2,
+      hasTouch: true,
+      isMobile: true,
+      permissions: ["clipboard-read", "clipboard-write"],
+    });
+    const page = await ctx.newPage();
+    const cdp = await ctx.newCDPSession(page);
+    await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets: cfg.insets });
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(String(e)));
+    page.on("console", (m) => { if (m.type() === "error") errors.push(m.text()); });
+
+    await page.goto(`${BASE_URL}/`, { waitUntil: "networkidle" });
+    await page.waitForSelector(".hw-card");
+    for (const tab of ["connections", "local-ai", "constellation", "terminal", "files", "screen", "services"]) {
+      await page.click(`.mobile-bottom-nav [data-tab="${tab}"]`);
+      await page.waitForSelector(`#panel-${tab}.active`);
+      if (tab === "constellation") await verifyConstellationLayout(page, `demo-${cfg.name}`);
+      await assertNoHorizontalOverflow(page, `${tab}-${cfg.name}`);
+      const issues = await page.evaluate(({ insets, tab }) => {
+        const out = [];
+        const vw = window.innerWidth, vh = window.innerHeight;
+        const rail = document.querySelector(".left-rail");
+        if (rail && getComputedStyle(rail).display !== "none") out.push("left-rail visible in mobile shell");
+        const nav = document.querySelector(".mobile-bottom-nav");
+        const nb = nav.getBoundingClientRect();
+        if (nb.height <= 0) out.push("mobile-bottom-nav hidden");
+        if (insets.bottom && nb.bottom > vh - insets.bottom + 1) out.push("bottom-nav enters home bar");
+        if (insets.left && nb.left < insets.left - 1) out.push("bottom-nav enters left notch");
+        if (insets.right && nb.right > vw - insets.right + 1) out.push("bottom-nav enters right notch");
+        const brand = document.querySelector(".topbar .brand-logo").getBoundingClientRect();
+        const right = document.querySelector(".topbar-right").getBoundingClientRect();
+        if (insets.top && brand.top < insets.top - 1) out.push("topbar enters top notch");
+        if (insets.left && brand.left < insets.left - 1) out.push("topbar enters left notch");
+        if (insets.right && right.right > vw - insets.right + 1) out.push("topbar enters right notch");
+        const body = document.querySelector(".deck-body");
+        const panel = document.querySelector(`#panel-${tab}.active`);
+        const prev = body.scrollTop;
+        body.scrollTop = body.scrollHeight;
+        if (panel.getBoundingClientRect().bottom > Math.min(body.getBoundingClientRect().bottom, nb.top) + 2) {
+          out.push(`${tab} covered by bottom nav`);
+        }
+        body.scrollTop = prev;
+        for (const el of document.querySelectorAll('button, a[href], select, textarea, input:not([type="checkbox"]):not([type="radio"]):not(.tx-file-input), [role="button"]')) {
+          if (!el.getClientRects().length || !el.checkVisibility?.({ opacityProperty: true, visibilityProperty: true })) continue;
+          const dlg = el.closest("dialog");
+          if (dlg && !dlg.open) continue;
+          const r = el.classList.contains("const-node") ? el.querySelector(".const-hit")?.getBoundingClientRect() : el.getBoundingClientRect();
+          if (!r || r.width < 43.5 || r.height < 43.5) {
+            out.push(`tap target <44px: ${el.id || el.className} (${r?.width?.toFixed(0)}x${r?.height?.toFixed(0)})`);
+          }
+        }
+        return out;
+      }, { insets: cfg.insets, tab });
+      assert.deepEqual(issues, [], `${cfg.name} ${tab}: ${issues.join("; ")}`);
+    }
+    assert.deepEqual(errors, [], `${cfg.name} console/page errors: ${errors.join("; ")}`);
+    await ctx.close();
+  }
+  console.log("Mobile landscape 844x390 and portrait 430x932 checks passed.");
+}
+
+export async function verifyMobileModals(browser, BASE_URL) {
+  const ctx = await browser.newContext({
+    viewport: { width: 844, height: 390 },
+    deviceScaleFactor: 2,
+    hasTouch: true,
+    isMobile: true,
+    permissions: ["clipboard-read", "clipboard-write"],
+  });
+  const page = await ctx.newPage();
+  const cdp = await ctx.newCDPSession(page);
+  const insets = { top: 0, bottom: 21, left: 59, right: 59 };
+  await cdp.send("Emulation.setSafeAreaInsetsOverride", { insets });
+  await page.goto(`${BASE_URL}/`, { waitUntil: "networkidle" });
+  await page.waitForSelector(".hw-card");
+
+  // 1. QR share modal fits inside 844x390 without clipping its heading or QR code and closes cleanly.
+  await page.locator("#fleet-grid .hw-qr").first().click();
+  const qr = page.locator(".qr-sheet:modal");
+  await qr.waitFor();
+  await qr.evaluate((el) => Promise.all(el.getAnimations().map((a) => a.finished)));
+  const qrCheck = await qr.evaluate((el, insets) => {
+    const r = el.getBoundingClientRect();
+    const h = el.querySelector("h1").getBoundingClientRect();
+    const tile = el.querySelector(".qr-tile").getBoundingClientRect();
+    const btn = el.querySelector(".qr-copy").getBoundingClientRect();
+    return {
+      fitsX: r.left >= insets.left - 1 && r.right <= window.innerWidth - insets.right + 1,
+      fitsY: r.top >= 0 && r.bottom <= window.innerHeight + 1,
+      headingVisible: h.top >= r.top - 1 && h.top >= 0,
+      tileVisible: tile.top >= r.top - 1 && tile.bottom <= r.bottom + 1,
+      btnVisible: btn.bottom <= r.bottom + 1 && btn.height >= 44,
+    };
+  }, insets);
+  assert.deepEqual(qrCheck, { fitsX: true, fitsY: true, headingVisible: true, tileVisible: true, btnVisible: true });
+  await qr.getByRole("button", { name: "Close" }).click();
+  await qr.waitFor({ state: "hidden" });
+
+  // 2. Quick Actions sheet scrolls inside safe-area bounds and closes cleanly.
+  await page.click("#mob-bottom-search-btn");
+  const cmd = page.locator("#cmd-modal:modal");
+  await cmd.waitFor();
+  const cmdCheck = await cmd.evaluate((dlg, insets) => {
+    const sheet = dlg.querySelector(".cmd-sheet");
+    const list = dlg.querySelector("#cmd-list");
+    const sr = sheet.getBoundingClientRect();
+    return {
+      fitsX: sr.left >= insets.left - 1 && sr.right <= window.innerWidth - insets.right + 1,
+      fitsY: sr.top >= 0 && sr.bottom <= window.innerHeight + 1,
+      scrollable: list.scrollHeight > list.clientHeight && ["auto", "scroll"].includes(getComputedStyle(list).overflowY),
+    };
+  }, insets);
+  assert.deepEqual(cmdCheck, { fitsX: true, fitsY: true, scrollable: true });
+  await page.click("#cmd-close-btn");
+  await cmd.waitFor({ state: "hidden" });
+
+  // 3. Clipboard editor modal has viewport scroll bounds and closes cleanly.
+  await page.click('.mobile-bottom-nav [data-tab="files"]');
+  await page.waitForSelector("#panel-files.active");
+  await page.evaluate(() => document.getElementById("clipboard-editor").showModal());
+  const editor = page.locator("#clipboard-editor:modal");
+  await editor.waitFor();
+  const edCheck = await editor.evaluate((el, insets) => {
+    const r = el.getBoundingClientRect();
+    const cs = getComputedStyle(el);
+    return {
+      fitsX: r.left >= insets.left - 1 && r.right <= window.innerWidth - insets.right + 1,
+      fitsY: r.top >= 0 && r.bottom <= window.innerHeight + 1,
+      scrollable: ["auto", "scroll"].includes(cs.overflowY),
+      contained: cs.overscrollBehaviorY === "contain",
+    };
+  }, insets);
+  assert.deepEqual(edCheck, { fitsX: true, fitsY: true, scrollable: true, contained: true });
+  if (await editor.isVisible()) {
+    await page.click("#clip-cancel");
+    await editor.waitFor({ state: "hidden" });
+  }
+  await ctx.close();
+  console.log("Mobile landscape modal scroll, safe-area and close checks passed.");
+}
