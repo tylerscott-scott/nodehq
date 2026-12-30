@@ -7,6 +7,7 @@ import { once } from "node:events";
 import path from "node:path";
 import { verifyConstellationLayout, verifyHelperCards, verifyLive, verifyReadOnly, verifyFeedback, verifyIdle } from "./regressions.mjs";
 
+import { verifyHistory, verifyHistoryRefresh } from "./history.mjs";
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const PROOF_DIR = path.resolve(process.env.NODEHQ_PROOF_DIR || path.join(ROOT, "proof"));
 
@@ -135,7 +136,7 @@ async function withServer(mode, check) {
   mkdirSync(shared);
   // Exercise the live API and storage without discovering the developer's devices.
   writeFileSync(path.join(work, "tailscale"), `#!/bin/sh
-echo '{"BackendState":"Running","Self":{"HostName":"lab","OS":"linux","Online":true},"Peer":{}}'
+echo '{"BackendState":"Running","Self":{"ID":"lab","HostName":"lab","OS":"linux","Online":true},"Peer":{}}'
 `, {mode: 0o755});
   // The launcher must discover settings in its working directory, as after init.
   writeFileSync(path.join(work, ".env"), 'NODEHQ_PORT="' + port + '" # temporary port\n');
@@ -181,6 +182,7 @@ try {
 async function verifyLiveWithHelpers(url) {
   await verifyLive(browser, url, screenshot, assertNoHorizontalOverflow);
   await verifyHelperCards(browser, url, screenshot, assertNoHorizontalOverflow);
+  await verifyHistoryRefresh(browser, url);
 }
 
 async function verifyDemo(BASE_URL) {
@@ -195,8 +197,8 @@ async function verifyDemo(BASE_URL) {
   await page.waitForFunction(() => document.querySelectorAll(".hw-card").length === 6);
   const title = await page.title();
   assert.equal(await page.textContent("#mode-label"), "Demo");
-  assert.ok(await page.locator("#mode-dot.dot-amber").count());
-  assert.ok(await page.locator("#tailnet-dot.dot-amber").count());
+  assert.ok(await page.locator("#mode-dot.dot-info").count());
+  assert.ok(await page.locator("#tailnet-dot.dot-info").count());
   assert.ok(title.includes("NodeHQ"), `Expected NodeHQ title, got ${title}`);
   assert.ok((await page.textContent("#fleet-grid")).includes("Alienware PC"));
   assert.ok((await page.textContent("#fleet-grid")).includes("Mac Studio"));
@@ -226,6 +228,7 @@ async function verifyDemo(BASE_URL) {
   assert.ok(await page.locator('[data-device-id="workstation"] [data-jump="terminal"]').isVisible());
   await assertNoHorizontalOverflow(page, "live-1440x900");
   await screenshot(page, "v21-live-1440x900.png");
+  await verifyHistory(page, screenshot);
   for (const theme of ["glacier", "slate", "dusk"]) {
     await page.waitForSelector("body.theme-" + theme);
     if (theme !== "glacier") await verifyQR(page, theme);
@@ -549,6 +552,7 @@ async function verifyDemo(BASE_URL) {
   await mPage.waitForSelector(".hw-live");
   await assertNoHorizontalOverflow(mPage, "live-390x844");
   await screenshot(mPage, "v21-live-390x844.png");
+  await verifyHistory(mPage, screenshot);
   await mPage.click('.view-switch-btn[data-view="compact"]');
   await mPage.waitForSelector(".hw-row");
   await assertNoHorizontalOverflow(mPage, "compact-390x844");

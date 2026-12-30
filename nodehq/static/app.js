@@ -108,7 +108,7 @@ function syncDemoUI() {
     [...requestErrors.values()].some(message => message.startsWith("Access denied"));
   const active = lastFleet?.tailnet && lastFleet.tailnet !== "unavailable" &&
     lastFleet.devices?.some(device => device.is_self && device.status === "online");
-  const dot = disconnected ? "dot-gray" : state.demo ? "dot-amber" : active ? "dot-green" : "dot-gray";
+  const dot = disconnected ? "dot-gray" : state.demo ? "dot-info" : active ? "dot-online" : "dot-gray";
   const label = disconnected ? "Disconnected" : state.readOnly ? "Read-only demo" : state.demo ? "Demo" : "Live";
   const detail = disconnected ? "Disconnected" : state.readOnly ? "Public read-only sample fleet" : state.demo ? "Simulated tailnet" :
     active ? "Tailscale active" : "Tailscale unavailable";
@@ -140,30 +140,30 @@ function chartPalette() {
       nodeFill: "rgba(255,255,255,0.88)",
       nodeText: "#0B1B33",
       nodeSub: "#334155",
-      online: "#10B981",
+      online: "#0057C2",
       idle: "#0284C7",
       offline: "#64748B",
     };
   }
   return {
-    line: "#6ee7b7",
-    fill: "#6ee7b7",
-    dotStroke: "#1b1428",
+    line: "#91dfff",
+    fill: "#91dfff",
+    dotStroke: "#14263b",
     grid: "rgba(255,255,255,0.12)",
     axis: "rgba(255,255,255,0.55)",
     waiting: "rgba(255,255,255,0.6)",
-    baseline: "#fcd34d",
-    baselineText: "#fef3c7",
-    direct: "#6ee7b7",
-    relay: "#fcd34d",
-    labelBg: "rgba(16,12,28,0.82)",
+    baseline: "#c4d5eb",
+    baselineText: "#e3f3ff",
+    direct: "#91dfff",
+    relay: "#c4d5eb",
+    labelBg: "rgba(8,22,40,0.82)",
     labelText: "#fff",
     unlinked: "rgba(255,255,255,0.25)",
     nodeFill: "rgba(255,255,255,0.14)",
     nodeText: "#fff",
     nodeSub: "rgba(255,255,255,0.65)",
-    online: "#4ade80",
-    idle: "#fbbf24",
+    online: "#91dfff",
+    idle: "#c4d5eb",
     offline: "#9ca3af",
   };
 }
@@ -198,6 +198,7 @@ function switchTab(tabName) {
   if (tabName === "local-ai" && state.localAIHidden) tabName = "connections";
   // Leaving cancels an unresolved link. A subsequent hashchange requests a new one.
   if (state.activeTab === "connections" && tabName !== "connections") handledDeviceHash = location.hash;
+  if (tabName !== "connections" && qs("history-sheet").open) qs("history-sheet").close();
   if (tabName !== state.activeTab) document.querySelector(".deck-body").scrollTop = 0;
   state.activeTab = tabName;
   document.querySelectorAll("[data-tab]").forEach((btn) => {
@@ -226,8 +227,8 @@ function switchTab(tabName) {
 
 /* ---------- CONNECTIONS HOME (Apple Liquid Glass Squircle Cards) ---------- */
 function dotClassFor(status) {
-  if (status === "online") return "dot-green";
-  if (status === "idle" || status === "degraded") return "dot-amber";
+  if (status === "online") return "dot-online";
+  if (status === "idle" || status === "degraded") return "dot-info";
   return "dot-gray";
 }
 
@@ -275,10 +276,13 @@ function starButton(d, starred) {
   return '<button type="button" class="hw-star' + (starred ? " on" : "") + '" data-star="' + escapeHtml(d.id) + '" aria-pressed="' + (starred ? "true" : "false") + '" aria-label="' + (starred ? "Unstar " : "Star ") + escapeHtml(d.name) + '">' + (starred ? "★" : "☆") + "</button>";
 }
 
-function actionButtons(d) {
+function actionButtons(d, live = false) {
   const id = escapeHtml(d.id);
   const tabs = deviceTabs(d);
   let html = '<div class="hw-acts">';
+  if (live && d.history_available !== false && (d.is_self || d.helper)) {
+    html += '<button type="button" data-history aria-haspopup="dialog" aria-label="History for ' + escapeHtml(d.name) + '">History</button>';
+  }
   if (tabs.includes("terminal")) html += '<button type="button" class="hw-act" data-jump="terminal">Host Terminal</button>';
   else if (canCopySSH(d)) html += '<button type="button" class="hw-act" data-copy-ssh="' + id + '">Copy SSH</button>';
   if (tabs.includes("files")) html += '<button type="button" class="hw-act" data-jump="files">Host Files</button>';
@@ -326,9 +330,9 @@ function liveCard(d, starred) {
     (d.net_rx_mbps != null || d.net_tx_mbps != null
       ? '<div><span>Network (Mb/s)</span><strong>↓ ' + escapeHtml(String(m.down)) + " / ↑ " + escapeHtml(String(m.up)) + "</strong></div>" : "");
   const baseline =
-    '<div><span>CPU</span><strong>' + escapeHtml(m.cpu) + '</strong><i style="width:' + Math.min(100, m.cpuN) + '%"></i></div>' +
-    '<div><span>RAM</span><strong>' + escapeHtml(m.ram) + '</strong><i style="width:' + Math.min(100, m.ramN) + '%"></i></div>' +
-    '<div><span>Storage</span><strong>' + escapeHtml(m.disk) + "</strong></div>" + network + ping;
+    '<div data-counter="cpu"><span>CPU</span><strong>' + escapeHtml(m.cpu) + '</strong><i style="width:' + Math.min(100, m.cpuN) + '%"></i></div>' +
+    '<div data-counter="memory"><span>RAM</span><strong>' + escapeHtml(m.ram) + '</strong><i style="width:' + Math.min(100, m.ramN) + '%"></i></div>' +
+    '<div data-counter="disk"><span>Storage</span><strong>' + escapeHtml(m.disk) + "</strong></div>" + network + ping;
   return (
     '<article class="glass-card hw-card hw-live" data-device-id="' + escapeHtml(d.id) + '"' +
     (retainedOnly(d) ? ' data-retained="true"' : "") + '>' +
@@ -345,7 +349,7 @@ function liveCard(d, starred) {
       ? '<div class="hw-metrics helper-baseline" aria-hidden="true">' + baseline + '</div>' +
         '<div class="hw-metrics helper-panel">' + helperStats(d.helper) + network + (d.latency_ms == null ? "" : ping) + '</div>'
       : '<div class="hw-metrics">' + baseline + '</div>') +
-    (retainedOnly(d) ? "" : actionButtons(d)) +
+    (retainedOnly(d) ? "" : actionButtons(d, true)) +
     "</article>"
   );
 }
@@ -846,12 +850,12 @@ function renderLocalAI(data) {
 
   // Full Local AI View
   qs("local-ai-source-badge").textContent = isDemo ? "DEMO" : "LIVE";
-  qs("local-ai-source-badge").className = "glass-badge " + (isDemo ? "badge-amber" : "badge-mint");
+  qs("local-ai-source-badge").className = "glass-badge " + (isDemo ? "badge-info" : "badge-mint");
   qs("local-ai-status-badge").classList.toggle("badge-mint", Boolean(data.reachable));
   qs("local-ai-status-badge").textContent = data.reachable ? "Healthy" : "Unreachable";
   qs("local-ai-model-name").textContent = model.name || "No active model";
   qs("local-ai-model-sub").textContent = [model.accelerator, model.quant].filter(Boolean).join(" · ") || "—";
-  qs("side-local-ai-block").querySelector(".status-dot").className = "status-dot " + (data.reachable ? "dot-green" : "dot-gray");
+  qs("side-local-ai-block").querySelector(".status-dot").className = "status-dot " + (data.reachable ? "dot-online" : "dot-gray");
   qs("local-ai-offline-banner").classList.toggle("hidden", data.reachable || isDemo);
 
   qs("kpi-gen-tps").textContent = formatMetric(perf.gen_tps);
@@ -1486,7 +1490,7 @@ function renderTopology(data) {
       const target = nodeMap.get(l.to);
       return (
         '<div class="list-row"><div class="card-head-row">' +
-        '<span><strong>' + escapeHtml(target ? target.label : l.to) + '</strong> <span class="glass-badge ' + (l.transport === "DIRECT" ? "badge-mint" : "badge-amber") + '">' + escapeHtml(l.transport === "DERP" ? "Relay" + (l.relay ? " " + l.relay : "") : l.transport) + "</span></span>" +
+        '<span><strong>' + escapeHtml(target ? target.label : l.to) + '</strong> <span class="glass-badge ' + (l.transport === "DIRECT" ? "badge-mint" : "badge-info") + '">' + escapeHtml(l.transport === "DERP" ? "Relay" + (l.relay ? " " + l.relay : "") : l.transport) + "</span></span>" +
         '<span class="mono">' + escapeHtml(pingText(l)) + "</span></div>" +
         '<svg width="100" height="22" viewBox="0 0 100 22"><polyline fill="none" stroke="' + chartPalette().line + '" stroke-width="1.8" points="' + pts + '"/></svg></div>'
       );
@@ -2455,6 +2459,7 @@ async function init() {
   qs("cmd-modal").addEventListener("click", (e) => { if (e.target === qs("cmd-modal")) closeCmdPalette(); });
   qs("cmd-filter-input").addEventListener("input", () => { cmdState.selectedIdx = 0; renderCmdList(); });
   document.addEventListener("keydown", (e) => {
+    if (qs("history-sheet").open) return;
     if (qs("clipboard-editor")?.open) return;
     if (document.querySelector(".qr-sheet[open]")) return;
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {

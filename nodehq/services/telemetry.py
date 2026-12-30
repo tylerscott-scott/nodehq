@@ -5,6 +5,9 @@ import re
 import subprocess
 from typing import Any
 
+from nodehq.helper import metrics
+from nodehq.services.metrics_history import Point, counter_point
+
 PAGE_SIZE_RE = re.compile(r"page size of (\d+) bytes")
 VM_STAT_LINE_RE = re.compile(r"^([^:]+):\s+(\d+)\.?$")
 MEM_PRESSURE_FREE_RE = re.compile(r"System-wide memory free percentage:\s*(\d+(?:\.\d+)?)%")
@@ -119,6 +122,11 @@ def _run_cmd(argv: list[str], timeout: float = 2.0) -> str | None:
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
         pass
     return None
+
+
+def collect_host_stats() -> Point:
+    """Live view counters work independently of the optional Local AI endpoint."""
+    return counter_point(metrics.collect())
 
 
 def collect_host_telemetry() -> dict[str, Any]:

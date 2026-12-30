@@ -136,6 +136,7 @@ def test_demo_fleet_ignores_local_device_config(client: TestClient, tmp_path, mo
     fleet = client.get("/api/fleet?demo=1").json()
     lan = next(d for d in fleet["devices"] if d["id"] == "gaming-pc")
     assert lan["name"] == "Alienware PC"
+    assert lan["hostname"] == "alienware-pc"
     assert lan["role"] == "Studio LAN"
     assert "Office Tower" not in str(fleet)
     topo = client.get("/api/fleet/topology?demo=1").json()

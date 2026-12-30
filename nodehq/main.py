@@ -34,8 +34,10 @@ from nodehq.services.clipboard import ClipNotFound, Kind
 from nodehq.services.files import list_directory, open_asset, open_shared_file, preview_file
 from nodehq.services.fleet import get_fleet_status
 from nodehq.services.local_ai import LocalAITelemetryService
+from nodehq.services.metrics_history import MetricsHistory, WINDOWS, valid_id
 from nodehq.services.remote_helper import HelperStats
 from nodehq.services.screen import capture_live_screen, get_screen_info, render_demo_snapshot_png
+from nodehq.services.telemetry import collect_host_stats
 from nodehq.services.terminal import TerminalManager
 from nodehq.services.transfers import TransferError, TransferStore
 from nodehq.services.token_store import TokenUsageStore
@@ -394,10 +396,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "read_only": cfg.hosted_demo}
 
     # --- Fleet & Constellation & WoL ---
-    helpers = HelperStats(cfg.file_browser_root, STATIC_DIR)
+    history = MetricsHistory()
+    helpers = HelperStats(cfg.file_browser_root, STATIC_DIR, history=history)
+    last_fleet_start = 0
+    discovery_retry = asyncio.Lock()
 
     @app.get("/api/fleet")
     async def api_fleet(demo: bool | None = Query(default=None)) -> dict[str, Any]:
+        nonlocal last_fleet_start
+        started = time.monotonic_ns()
         simulated = _is_demo(demo)
         discovery = None if simulated else helpers.begin_discovery()
         try:
@@ -411,16 +418,66 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
         except TimeoutError:
             raise HTTPException(status_code=503, detail="Fleet data unavailable") from None
-        if discovery is not None and snapshot is not None:
-            fleet.update(await helpers.attach(
-                fleet["devices"], discovery_available=fleet.get("tailnet") != "unavailable",
-                discovery=discovery, snapshot=snapshot,
-            ))
+        if simulated:
+            return fleet
+        # A delayed status lookup must not restore an older fleet after a
+        # newer request has suspended or replaced its associations.
+        if started < last_fleet_start:
+            fleet["helpers_unavailable"] = True
+            for device in fleet["devices"]:
+                device.pop("_stable_id", None)
+            return fleet
+        last_fleet_start = started
+        available = not fleet.get("fleet_unavailable") and fleet.get("tailnet") != "unavailable"
+        if not available:
+            history.suspend()
+        if snapshot is not None:
+            fleet.update(await helpers.attach(fleet["devices"], discovery_available=available,
+                                              discovery=discovery, snapshot=snapshot))
+        if fleet.get("helpers_pending"):
+            history.suspend()
+            fleet["helpers_unavailable"] = True
+        for device in fleet["devices"]:
+            device.pop("_stable_id", None)
+        if helpers.suspended or started != last_fleet_start:
+            fleet["helpers_unavailable"] = True
+        if available and started == last_fleet_start and not fleet.get("helpers_pending"):
+            host_id = next((device["id"] for device in fleet["devices"]
+                            if device.get("is_self") and device.get("history_available", True)), None)
+            history.set_host_id(host_id, resume=not helpers.suspended)
         return fleet
 
+    async def retry_discovery() -> None:
+        # A different client may have suspended discovery. Existing Live tabs
+        # only poll helpers or host counters. Share one retry per five seconds.
+        if (helpers.discovery_available or discovery_retry.locked()
+                or time.monotonic_ns() - last_fleet_start < 5_000_000_000):
+            return
+        async with discovery_retry:
+            await api_fleet(demo=False)
+
     @app.get("/api/fleet/helpers")
-    async def api_helpers(demo: bool | None = Query(default=None)) -> dict[str, Any]:
-        return {} if _is_demo(demo) else await helpers.poll()
+    async def api_helpers(response: Response, demo: bool | None = Query(default=None)) -> dict[str, Any]:
+        if _is_demo(demo):
+            return {}
+        await retry_discovery()
+        samples = await helpers.poll()
+        if helpers.suspended:
+            # Only a successful empty response confirms removal to Live cards.
+            response.status_code = 503
+            response.headers["Retry-After"] = "5"
+        return samples
+
+    @app.get("/api/fleet/{device_id}/history")
+    def api_history(device_id: str, response: Response, window: str = "1h",
+                    demo: bool | None = Query(default=None)) -> dict[str, Any]:
+        if not valid_id(device_id) or window not in WINDOWS:
+            raise HTTPException(400, "Invalid device or history window")
+        simulated = _is_demo(demo)
+        end = history.demo_end if simulated else time.time()
+        # The chart's time axis must not depend on the browser clock.
+        response.headers["X-History-End"] = str(end)
+        return history.read(device_id, window, demo=simulated, now=end)
 
     @app.get("/api/fleet/topology")
     def api_fleet_topology(demo: bool | None = Query(default=None)) -> dict[str, Any]:
@@ -436,10 +493,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/telemetry/windows")
     def api_windows_telemetry(demo: bool | None = Query(default=None)) -> dict[str, Any]:
-        return get_windows_telemetry(
-            demo=_is_demo(demo),
+        simulated = _is_demo(demo)
+        snapshot = get_windows_telemetry(
+            demo=simulated,
             hostname=app.state.settings.windows_agent_hostname,
         )
+        if not simulated:
+            history.record_host(snapshot)
+        return snapshot
+
+    @app.get("/api/telemetry/host")
+    async def api_host_stats(demo: bool | None = Query(default=None)) -> dict[str, Any]:
+        if _is_demo(demo):
+            return history.read("workstation", "15m", demo=True)["points"][-1]
+        await retry_discovery()
+        point = await asyncio.to_thread(collect_host_stats)
+        history.record(None, point)
+        return point._asdict()
 
     # --- Local AI + Models + Throughput Test + 24h Tokens ---
     _PLACEHOLDER_MODELS = {"Not connected", "Not configured", "No model loaded", "Unknown model", "llama-server model", ""}
@@ -472,6 +542,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         snap = await app.state.local_ai.get_snapshot(
             demo=effective, demo_model=app.state.v2.demo_model() if effective else None
         )
+        if not effective and snap.get("hardware"):
+            history.record_host(snap["hardware"])
         snap["models"] = await _models_with_active(effective, snap)
         snap["configured"] = bool(app.state.settings.local_llm_configured)
         snap["label"] = "Local AI" if effective else cfg.local_llm_label

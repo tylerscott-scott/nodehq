@@ -20,6 +20,7 @@
   <meta name="twitter:card" content="summary_large_image" />
   <link rel="stylesheet" href="/static/styles.css" />
   <link rel="stylesheet" href="/static/helper-stats.css" />
+  <link rel="stylesheet" href="/static/history-charts.css" />
 </head>
 <body class="theme-glacier">
   <div class="wallpaper-layer" aria-hidden="true"></div>
@@ -132,7 +133,7 @@
                 <!-- Live Local AI Sparkline Block -->
                 <div class="side-metric-block" id="side-local-ai-block">
                   <div class="side-row-head">
-                    <span class="side-peer"><span class="status-dot dot-green"></span><strong id="side-model-label">Local AI</strong></span>
+                    <span class="side-peer"><span class="status-dot dot-online"></span><strong id="side-model-label">Local AI</strong></span>
                     <span class="side-tag" id="side-local-ai-mode">—</span>
                   </div>
                   <div class="side-two-col">
@@ -160,7 +161,7 @@
                 <!-- 24h Local Economics Block -->
                 <div class="side-metric-block" id="side-local-ai-savings">
                   <div class="side-row-head">
-                    <span class="side-peer"><span class="status-dot dot-green"></span><strong>24h Local Savings</strong></span>
+                    <span class="side-peer"><span class="status-dot dot-online"></span><strong>24h Local Savings</strong></span>
                     <span class="side-tag" id="side-savings-badge">—</span>
                   </div>
                   <div class="side-two-col">
@@ -185,7 +186,7 @@
 
               <!-- Compact Pill Card 1: Blender Render Monitor -->
               <button type="button" class="glass-card side-pill-card" id="side-blender-card" data-blender hidden>
-                <span class="pill-icon pill-icon-amber" aria-hidden="true">◈</span>
+                <span class="pill-icon pill-icon-info" aria-hidden="true">◈</span>
                 <div class="pill-card-body">
                   <strong id="side-blender-title">Blender</strong>
                   <span class="side-k mono" id="side-blender-sub">No render configured</span>
@@ -633,6 +634,26 @@
     <button type="button" class="mob-nav-btn" data-tab="services"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/></svg><span>Services</span></button>
     <button type="button" class="mob-nav-btn" id="mob-bottom-search-btn" aria-haspopup="dialog" aria-controls="cmd-modal"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/></svg><span>Search</span></button>
   </nav>
+
+  <dialog id="history-sheet" aria-labelledby="history-title">
+    <div class="history-head">
+      <div>
+        <h2 id="history-title">History</h2>
+        <div id="history-device"></div>
+      </div>
+      <form method="dialog"><button autofocus>Done</button></form>
+    </div>
+    <div class="history-controls">
+      <div class="history-period" role="group" aria-label="Time window">
+        <button type="button" data-window="15m" aria-pressed="false">15m</button>
+        <button type="button" data-window="1h" aria-pressed="true">1h</button>
+        <button type="button" data-window="6h" aria-pressed="false">6h</button>
+      </div>
+      <span id="history-range"></span>
+    </div>
+    <div id="history-status" role="status"></div>
+    <div id="history-plots"></div>
+  </dialog>
 
   <!-- ⌘K Command Palette (Desktop) / Quick-Action Bottom Sheet (Mobile) -->
   <div class="cmd-backdrop hidden" id="cmd-modal" role="dialog" aria-modal="true" aria-labelledby="cmd-dialog-title">

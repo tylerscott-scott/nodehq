@@ -4,6 +4,7 @@ import test from "node:test";
 import {setImmediate} from "node:timers/promises";
 import {runInNewContext} from "node:vm";
 import {helperStats, pauseHelpers, readFleetResponse, startStatsRequest, watchHelpers} from "../nodehq/static/helper-stats.js";
+import {fetchStats} from "../nodehq/static/stats-request.js";
 import {showDeviceQR} from "../nodehq/static/qr.js";
 
 const live = (cpu_pct, timestamp, series = "first") =>
@@ -28,8 +29,9 @@ function fixture(t, {legacy = false} = {}) {
     return {ok: !!result, json: async () => result};
   });
   const cards = [];
+  const reload = t.mock.fn();
   const grid = {
-    dataset: {},
+    dataset: {view: "live"},
     querySelector: () => cards[0],
     querySelectorAll(selector) {
       if (legacy && selector.includes(":has(")) throw new SyntaxError("Unsupported selector");
@@ -68,9 +70,9 @@ function fixture(t, {legacy = false} = {}) {
       });
     }
   }
-  async function render(devices, started) {
+  async function render(devices, started, fleet = {}) {
     paint(devices);
-    watchHelpers(grid, {mode: "live", devices}, undefined, started);
+    watchHelpers(grid, {mode: "live", devices, ...fleet}, reload, started);
     await setImmediate();
   }
   async function poll(result) {
@@ -79,7 +81,7 @@ function fixture(t, {legacy = false} = {}) {
     timers.delete(timer);
     await timer.fn();
   }
-  return {cards, render, responses, poll, timers, grid, paint};
+  return {cards, render, responses, poll, timers, grid, paint, reload};
 }
 
 // Run the dashboard request and rendering code without starting unrelated tabs.
@@ -629,6 +631,126 @@ test("late pending cannot erase a poll in the same series", async function delay
   assert.equal(cards[0].note.textContent, "Helper offline");
   await render([peer({...pending, series: "replacement"})]);
   assert.doesNotMatch(cards[0].values.innerHTML, /65%/);
+});
+
+test("only a confirmed removal reloads paired cards", async function retryHelpers(t) {
+  const {cards, render, responses, poll, reload} = fixture(t);
+  responses.push(null); // Non-OK response, including 503 while config is unreadable.
+  await render([{id: "peer", helper: live(20, 100)}]);
+  assert.equal(cards[0].note.textContent, "Helper offline");
+  assert.match(cards[0].values.innerHTML, /20%/);
+  await poll({peer: live(80, 101)});
+  assert.match(cards[0].values.innerHTML, /80%/);
+  assert.equal(reload.mock.callCount(), 0);
+  await poll({});
+  assert.equal(reload.mock.callCount(), 1);
+});
+
+test("a stale reading cannot follow a reused card ID", async function changedIdentity(t) {
+  const {render, cards, responses} = fixture(t);
+  const started = startStatsRequest();
+  responses.push({peer: live(65, 101)});
+  await render([{id: "peer", history_identity: "old", helper: live(21, 100)}]);
+  await render([{id: "peer", history_identity: "new", helper: {state: "pending", series: "new"}}], started);
+  assert.doesNotMatch(cards[0].values.innerHTML, /65%/);
+  assert.equal(cards[0].note.textContent, "Checking helper…");
+});
+
+test("an inconclusive fleet retries without helper markup", async function retryAttachment(t) {
+  const {fetchFleet, requests, timers, retry} = dashboard(t);
+  const pending = fetchFleet();
+  requests.shift().resolve(Response.json({mode: "live", devices: [], helpers_unavailable: true}));
+  await pending;
+  document.hidden = true;
+  retry(5000);
+  assert.equal(requests.length, 0);
+  document.hidden = false;
+  const recovered = retry(10000);
+  assert.equal(requests.length, 1);
+  requests.shift().resolve(Response.json({mode: "live", devices: []}));
+  await recovered;
+  assert.equal(timers.size, 0);
+  const demo = fetchFleet();
+  requests.shift().resolve(Response.json({mode: "demo", devices: [], helpers_unavailable: true}));
+  await demo;
+  assert.equal(timers.size, 0);
+});
+
+test("host History survives retries until identity or view changes", async function historyRetry(t) {
+  const {grid, render} = fixture(t);
+  const sheet = Object.assign(new EventTarget(), {
+    querySelectorAll: () => [],
+    showModal() { this.open = true; },
+    close() { this.open = false; this.dispatchEvent(new Event("close")); },
+  });
+  const plots = {replaceChildren() {}};
+  document.getElementById = id => ({"history-sheet": sheet, "history-plots": plots}[id] ?? {});
+  const button = new EventTarget();
+  button.focus = t.mock.fn();
+  const card = {dataset: {deviceId: "host"}, querySelector: () => button, getClientRects: () => []};
+  grid.querySelectorAll = selector => selector === ".hw-live[data-device-id]" ? [card] : [];
+  const host = {id: "host", name: "Host", is_self: true, history_identity: "first"};
+  const pending = {helpers_unavailable: true, helpers_pending: true};
+  await render([host], undefined, pending);
+  button.dispatchEvent(new Event("click"));
+  assert.equal(sheet.open, true);
+  await render([{...host}], undefined, pending);
+  await render([{...host}]);
+  assert.equal(sheet.open, true);
+  sheet.close();
+  assert.equal(button.focus.mock.callCount(), 1);
+  button.dispatchEvent(new Event("click"));
+  assert.equal(sheet.open, true);
+  const replacement = {...host, history_identity: "replacement"};
+  await render([replacement], undefined, pending);
+  assert.equal(sheet.open, false);
+  button.dispatchEvent(new Event("click"));
+  assert.equal(sheet.open, true);
+  grid.dataset.view = "library";
+  await render([replacement]);
+  assert.equal(sheet.open, false);
+});
+
+test("legacy stats requests clean up on success, timeout and cancellation", async function legacyDeadline(t) {
+  const descriptor = Object.getOwnPropertyDescriptor(AbortSignal, "any");
+  Object.defineProperty(AbortSignal, "any", {value: undefined, configurable: true});
+  t.after(() => {
+    if (descriptor) Object.defineProperty(AbortSignal, "any", descriptor);
+    else delete AbortSignal.any;
+  });
+  const parent = new AbortController();
+  let deadline;
+  t.mock.method(globalThis, "setTimeout", (fn, ms) => {
+    assert.equal(ms, 9000);
+    deadline = fn;
+    return 1;
+  });
+  t.mock.method(globalThis, "clearTimeout", () => { deadline = null; });
+  const signals = [];
+  t.mock.method(globalThis, "fetch", async (url, {signal}) => {
+    signals.push(signal);
+    return {ok: true, json: () => {
+      if (signals.length === 1) return {cpu_percent: 42};
+      return new Promise((resolve, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), {once: true});
+      });
+    }};
+  });
+  const read = () => fetchStats("/api/telemetry/host", parent.signal);
+  assert.equal((await read()).data.cpu_percent, 42);
+  assert.equal(deadline, null);
+  const slow = read();
+  await setImmediate();
+  deadline();
+  await assert.rejects(slow, {name: "AbortError"});
+  assert.equal(deadline, null);
+  assert.equal(parent.signal.aborted, false);
+  const closing = read();
+  await setImmediate();
+  parent.abort();
+  await assert.rejects(closing, {name: "AbortError"});
+  assert.equal(deadline, null);
+  assert.equal(signals[0].aborted, false, "completed request was still subscribed");
 });
 
 test("delayed fleet cannot undo a successful poll", async function newestObservation(t) {

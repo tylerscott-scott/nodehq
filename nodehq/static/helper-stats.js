@@ -1,3 +1,6 @@
+import { showHistory } from "./history-charts.js";
+import { fetchStats } from "./stats-request.js";
+
 // Live cards update in place so a poll never replaces focused actions or open menus.
 const notes = {pending: "Checking helper…", stale: "Stale", offline: "Helper offline", simulated: "Simulated"};
 
@@ -43,6 +46,56 @@ export async function readFleetResponse(response, signal, onDenied) {
   }
 }
 
+// Host counters don't depend on a paired peer or a configured Local AI service.
+function watchHost(card, signal) {
+  let timer;
+  signal.addEventListener("abort", () => clearTimeout(timer), {once: true});
+  async function poll() {
+    if (!document.hidden && card.getClientRects().length) {
+      let point;
+      try {
+        point = (await fetchStats("/api/telemetry/host", signal)).data;
+      } catch { /* Clear unavailable readings below. */ }
+      if (signal.aborted) return;
+      for (const row of card.querySelectorAll("[data-counter]")) {
+        const key = row.dataset.counter;
+        const value = point?.[key + "_percent"];
+        const text = key === "disk" ? Math.round(100 - value) + "% free" : Math.round(value) + "%";
+        row.querySelector("strong").textContent = Number.isFinite(value) ? text : "—";
+        const bar = row.querySelector("i");
+        if (bar) bar.style.width = (value ?? 0) + "%";
+      }
+    }
+    if (!signal.aborted) timer = setTimeout(poll, 10000);
+  }
+  poll();
+}
+
+// Polling restarts on every grid render. The open sheet belongs to the device.
+let activeHistory;
+function bindHistory(grid, devices, mode, signal) {
+  for (const card of grid.querySelectorAll(".hw-live[data-device-id]")) {
+    const device = devices.get(card.dataset.deviceId);
+    const button = card.querySelector("[data-history]");
+    button?.addEventListener("click", () => {
+      const controller = new AbortController();
+      activeHistory = {device, mode, controller};
+      showHistory(device, mode === "demo", controller.signal);
+      document.getElementById("history-sheet").addEventListener("close", () => {
+        if (activeHistory?.controller !== controller) return;
+        activeHistory = undefined;
+        // A retry can replace the button the native dialog would focus.
+        if (signal.aborted && !controller.signal.aborted) {
+          const card = [...grid.querySelectorAll(".hw-live[data-device-id]")]
+            .find(item => item.dataset.deviceId === device.id);
+          card?.querySelector("[data-history]")?.focus();
+        }
+      }, {once: true});
+    }, {signal});
+    if (mode === "live" && device.is_self && !device.helper) watchHost(card, signal);
+  }
+}
+
 // Grid stretch normally equalizes cards within each row. Measure those rows
 // with their original metrics so only paired cards grow to fit the new panel.
 function preserveLiveRows(grid, signal) {
@@ -75,6 +128,7 @@ export function startStatsRequest() {
 const observations = new Map();
 function remember(device, started) {
   const {id, helper} = device;
+  if (observations.get(id)?.identity !== device.history_identity) observations.delete(id);
   const previous = observations.get(id);
   if (!helper || helper.state === "simulated") {
     observations.delete(id);
@@ -101,7 +155,7 @@ function remember(device, started) {
   }
   const ms = helper.state === "live" ? helper.fresh_ms ?? 0 : Infinity;
   observations.set(id, {
-    helper: device.helper, epoch, generation: Number(generation), retired,
+    identity: device.history_identity, helper: device.helper, epoch, generation: Number(generation), retired,
     order: sameSeries ? Math.max(started.order, previous.order) : started.order,
     mono: Math.min(started.mono + ms, repeat ? previous.mono : Infinity),
     wall: Math.min(started.wall + ms, repeat ? previous.wall : Infinity),
@@ -120,7 +174,16 @@ export function pauseHelpers(fleet) {
 export function watchHelpers(grid, fleet, reloadFleet, started = startStatsRequest(), onDenied) {
   activePoll?.abort();
   const devices = new Map((fleet.devices || []).map(d => [d.id, d]));
-  for (const id of observations.keys()) if (!devices.has(id)) observations.delete(id);
+  if (activeHistory) {
+    const {device, mode, controller} = activeHistory;
+    const current = devices.get(device.id);
+    if (grid.dataset.view !== "live" || mode !== fleet.mode || !current || current.history_available === false ||
+        current.history_identity !== device.history_identity || current.is_self !== device.is_self ||
+        (!current.is_self && (!current.helper || current.helper.series !== device.helper?.series))) {
+      controller.abort();
+    }
+  }
+  const retryAttachment = fleet.mode === "live" && fleet.helpers_unavailable;
   const restored = new Set();
   for (const device of devices.values()) {
     const incoming = device.helper;
@@ -128,9 +191,13 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
     if (device.helper && (fleet.helpers_pending || device.retained)) device.helper.state = "offline";
     if (device.helper !== incoming) restored.add(device.id);
   }
-  if (!grid.querySelector(".helper-stats")) return;
+  if (grid.dataset.view !== "live") return;
   activePoll = new AbortController();
   const {signal} = activePoll;
+  bindHistory(grid, devices, fleet.mode, signal);
+  // The dashboard owns the single capped retry timer for incomplete fleets.
+  if (retryAttachment) return;
+  if (!grid.querySelector(".helper-stats")) return;
   preserveLiveRows(grid, signal);
   if (fleet.mode !== "live") return;
 
