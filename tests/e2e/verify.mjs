@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { createServer } from "node:net";
 import { once } from "node:events";
 import path from "node:path";
-import { verifyLocalHardware, verifyConstellationLayout, verifyHelperCards, verifyLive, verifyReadOnly, verifyFeedback, verifyIdle } from "./regressions.mjs";
+import { verifyUpdateBadges, verifyLocalHardware, verifyConstellationLayout, verifyHelperCards, verifyLive, verifyReadOnly, verifyFeedback, verifyIdle } from "./regressions.mjs";
 
 import { verifyHistory, verifyHistoryRefresh } from "./history.mjs";
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
@@ -124,6 +124,46 @@ async function verifyQR(page, theme) {
   assert.deepEqual(errors, []);
 }
 
+async function verifyUpdates(page) {
+  const {width, height} = page.viewportSize();
+  const host = page.locator('[data-device-id="workstation"]');
+  assert.equal(await host.locator(".update-count").textContent(), "1 update");
+  await host.locator(".hw-dots-btn").click();
+  const panel = page.getByRole("region", {name: "Updates & Uptime"});
+  await panel.getByText("1 pending").waitFor();
+  assert.match(await panel.textContent(), /macOS 15\.2/);
+  assert.match(await panel.textContent(), /3 running/);
+  assert.match(await panel.locator("time").textContent(), /days ago/);
+  assert.ok(await panel.evaluate(el => el.scrollWidth <= el.clientWidth));
+  await assertNoHorizontalOverflow(page, "updates-" + width);
+  await screenshot(page, `updates-${width}x${height}.png`);
+  if (width >= 1024) {
+    const session = await page.context().newCDPSession(page);
+    for (const [name, value] of [["prefers-contrast", "more"], ["prefers-reduced-transparency", "reduce"]]) {
+      await session.send("Emulation.setEmulatedMedia", {features: [{name, value}]});
+      const style = await page.locator("#cmd-sheet.device-scoped").evaluate(sheet => {
+        const css = getComputedStyle(sheet);
+        return [css.backgroundColor, css.backgroundImage, css.backdropFilter, css.webkitBackdropFilter || "none"];
+      });
+      assert.deepEqual(style, ["rgb(248, 251, 255)", "none", "none", "none"], name);
+    }
+    await session.send("Emulation.setEmulatedMedia", {features: []});
+    await session.detach();
+  }
+  await page.click("#cmd-close-btn");
+  await page.click('[data-device-id="iphone"] .hw-dots-btn');
+  await panel.getByText("None pending").waitFor();
+  assert.doesNotMatch(await panel.textContent(), /Containers|macOS/);
+  await page.keyboard.press("Escape");
+  await page.click("#other-nodes-toggle");
+  await page.click('[data-device-id="mini-pc"] .hw-dots-btn');
+  await panel.getByText("Reboot needed").waitFor();
+  assert.match(await panel.textContent(), /6 pending/);
+  await page.click("#cmd-close-btn");
+  await page.click("#other-nodes-toggle");
+  await page.evaluate(() => window.scrollTo(0, 0));
+}
+
 async function withServer(mode, check) {
   const listener = createServer();
   listener.listen(0, "127.0.0.1");
@@ -141,7 +181,15 @@ echo '{"BackendState":"Running","Self":{"ID":"lab","HostName":"lab","OS":"linux"
   // The launcher must discover settings in its working directory, as after init.
   writeFileSync(path.join(work, ".env"), 'NODEHQ_PORT="' + port + '" # temporary port\n');
   const python = path.join(ROOT, ".venv/bin/python");
-  const server = spawn(existsSync(python) ? python : "python3", ["-m", "nodehq"], {
+  // Live UI fixtures must not query daemons or show the test runner's update badges.
+  const args = mode === "live" ? ["-c", `
+from nodehq.helper import updates
+from nodehq.__main__ import main
+updates._os_info = lambda: {"name": "Linux", "version": None, "pending_updates": None}
+updates._tailscale = updates.docker_summary = updates._boot = updates._reboot_required = lambda: None
+main()
+`] : ["-m", "nodehq"];
+  const server = spawn(existsSync(python) ? python : "python3", args, {
     cwd: work,
     env: {
       PATH: work + path.delimiter + process.env.PATH,
@@ -183,6 +231,7 @@ async function verifyLiveWithHelpers(url) {
   await verifyLive(browser, url, screenshot, assertNoHorizontalOverflow);
   await verifyHelperCards(browser, url, screenshot, assertNoHorizontalOverflow);
   await verifyHistoryRefresh(browser, url);
+  await verifyUpdateBadges(browser, url);
 }
 
 async function verifyCardSparklines(page) {
@@ -253,6 +302,7 @@ async function verifyDemo(BASE_URL) {
   assert.equal(await logo.evaluate(img => img.naturalWidth), 192);
   await screenshot(page, "v2-connections-home-1440x900.png");
   await screenshot(page, "v21-library-1440x900.png");
+  await verifyUpdates(page);
   await verifyQR(page, "glacier");
   assert.equal(await page.getAttribute("#fleet-grid", "data-view"), "library");
   assert.ok(await page.locator("#jobs-strip").isVisible());
@@ -578,6 +628,7 @@ async function verifyDemo(BASE_URL) {
   await verifyCardSparklines(mPage);
   await screenshot(mPage, "v2-connections-home-390x844.png");
   await screenshot(mPage, "v21-library-390x844.png");
+  await verifyUpdates(mPage);
   assert.ok(await mPage.locator("#demo-toggle").isVisible());
   assert.ok(await mPage.locator("#refresh-btn").isVisible());
   for (const theme of ["glacier", "slate", "dusk"]) {

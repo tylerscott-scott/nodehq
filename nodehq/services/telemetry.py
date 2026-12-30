@@ -10,6 +10,7 @@ import threading
 import time
 from typing import Any
 
+from nodehq.services.updates import demo_updates
 from nodehq.helper import metrics
 from nodehq.services.metrics_history import Point, counter_point
 from nodehq.helper.readings import FIELDS, empty_health
@@ -48,7 +49,7 @@ def collect_host_telemetry() -> dict[str, Any]:
     return {
         **{key: sample[key] for key in FIELDS},
         **{key: sample.get(key) for key in metrics.NETWORK_FIELDS},
-        "source": "live",
+        "source": "live", "updates": sample.get("updates"),
         "host": f"{'macOS' if system == 'Darwin' else system} · {platform.machine()}",
         "unified_mem_used_gb": round(ram["used"] / 2**30, 2) if ram else None,
         "unified_mem_total_gb": round(ram["total"] / 2**30, 2) if ram else None,
@@ -128,7 +129,7 @@ def demo_hardware(now: float | None = None) -> dict[str, Any]:
     gpu = round(78.0 + 7.5 * wave, 1)
     used = round(16.0 + 1.1 * math.cos(tick / 11.0), 1)
     return {
-        **empty_health(), "source": "demo", "host": "Mac Studio · macOS",
+        **empty_health(), "source": "demo", "updates": demo_updates("workstation"), "host": "Mac Studio · macOS",
         "chip": "Apple M2 Max", "gpu_memory_type": "unified",
         "unified_mem_used_gb": used, "unified_mem_total_gb": 32.0,
         "unified_mem_pct": round(100 * used / 32, 1),

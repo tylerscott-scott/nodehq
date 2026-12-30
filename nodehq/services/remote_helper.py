@@ -24,6 +24,7 @@ from nodehq.devices import DeviceSnapshot, Generation, device_generation as _gen
 from nodehq.helper import address, allowed, current_id, listed_ips, valid_token
 from nodehq.helper.metrics import NETWORK_FIELDS, rate, valid_value
 from nodehq.helper.readings import FIELDS, validate_health
+from nodehq.services.updates import validate_updates
 from nodehq.services import fleet, tailscale
 from nodehq.services.metrics_history import MetricsHistory, counter_point
 
@@ -71,7 +72,7 @@ def pairing(config: Any, stable_id: str = "") -> Pair | None:
 
 def validate(data: Any) -> dict[str, Any]:
     base = {"version", "timestamp", "reasons", *METRICS}
-    if (not isinstance(data, dict) or data.keys() - set(NETWORK_FIELDS) not in (base, base | FIELDS)
+    if (not isinstance(data, dict) or data.keys() - {"updates"} - set(NETWORK_FIELDS) not in (base, base | FIELDS)
             or type(data["version"]) is not int or data["version"] != 1
             or type(data["timestamp"]) not in (int, float)
             or not 0 < data["timestamp"] < 2**53):
@@ -87,6 +88,9 @@ def validate(data: Any) -> dict[str, Any]:
     for key in NETWORK_FIELDS:
         if key in data:
             sample[key] = rate(data[key])
+    updates = validate_updates(data.get("updates"), data["timestamp"])
+    if updates is not None:
+        sample["updates"] = updates
     return sample
 
 

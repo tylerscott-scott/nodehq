@@ -29,7 +29,9 @@ from starlette.types import Receive, Scope, Send
 from nodehq import __version__
 from nodehq.audit import configure_audit, record
 from nodehq.config import Settings, enabled, load_settings, validate_bind
+from nodehq.helper.updates import collect_updates
 from nodehq.security import PathTraversalError, is_denied_path_segment, verify_host, verify_mutating_origin, verify_request_access, verify_ws_access
+from nodehq.services import updates
 from nodehq.services.clipboard import ClipNotFound, Kind
 from nodehq.services.files import list_directory, open_asset, open_shared_file, preview_file
 from nodehq.services.fleet import get_fleet_status
@@ -424,6 +426,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except TimeoutError:
             raise HTTPException(status_code=503, detail="Fleet data unavailable") from None
         if simulated:
+            updates.attach_counts(fleet["devices"], demo=True)
             history.attach_sparklines(fleet["devices"], points, demo=True)
             return fleet
         fleet["hardware"] = host_readings.snapshot()
@@ -454,6 +457,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             history.set_host_id(host_id, resume=not helpers.suspended)
             if not helpers.suspended:
                 history.attach_sparklines(fleet["devices"], points, demo=False)
+        await asyncio.to_thread(updates.attach_counts, fleet["devices"], demo=False)
         return fleet
 
     async def retry_discovery() -> None:
@@ -464,6 +468,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return
         async with discovery_retry:
             await api_fleet(demo=False)
+
+    @app.get("/api/fleet/{device_id}/updates")
+    async def api_device_updates(device_id: str, demo: bool | None = Query(default=None)) -> dict[str, Any]:
+        simulated = _is_demo(demo)
+        fleet = await api_fleet(demo=simulated)
+        matches = [d for d in fleet["devices"] if d["id"] == device_id]
+        if len(matches) != 1:
+            raise HTTPException(404, "Device unavailable")
+        device = matches[0]
+        if not simulated and not device.get("is_self") and "helper" in device:
+            # Library and compact views don't run the Live card polling loop.
+            if device["helper"]["state"] != "live":
+                device["helper"] = (await helpers.poll()).get(device_id, {})
+        info = await asyncio.to_thread(updates.for_device, device, demo=simulated, timeout=1.5)
+        helper = device.get("helper", {}) if not simulated and not device.get("is_self") else {}
+        freshness = {key: helper[key] for key in ("state", "series", "timestamp", "fresh_ms") if key in helper}
+        return {"mode": fleet["mode"], "device_id": device_id,
+                "helper": freshness or None, "update_count": updates.update_count(info), **info}
 
     @app.get("/api/fleet/helpers")
     async def api_helpers(response: Response, demo: bool | None = Query(default=None)) -> dict[str, Any]:
@@ -508,6 +530,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             hostname=DEFAULT_HOSTNAME if simulated else app.state.settings.windows_agent_hostname,
         )
         if not simulated:
+            snapshot["updates"] = collect_updates()
             history.record_host(snapshot)
         return snapshot
 

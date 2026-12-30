@@ -23,14 +23,8 @@ export async function fetchStats(url, parent) {
   }
 }
 
-let sequence = 0;
-export function startStatsRequest() {
-  return {order: ++sequence, mono: performance.now(), wall: Date.now()};
-}
-
-export function remainingMs(deadline) {
-  return Math.min(deadline.mono - performance.now(), deadline.wall - Date.now());
-}
+import { remainingMs } from "./stats-observation.js";
+export { remainingMs, startStatsRequest } from "./stats-observation.js";
 
 // Cover the body as well as the headers. A stalled transport may ignore abort.
 export async function requestHardware(fetchResponse, started, controller = new AbortController()) {

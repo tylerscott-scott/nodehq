@@ -3,6 +3,7 @@ import { liveDeviceSlug, showDeviceQR } from "./qr.js";
 import { initTransfers } from "./transfers.js";
 import { Sha256 } from "./sha256.js";
 import { helperStats, pauseHelpers, readFleetResponse, startStatsRequest, watchHelpers } from "./helper-stats.js";
+import { showUpdateBadges, showUpdates } from "./updates-panel.js";
 import { requestHardware } from "./stats-request.js";
 import { createHostDisplay, watchHost } from "./hardware-health.js";
 
@@ -504,6 +505,7 @@ function renderFleet(data, started) {
   }
   const restoreFocus = fleetFocus(grid);
   grid.innerHTML = html;
+  showUpdateBadges(grid, devices);
   watchHost(qs("live-hardware"), data, view === "live", started);
   watchHelpers(grid, data, recoverFleet, started, denyFleetAccess);
   restoreFocus?.();
@@ -2216,6 +2218,7 @@ function getDeviceActions(d) {
 }
 
 function setDeviceMenuHeader(d) {
+  showUpdates(d, apiUrl);
   const head = qs("cmd-device-head");
   const title = qs("cmd-dialog-title");
   if (!head) return;
@@ -2330,6 +2333,7 @@ function openCmdPalette() {
 }
 
 function closeCmdPalette() {
+  showUpdates(null);
   cmdState.open = false;
   cmdState.filtered = [];
   cmdState.deviceId = null;

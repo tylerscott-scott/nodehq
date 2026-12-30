@@ -8,6 +8,7 @@ import time
 from typing import Any
 
 from nodehq.devices import DeviceSnapshot, device_inventory, load_wol_allowlist, local_devices as _local_config
+from nodehq.helper.updates import tailscale_info
 from nodehq.services.metrics_history import demo_usage, valid_id
 from nodehq.services.tailscale import read_status
 from nodehq.services.telemetry import demo_hardware
@@ -441,6 +442,7 @@ def _parse_status(raw_json: dict[str, Any], snapshot: DeviceSnapshot | None, now
             "ip": ip,
             "role": role,
             "os": os_name,
+            "tailscale": tailscale_info(node, raw_json if is_self else None),
             "status": status,
             "status_label": status_label,
             "footer": f"{ip} · {status_label}",

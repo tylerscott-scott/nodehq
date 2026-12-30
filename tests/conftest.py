@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from pathlib import Path
+from unittest.mock import Mock
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -25,6 +28,9 @@ def isolate_host_adapters(monkeypatch, tmp_path):
         pytest.fail("A real desktop adapter was requested")
 
     monkeypatch.setattr(subprocess, "Popen", unavailable)
+    # These local daemon reads use sockets or pipes, bypassing the process guard.
+    monkeypatch.setattr("nodehq.helper.updates._tailscale", unavailable)
+    monkeypatch.setattr("nodehq.helper.updates._docker_request", unavailable)
     monkeypatch.setattr("nodehq.services.v2_hub._load_coregraphics", unexpected)
     monkeypatch.setattr("nodehq.main.capture_live_screen", unexpected)
     monkeypatch.setattr("nodehq.services.v2_services._default_udp_sender", unexpected)
@@ -73,3 +79,33 @@ def settings(tmp_root: Path, tmp_path: Path) -> Settings:
 @pytest.fixture()
 def client(settings: Settings) -> TestClient:
     return TestClient(create_app(settings), base_url="http://localhost", headers={"X-API-Token": settings.api_token})
+
+
+@pytest.fixture
+def windows_pipe(monkeypatch):
+    """Overlapped byte pipe with controllable completion events, even on Linux."""
+    api = Mock(WAIT_OBJECT_0=0, response=b"")
+    api.CreateFile.return_value = 42
+    api.WaitForSingleObject.return_value = 0
+    api.operations = []
+
+    def operation(data):
+        op = Mock(event=len(api.operations))
+        op.GetOverlappedResult.return_value = (len(data), 0)
+        op.getbuffer.return_value = data
+        api.operations.append(op)
+        return op, 997  # ERROR_IO_PENDING
+
+    def write(handle, data, *, overlapped):
+        assert handle == 42 and overlapped
+        return operation(data)
+
+    def read(handle, size, *, overlapped):
+        assert handle == 42 and overlapped
+        data, api.response = api.response[:size], api.response[size:]
+        return operation(data)
+
+    api.WriteFile.side_effect = write
+    api.ReadFile.side_effect = read
+    monkeypatch.setitem(sys.modules, "_winapi", api)
+    return api

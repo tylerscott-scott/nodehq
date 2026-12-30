@@ -1,3 +1,4 @@
+import { refreshHelperBadge } from "./updates-panel.js";
 import { showHistory } from "./history-charts.js";
 import { fetchStats } from "./stats-request.js";
 import { renderSparklines } from "./card-sparklines.js";
@@ -236,6 +237,7 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
     for (const device of devices.values()) {
       const incoming = device.helper;
       remember(device, started);
+      if (fleet.mode === "live") refreshHelperBadge(device, started, incoming);
       if (device.helper && (fleet.helpers_pending || device.retained)) device.helper.state = "offline";
       if (device.helper !== incoming) {
         restored.add(device.id);
@@ -371,6 +373,7 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
           if (device.retained && (!sample || sample.series === previous)) continue;
           device.helper = device.retained ? {state: "offline", series: sample.series}
             : sample ?? {...device.helper, state: "offline"};
+          refreshHelperBadge(device, started, device.helper);
           remember(device, started);
           if (device.helper.series !== previous) changes.set(device.id, device.helper.series);
         }

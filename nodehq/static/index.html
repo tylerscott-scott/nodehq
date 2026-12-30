@@ -23,6 +23,7 @@
   <link rel="stylesheet" href="/static/history-charts.css" />
   <link rel="stylesheet" href="/static/card-sparklines.css" />
   <link rel="stylesheet" href="/static/hardware-health.css" />
+  <link rel="stylesheet" href="/static/updates-panel.css" />
 </head>
 <body class="theme-glacier">
   <div class="wallpaper-layer" aria-hidden="true"></div>
@@ -670,6 +671,10 @@
         <div class="cmd-device-sub" id="cmd-device-sub"></div>
         <div class="cmd-device-meta mono" id="cmd-device-meta"></div>
       </div>
+      <section id="updates-panel" aria-labelledby="updates-title" hidden>
+        <h2 id="updates-title">Updates &amp; Uptime</h2>
+        <div id="updates-body" aria-live="polite" aria-atomic="true"></div>
+      </section>
       <div class="cmd-header">
         <span id="cmd-dialog-title" class="sr-only">NodeHQ Quick Actions</span>
         <input type="text" id="cmd-filter-input" class="cmd-input" placeholder="Search devices, views, or actions..." autocomplete="off" aria-label="Filter quick actions" />
