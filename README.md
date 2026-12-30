@@ -151,9 +151,29 @@ Uploads accept up to **256 MiB per file** and up to 4 MiB per chunk. Each share 
 
 Edit the wizard’s `devices.local.json`, or copy `devices.local.example.json` for manual setup, to customize names, icons, and the primary device group. Add a LAN device under `lan_devices` with a stable `id`, exact hostname matches (case-insensitive), and its MAC address to allow Wake-on-LAN for that device. You can also supply a device-ID-to-MAC map in `WOL_ALLOWLIST_JSON` or `WOL_DEVICES_JSON`. The server loads these targets at startup. Clients request a wake by ID. The server looks up the destination in its own allowlist. Replace the example’s documentation-only address and placeholder MAC with the device’s actual LAN settings. Keep the local device file private. [Example device file](devices.local.example.json)
 
+### Hardware health in v1.4
+
+Open **Connections → Live** for the dashboard host and any paired devices. The host panel works without a Local AI endpoint. The same readings appear in **Local AI** when configured. Demo mode uses synthetic readings only. Fleet, Local AI and the host endpoint use the same two-second demo sample. Simulated token usage stays in memory for a rolling 24 hours, including on a live server with `?demo=1`. Look for normal pressure and low swap on the Mac Studio and a disk warning on Workstation PC.
+
+| Platform | Available readings |
+| --- | --- |
+| macOS | Apple chip and unified memory hint, swap, memory pressure, thermal state, GPU utilization and the hottest readable CPU or die sensor. Dedicated VRAM stays blank on unified memory. |
+| Linux | CPU and system temperatures from optional psutil sensors, NVIDIA utilization, VRAM and GPU temperature from `nvidia-smi`, or DRM and hwmon counters on supported AMD cards. |
+| Windows | NVIDIA readings from `nvidia-smi` when available, with Windows GPU Engine utilization as a fallback. |
+
+NodeHQ prefers the macOS kernel pressure level. When that is unavailable, it uses the label or free percentage from `memory_pressure`, then estimates available memory from free and inactive pages in `vm_stat`. The percentage fallback marks less than 15% as warning and less than 5% as critical. Thermal state comes from an explicit `pmset -g therm` reading or the Foundation thermal state. Optional sensors return null when unsupported. Invalid values are discarded. GPU readings describe one adapter at a time.
+
+The Mac temperature probe uses IOKit in a short-lived isolated Python process. Sensor names and availability vary across chips and OS versions. The dashboard omits temperatures it cannot read.
+
+**Disk health** is cached in memory for ten minutes, including unavailable checks. macOS uses `diskutil info -all` and groups partitions by `Part of Whole`. A failure without a known parent appears as **Unidentified disk failing**. Linux checks up to 32 readable whole disks with `smartctl -H -j -n standby` when installed. A blocked or offline device can also trigger a warning from sysfs. Windows queries WMI PredictFailure through noninteractive PowerShell. A failure appears as **Unidentified disk failing** because the query does not return a disk number. Diagnostics have a 512 KiB output limit and a timeout of at most two seconds. A slow check may first appear as **Unknown** and populate on the next refresh.
+
+**Healthy** means at least one disk reported a pass with no reported issues. Other disks may lack coverage. **Unknown** means no usable reading. **Warning** or **Failing** identifies an issue to investigate on the device. No elevation, repairs or disk self-tests are requested. Volume names, serial numbers, command output and errors stay off the wire.
+
+The authenticated `/api/fleet` response includes a cached host `hardware` object (initially `pending`) and any paired readings under `devices[].helper`. `/api/telemetry/host` refreshes the host independently. Live and Local AI clear host readings on a failed refresh, a three-second request timeout or expiry. The 30-second freshness limit includes collection, cache age, transit and sleep. A sample generation prevents older replies from replacing newer disk warnings. The dashboard requests optional hardware fields with `X-NodeHQ-Hardware: 1` on the existing authenticated helper request. Older helpers still supply the original readings. Requests without this header keep the original command-free v1 format.
+
 ### Optional live stats from other devices
 
-Open **Connections → Live** to see CPU, GPU, RAM and main disk use on paired devices. `nodehq-helper serve` is read-only. It requires an existing token and serves one authenticated endpoint, `GET /metrics`. It runs without admin rights, never runs commands and only returns readings on request. Both demos use simulated data only.
+Open **Connections → Live** to see CPU, GPU, RAM and main disk use on paired devices. `nodehq-helper serve` requires an existing token and serves one authenticated, read-only endpoint, `GET /metrics`. Extended readings use fixed local diagnostic commands without admin rights. The caller cannot supply commands, disk paths or switches. Both demos use simulated data only.
 
 **On each monitored machine**, use Python 3.11+ in a dedicated virtual environment. From a clone of this repo the helper-only install is `python -m pip install --no-deps .`. CPU, GPU, memory and disk readings use the standard library. For network rates, also run `python -m pip install 'psutil>=5.9.0'` in the helper environment. A full dashboard install with `python -m pip install '.[telemetry]'` includes both the helper and psutil.
 

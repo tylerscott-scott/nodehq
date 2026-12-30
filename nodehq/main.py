@@ -37,7 +37,7 @@ from nodehq.services.local_ai import LocalAITelemetryService
 from nodehq.services.metrics_history import MAX_SPARK_POINTS, MetricsHistory, WINDOWS, valid_id
 from nodehq.services.remote_helper import HelperStats
 from nodehq.services.screen import capture_live_screen, get_screen_info, render_demo_snapshot_png
-from nodehq.services.telemetry import collect_host_stats
+from nodehq.services.telemetry import HostReadings, demo_hardware, collect_host_stats
 from nodehq.services.terminal import TerminalManager
 from nodehq.services.transfers import TransferError, TransferStore
 from nodehq.services.token_store import TokenUsageStore
@@ -302,9 +302,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                   lifespan=lifespan)
     app.state.audit = audit
     app.state.settings = cfg
-    app.state.token_store = TokenUsageStore(":memory:" if cfg.demo_mode else cfg.fleet_db_path)
+    app.state.token_store = None if cfg.demo_mode or cfg.hosted_demo else TokenUsageStore(cfg.fleet_db_path)
+    host_readings = HostReadings()
     app.state.local_ai = LocalAITelemetryService(
         cfg.llama_server_url,
+        host_readings=host_readings,
         token_store=app.state.token_store,
         cloud_input_usd_per_1m=cfg.cloud_input_usd_per_1m,
         cloud_output_usd_per_1m=cfg.cloud_output_usd_per_1m,
@@ -424,6 +426,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if simulated:
             history.attach_sparklines(fleet["devices"], points, demo=True)
             return fleet
+        fleet["hardware"] = host_readings.snapshot()
         # A delayed status lookup must not restore an older fleet after a
         # newer request has suspended or replaced its associations.
         if started < last_fleet_start:
@@ -508,6 +511,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             history.record_host(snapshot)
         return snapshot
 
+    @app.get("/api/telemetry/hardware")
+    def api_hardware(demo: bool | None = Query(default=None)) -> dict[str, Any]:
+        return demo_hardware() if _is_demo(demo) else host_readings.snapshot(wait=True)
+
     @app.get("/api/telemetry/host")
     async def api_host_stats(demo: bool | None = Query(default=None)) -> dict[str, Any]:
         if _is_demo(demo):
@@ -525,13 +532,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         block = app.state.v2.get_models(effective_demo)
         if effective_demo or block.get("models"):
             return block
-        name = ""
-        if snap is not None:
+        if snap is None:
+            name = str(await app.state.local_ai.active_model_name() or "").strip()
+        else:
+            # The snapshot already probed the backend within the dashboard deadline.
             if not snap.get("reachable"):
                 return block
             name = str((snap.get("model") or {}).get("name") or "").strip()
-        if name in _PLACEHOLDER_MODELS:
-            name = str(await app.state.local_ai.active_model_name() or "").strip()
         if name in _PLACEHOLDER_MODELS:
             return block
         return {
@@ -558,13 +565,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/local-ai/tokens-24h")
     def api_local_ai_tokens_24h(demo: bool | None = Query(default=None)) -> dict[str, Any]:
         mode = "demo" if _is_demo(demo) else "live"
-        if mode == "demo":
-            app.state.token_store.ensure_demo_seed()
-        return app.state.token_store.get_24h_summary(
-            mode=mode,
-            input_usd_per_1m=app.state.settings.cloud_input_usd_per_1m,
-            output_usd_per_1m=app.state.settings.cloud_output_usd_per_1m,
-        )
+        return app.state.local_ai.token_summary(mode, time.time())
 
     @app.get("/api/local-ai/models")
     async def api_local_ai_models(demo: bool = False) -> dict[str, Any]:

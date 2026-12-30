@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { createServer } from "node:net";
 import { once } from "node:events";
 import path from "node:path";
-import { verifyConstellationLayout, verifyHelperCards, verifyLive, verifyReadOnly, verifyFeedback, verifyIdle } from "./regressions.mjs";
+import { verifyLocalHardware, verifyConstellationLayout, verifyHelperCards, verifyLive, verifyReadOnly, verifyFeedback, verifyIdle } from "./regressions.mjs";
 
 import { verifyHistory, verifyHistoryRefresh } from "./history.mjs";
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
@@ -225,6 +225,7 @@ async function verifyCardSparklines(page) {
 }
 
 async function verifyDemo(BASE_URL) {
+  await verifyLocalHardware(browser, BASE_URL);
   // 1. Desktop 1440x900 @ 2x
   const desktopCtx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2, permissions: ["clipboard-read", "clipboard-write"] });
   const page = await desktopCtx.newPage();
@@ -258,6 +259,7 @@ async function verifyDemo(BASE_URL) {
   assert.ok(await page.locator("#refresh-btn").isVisible());
   await page.click('.view-switch-btn[data-view="live"]');
   await page.waitForSelector(".hw-live");
+  await verifyHardwareHealth(page);
   assert.ok((await page.locator(".hw-act").first().evaluate((el) => el.getBoundingClientRect().height)) >= 44);
   assert.equal(await page.locator('[data-copy-ssh="gaming-pc"], [data-copy-ssh="iphone"], [data-copy-ssh="ipad"]').count(), 0);
   await page.click('[data-copy-ssh="windows-pc"]');
@@ -592,6 +594,7 @@ async function verifyDemo(BASE_URL) {
   }
   await mPage.click('.view-switch-btn[data-view="live"]');
   await mPage.waitForSelector(".hw-live");
+  await verifyHardwareHealth(mPage);
   await assertNoHorizontalOverflow(mPage, "live-390x844");
   await verifyCardSparklines(mPage);
   await screenshot(mPage, "v21-live-390x844.png");
@@ -677,4 +680,19 @@ async function verifyDemo(BASE_URL) {
   await mobileCtx.close();
 
   console.log("NodeHQ desktop and mobile browser checks passed.");
+}
+
+async function verifyHardwareHealth(page) {
+  const panel = page.locator("#live-hardware");
+  assert.ok(await panel.isVisible());
+  assert.ok((await panel.innerText()).includes("Apple M2 Max"));
+  assert.equal(await panel.locator(".health-pill").textContent(), "Normal");
+  assert.equal(await panel.getByRole("meter", {name: "Swap"}).getAttribute("value"), "12.5");
+  assert.equal(await panel.locator(".health-status").textContent(), "Healthy");
+  const peer = page.locator('[data-device-id="windows-pc"] .hardware-health');
+  assert.ok(await peer.locator(".health-warning").isVisible());
+  assert.match(await peer.innerText(), /Disk 2 warning/);
+  assert.ok(await peer.getByRole("meter", {name: "VRAM"}).isVisible());
+  assert.ok(await page.locator(".hardware-health:visible").evaluateAll(
+    nodes => nodes.every(node => node.scrollWidth <= node.clientWidth + 1)));
 }

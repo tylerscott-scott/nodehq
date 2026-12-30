@@ -1,6 +1,8 @@
 import { showHistory } from "./history-charts.js";
 import { fetchStats } from "./stats-request.js";
 import { renderSparklines } from "./card-sparklines.js";
+import { remainingMs, startStatsRequest } from "./stats-request.js";
+import { showHealth } from "./hardware-health.js";
 
 // Live cards update in place so a poll never replaces focused actions or open menus.
 const notes = {pending: "Checking helper…", stale: "Stale", offline: "Helper offline", simulated: "Simulated"};
@@ -31,6 +33,7 @@ function rows(sample = {}) {
 export function helperStats(sample) {
   return `<div class="helper-stats" role="group" aria-label="Device stats">
     <div class="helper-values">${rows(sample)}</div>
+    <div class="hardware-health"></div>
     <div class="helper-note" aria-hidden="true">${notes[sample.state] || ""}</div>
     <span class="sr-only" role="status" aria-atomic="true">${notes[sample.state] || ""}</span>
   </div>`;
@@ -136,10 +139,7 @@ function preserveLiveRows(grid, signal) {
   measure();
 }
 
-let sequence = 0;
-export function startStatsRequest() {
-  return {order: ++sequence, mono: performance.now(), wall: Date.now()};
-}
+export { startStatsRequest };
 
 // Both endpoints carry the same cached observations. Compare timestamps only
 // within one pairing, and count time in transit against both local clocks.
@@ -304,7 +304,7 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
     const {block, device} = card;
     if (device.helper?.state === "live") {
       const deadline = observations.get(device.id);
-      const ms = Math.min(deadline.mono - performance.now(), deadline.wall - Date.now());
+      const ms = remainingMs(deadline);
       if (ms > 0) {
         card.expiry = setTimeout(() => showStatus(card), Math.ceil(ms));
       } else {
@@ -314,6 +314,7 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
     }
     const state = device.helper?.state ?? "offline";
     if (state !== "live") renderSparklines(card.element, device, false);
+    if (block) showHealth(block.querySelector(".hardware-health"), device.helper ?? {});
     if (state === card.state) return;
     card.state = state;
     if (!block) return;
@@ -375,7 +376,7 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
         }
         if (block) block.querySelector(".helper-values").innerHTML = rows(device.helper);
         showStatus(card);
-        if (device.helper.state === "live") renderSparklines(card.element, device, false, device.helper);
+        if (device.helper?.state === "live") renderSparklines(card.element, device, false, device.helper);
       }
       // A previously unpaired device has no metric block to update in place.
       for (const [id, sample] of Object.entries(samples || {})) {

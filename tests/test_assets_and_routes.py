@@ -134,3 +134,16 @@ def test_dashboard_palette_only_blues_and_neutrals():
         for color in colors:
             hue, saturation, _ = rgb_to_hsv(*(channel / 255 for channel in color))
             assert saturation == 0 or 195 <= 360 * hue <= 230, (path, color.hex())
+def test_dashboard_and_charts_use_blue_or_neutral_colors():
+    # Include both desktop and coarse pointer rules, and all chart themes.
+    files = ["styles.css", "hardware-health.css", "helper-stats.css", "app.js"]
+    files.extend(path.relative_to(STATIC_DIR).as_posix() for path in STATIC_DIR.rglob("*.svg"))
+    assert "devices/ai-node.svg" in files
+    for name in files:
+        source = (STATIC_DIR / name).read_text(encoding="utf-8")
+        colors = [tuple(bytes.fromhex(rgb)) for rgb in re.findall(r"#([0-9a-f]{6})(?:[0-9a-f]{2})?\b", source, re.I)]
+        colors.extend(tuple(map(int, match)) for match in
+                      re.findall(r"rgba?\((\d+)[, ]+(\d+)[, ]+(\d+)", source))
+        assert colors
+        for red, green, blue in colors:
+            assert red <= green <= blue, (name, red, green, blue)

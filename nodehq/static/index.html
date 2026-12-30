@@ -22,6 +22,7 @@
   <link rel="stylesheet" href="/static/helper-stats.css" />
   <link rel="stylesheet" href="/static/history-charts.css" />
   <link rel="stylesheet" href="/static/card-sparklines.css" />
+  <link rel="stylesheet" href="/static/hardware-health.css" />
 </head>
 <body class="theme-glacier">
   <div class="wallpaper-layer" aria-hidden="true"></div>
@@ -111,6 +112,10 @@
             <button type="button" class="view-switch-btn active" data-view="library" role="tab" aria-selected="true">Library</button>
           </div>
 
+          <section class="glass-card" id="live-hardware" aria-labelledby="host-heading" hidden>
+            <h2 class="card-h2" id="host-heading">Host hardware</h2>
+            <div class="hardware-health"></div>
+          </section>
           <div class="connections-layout">
             <div class="device-grid" id="fleet-grid"></div>
 
@@ -332,7 +337,7 @@
                 </div>
                 <span class="glass-badge" id="hw-source-badge">—</span>
               </div>
-              <div class="stack-list" id="hw-metrics"></div>
+              <div class="hardware-health" id="hw-metrics"></div>
             </article>
           </div>
         </section>

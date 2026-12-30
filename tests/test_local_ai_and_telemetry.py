@@ -121,7 +121,8 @@ def test_extract_draft_acceptance_from_slot_timings_fallback() -> None:
     assert tot == 200
 
 
-def test_local_ai_live_snapshot_parses_endpoints_and_honest_gpu() -> None:
+def test_local_ai_live_snapshot_parses_endpoints_and_honest_gpu(monkeypatch) -> None:
+    monkeypatch.setattr("nodehq.helper.gpu.gpu_details", lambda: {})
     svc = LocalAITelemetryService("http://127.0.0.1:8080")
     snap = svc.build_live_snapshot(
         health={"status": "ok"},
@@ -138,7 +139,7 @@ def test_local_ai_live_snapshot_parses_endpoints_and_honest_gpu() -> None:
     assert snap["performance"]["draft_accept_pct"] == pytest.approx(82.0)
     assert snap["slots"]["active"] == 1
     assert snap["hardware"]["gpu_load_pct"] is None
-    assert "powermetrics" in snap["hardware"]["gpu_status"]
+    assert snap["hardware"]["gpu_status"] == "Unavailable"
 
 
 def test_local_ai_demo_snapshot_clearly_labeled_demo(client: TestClient) -> None:
@@ -155,7 +156,46 @@ def test_local_ai_demo_snapshot_clearly_labeled_demo(client: TestClient) -> None
 
 
 @pytest.mark.anyio
-async def test_local_ai_unreachable_live_degrades_gracefully() -> None:
+async def test_local_ai_fallback_shares_poll_deadline(monkeypatch):
+    paths = []
+
+    async def stalled(request):
+        paths.append(request.url.path)
+        if request.url.path == "/health":
+            await asyncio.sleep(1.5)
+            raise httpx.ReadTimeout("health timed out")
+        await asyncio.Event().wait()
+
+    service = LocalAITelemetryService("http://localhost:8080")
+    monkeypatch.setattr(service, "_hardware", lambda: {"smart_status": "failing"})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(stalled)) as http:
+        async with asyncio.timeout(2.75):
+            snap = await service.get_snapshot(client=http)
+    assert paths == ["/health", "/api/tags"]
+    assert snap["status"] == "unreachable" and not snap["reachable"]
+    assert snap["performance"]["gen_tps"] is None
+    assert snap["hardware"]["smart_status"] == "failing"
+
+
+def test_local_ai_snapshot_does_not_reprobe_unknown_model(client, monkeypatch):
+    paths = []
+
+    def backend(request):
+        paths.append(request.url.path)
+        return httpx.Response(200, json={})
+
+    factory = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: factory(transport=httpx.MockTransport(backend), **kw))
+    monkeypatch.setattr("nodehq.services.telemetry.collect_host_telemetry", lambda: {"smart_status": "healthy"})
+    snap = client.get("/api/local-ai").json()
+    assert snap["reachable"] and not snap["models"]["models"]
+    assert paths.count("/props") == 1 and "/api/ps" not in paths
+    assert snap["hardware"]["instance_id"] == client.get("/api/telemetry/host").json()["instance_id"]
+
+
+@pytest.mark.anyio
+async def test_local_ai_unreachable_live_degrades_gracefully(monkeypatch) -> None:
+    monkeypatch.setattr("nodehq.helper.gpu.gpu_details", lambda: {})
     def _fail(_request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("connection refused")
 
@@ -170,7 +210,8 @@ async def test_local_ai_unreachable_live_degrades_gracefully() -> None:
     assert snap["hardware"]["gpu_load_pct"] is None
 
 
-def test_macos_non_root_telemetry_parsers() -> None:
+def test_macos_non_root_telemetry_parsers(monkeypatch) -> None:
+    monkeypatch.setattr("nodehq.helper.gpu.gpu_details", lambda: {"gpu_pct": 26})
     vm_sample = """Mach Virtual Memory Statistics: (page size of 16384 bytes)
 Pages free:                               102400.
 Pages active:                             800000.
@@ -194,8 +235,8 @@ Pages occupied by compressor:             100000.
     assert cpu["used_pct"] == pytest.approx(31.0)
 
     host = collect_host_telemetry()
-    assert host["gpu_load_pct"] is None
-    assert "powermetrics" in host["gpu_status"]
+    assert host["gpu_load_pct"] == 26
+    assert host["gpu_status"] == "Measured"
 
 def test_unmeasured_live_performance_and_slots_stay_unknown():
     service = LocalAITelemetryService("http://localhost:8080")
@@ -265,3 +306,19 @@ def test_llamacpp_speedtest_counts_final_empty_stop_event(settings, monkeypatch)
     assert benchmark["tokens_generated"] == 3
     assert benchmark["samples"]
     assert benchmark["peak_tps"] is not None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("load", [0, 42.5, None])
+async def test_measured_gpu_history_on_both_backends(monkeypatch, load):
+    service = LocalAITelemetryService("http://localhost:8080")
+    hardware = {"gpu_load_pct": load}
+    llama = service.build_live_snapshot({}, {}, [], None, host_telemetry=hardware)
+    assert llama["history"][-1]["gpu_pct"] == load
+
+    monkeypatch.setattr(service, "_hardware", lambda: hardware)
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json={"models": []}))
+    async with httpx.AsyncClient(transport=transport) as http:
+        ollama = await service._ollama_snapshot(http)
+    assert len(ollama["history"]) == 2
+    assert ollama["history"][-1]["gpu_pct"] == load

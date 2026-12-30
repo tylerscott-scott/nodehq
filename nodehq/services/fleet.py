@@ -10,6 +10,7 @@ from typing import Any
 from nodehq.devices import DeviceSnapshot, device_inventory, load_wol_allowlist, local_devices as _local_config
 from nodehq.services.metrics_history import demo_usage, valid_id
 from nodehq.services.tailscale import read_status
+from nodehq.services.telemetry import demo_hardware
 from nodehq.services.windows_telemetry import get_windows_telemetry
 
 DEVICE_DIR = "/static/devices/"
@@ -218,7 +219,7 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
     win_tel = get_windows_telemetry(demo=True)
     gen_tps = round(40.2 + 1.4 * wave, 1)
     # The sample meters and the final point on each chart share one source.
-    host_cpu, host_ram = demo_usage("workstation")
+    hardware = demo_hardware(t)
     windows_cpu, windows_ram = demo_usage("windows-pc")
     mini_cpu, mini_ram = demo_usage("mini-pc")
     ram_used = 32 * windows_ram / 100
@@ -226,6 +227,7 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
 
     return {
         "mode": "demo",
+        "hardware": hardware,
         "tailnet": "example.tailnet.ts.net",
         "updated_at": round(t, 2),
         "summary": {
@@ -248,10 +250,10 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
                 "footer": f"100.64.10.10 · This host · Local AI {gen_tps} tok/s",
                 "image": "/static/devices/mini-pc.png",
                 "latency_ms": round(1.2 + 0.3 * abs(wave), 1),
-                "cpu_pct": host_cpu,
-                "ram_used_gb": 32 * host_ram / 100,
-                "ram_total_gb": 32.0,
-                "gpu_pct": round(78.0 + 7.5 * wave, 1),
+                "cpu_pct": hardware["cpu_load_pct"],
+                "ram_used_gb": hardware["unified_mem_used_gb"],
+                "ram_total_gb": hardware["unified_mem_total_gb"],
+                "gpu_pct": hardware["gpu_load_pct"],
                 "services": ["llama-server :8080", "tmux (3)"],
                 "actions": ["local-ai", "terminal", "files", "screen"],
                 "is_self": True,
@@ -278,6 +280,9 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
                     "cpu_pct": windows_cpu,
                     "ram": {"used": round(ram_used * 2**30), "total": 32 * 2**30},
                     "gpu_pct": round(34 + 7 * wave, 1),
+                    "gpu_temp_c": 62, "cpu_temp_c": 54, "system_temp_c": 38,
+                    "vram_used_mb": 3584, "vram_total_mb": 8192, "gpu_memory_type": "dedicated",
+                    "smart_status": "warning", "smart_warnings": ["Disk 2 warning"],
                     "disk": {"used": round(581.6 * 2**30), "total": 1000 * 2**30},
                 },
                 "top_processes": win_tel["top_processes"][:3],

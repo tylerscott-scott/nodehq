@@ -1,4 +1,4 @@
-"""Read-only NodeHQ metrics helper. Only network rates need optional psutil."""
+"""Read-only NodeHQ helper. Basic counters require only the standard library."""
 
 from datetime import datetime, timezone
 from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network

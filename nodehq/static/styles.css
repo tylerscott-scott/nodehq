@@ -37,7 +37,7 @@ html, body {
 }
 
 .hidden { display: none !important; }
-.accent-mint { color: var(--mint); }
+.accent-mint { color: var(--accent); }
 .sr-only {
   position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
   overflow: hidden; clip: rect(0, 0, 0, 0); border: 0;
@@ -51,6 +51,8 @@ html, body {
   background-image:
     linear-gradient(180deg, rgba(8, 22, 36, 0.24) 0%, rgba(9, 22, 38, 0.14) 50%, rgba(6, 16, 28, 0.42) 100%),
     url("/static/wallpapers/dusk-mountains.jpg");
+  background-color: #163653;
+  background-blend-mode: normal, luminosity;
   background-size: cover;
   background-position: center;
   pointer-events: none;
@@ -67,6 +69,7 @@ body.theme-dusk {
 }
 
 body.theme-slate .wallpaper-layer {
+  background-blend-mode: normal;
   background-image:
     radial-gradient(850px 500px at 75% 28%, rgba(76, 161, 255, 0.22), transparent 62%),
     linear-gradient(180deg, #151822 0%, #1d2232 55%, #12151f 100%);
@@ -1015,6 +1018,7 @@ body.theme-glacier {
 }
 
 body.theme-glacier .wallpaper-layer {
+  background-blend-mode: normal;
   background-image:
     url("/static/wallpapers/glacier-blue.jpg");
 }
@@ -1288,7 +1292,7 @@ body.theme-glacier .cmd-item-cat { background: rgba(0, 102, 214, 0.10); color: #
   cursor: pointer;
   border-radius: 999px;
 }
-.hw-star.on { color: var(--mint); }
+.hw-star.on { color: var(--accent); }
 #refresh-btn.spin svg { animation: refresh-spin 0.7s ease; }
 @keyframes refresh-spin { to { transform: rotate(360deg); } }
 
@@ -1626,7 +1630,7 @@ body:not(.dashboard-ready) :is(.tab-panel, .left-rail, .mobile-bottom-nav) { dis
 .files-stack .file-row { overflow-wrap: anywhere; }
 #clipboard-sheet {
   container-type: inline-size;
-  --clip-accent: var(--mint);
+  --clip-accent: var(--accent);
   --clip-ink: var(--text);
   --clip-action: var(--text);
   --clip-glass: var(--control-bg);
@@ -1972,7 +1976,7 @@ body.theme-glacier #clipboard-sheet {
 
 /* Transfers: resumable drag-and-drop uploads in the Files view. */
 #transfers-card {
-  --tx-accent: var(--mint);
+  --tx-accent: var(--accent);
   --tx-track: rgba(255, 255, 255, 0.18);
   --tx-well: rgba(255, 255, 255, 0.05);
   --tx-row: rgba(255, 255, 255, 0.07);

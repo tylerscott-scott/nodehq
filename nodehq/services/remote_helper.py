@@ -23,6 +23,7 @@ import h11
 from nodehq.devices import DeviceSnapshot, Generation, device_generation as _generation, devices_path, read_devices
 from nodehq.helper import address, allowed, current_id, listed_ips, valid_token
 from nodehq.helper.metrics import NETWORK_FIELDS, rate, valid_value
+from nodehq.helper.readings import FIELDS, validate_health
 from nodehq.services import fleet, tailscale
 from nodehq.services.metrics_history import MetricsHistory, counter_point
 
@@ -69,8 +70,8 @@ def pairing(config: Any, stable_id: str = "") -> Pair | None:
 
 
 def validate(data: Any) -> dict[str, Any]:
-    if (not isinstance(data, dict)
-            or data.keys() - set(NETWORK_FIELDS) != {"version", "timestamp", "reasons", *METRICS}
+    base = {"version", "timestamp", "reasons", *METRICS}
+    if (not isinstance(data, dict) or data.keys() - set(NETWORK_FIELDS) not in (base, base | FIELDS)
             or type(data["version"]) is not int or data["version"] != 1
             or type(data["timestamp"]) not in (int, float)
             or not 0 < data["timestamp"] < 2**53):
@@ -81,6 +82,8 @@ def validate(data: Any) -> dict[str, Any]:
     if any(not valid_value(key, data[key]) for key in METRICS if key not in missing):
         raise ValueError
     sample = {key: data[key] for key in (*METRICS, "timestamp")}
+    if "smart_status" in data:
+        sample.update(validate_health(data))
     for key in NETWORK_FIELDS:
         if key in data:
             sample[key] = rate(data[key])
@@ -558,7 +561,7 @@ class HelperStats:
         protocol = h11.Connection(h11.CLIENT)
         request = protocol.send(h11.Request(method="GET", target="/metrics", headers=[
             ("Host", url.netloc), ("Accept-Encoding", "identity"), ("Connection", "close"),
-            ("Authorization", f"Bearer {pair.token}"), ("X-NodeHQ-Network", "1"),
+            ("Authorization", f"Bearer {pair.token}"), ("X-NodeHQ-Network", "1"), ("X-NodeHQ-Hardware", "1"),
         ]))
         protocol.send(h11.EndOfMessage())
         generation, initial, before = await verify(remote, False)

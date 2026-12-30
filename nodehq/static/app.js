@@ -3,6 +3,8 @@ import { liveDeviceSlug, showDeviceQR } from "./qr.js";
 import { initTransfers } from "./transfers.js";
 import { Sha256 } from "./sha256.js";
 import { helperStats, pauseHelpers, readFleetResponse, startStatsRequest, watchHelpers } from "./helper-stats.js";
+import { requestHardware } from "./stats-request.js";
+import { createHostDisplay, watchHost } from "./hardware-health.js";
 
 const state = {
   activeTab: "connections",
@@ -133,7 +135,7 @@ function chartPalette() {
       baseline: "#0369A1",
       baselineText: "#075985",
       direct: "#0066D6",
-      relay: "#0284C7",
+      relay: "#0369A1",
       labelBg: "rgba(255,255,255,0.92)",
       labelText: "#0B1B33",
       unlinked: "rgba(11,27,51,0.35)",
@@ -502,6 +504,7 @@ function renderFleet(data, started) {
   }
   const restoreFocus = fleetFocus(grid);
   grid.innerHTML = html;
+  watchHost(qs("live-hardware"), data, view === "live", started);
   watchHelpers(grid, data, recoverFleet, started, denyFleetAccess);
   restoreFocus?.();
   refreshOpenMenu();
@@ -900,38 +903,33 @@ function renderLocalAI(data) {
       );
     })
     .join("");
-
-  const hw = data.hardware || {};
-  qs("hw-host-label").textContent = hw.host || "Host telemetry";
-  qs("hw-source-badge").textContent = hw.source === "demo" ? "DEMO" : "LIVE (NO SUDO)";
-  const memText =
-    hw.unified_mem_used_gb != null && hw.unified_mem_total_gb != null
-      ? Number(hw.unified_mem_used_gb).toFixed(1) + " / " + Number(hw.unified_mem_total_gb).toFixed(1) + " GB"
-      : "Unavailable";
-  const gpuRow =
-    hw.gpu_load_pct != null && hw.source === "demo"
-      ? '<div class="list-row"><div class="card-head-row"><span>GPU Load (Demo)</span><strong class="mono">' + Number(hw.gpu_load_pct).toFixed(1) + '%</strong></div><div class="thin-bar"><div class="thin-bar-fill" style="width:' + Math.min(100, hw.gpu_load_pct).toFixed(1) + '%"></div></div></div>'
-      : '<div class="list-row"><div class="card-head-row"><span>GPU / ANE</span><span class="glass-badge">Honest Limit</span></div><span class="side-k">' + escapeHtml(hw.gpu_status || "Requires sudo powermetrics") + "</span></div>";
-
-  qs("hw-metrics").innerHTML =
-    '<div class="list-row"><div class="card-head-row"><span>Unified Memory</span><strong class="mono">' + escapeHtml(memText) + '</strong></div><div class="thin-bar"><div class="thin-bar-fill" style="width:' + Number(hw.unified_mem_pct || 0).toFixed(1) + '%"></div></div><span class="side-k">Pressure: ' + escapeHtml(hw.memory_pressure_level || "—") + "</span></div>" +
-    gpuRow;
 }
 
+function renderHostLabel(hw) {
+  qs("hw-host-label").textContent = hw.host || "Host telemetry";
+  qs("hw-source-badge").textContent = hw.source === "demo" || state.demo ? "Demo" : "Live";
+}
+
+let localHardware;
 async function fetchLocalAI({ refresh = false } = {}) {
   if (state.localAIHidden || (state.fetchingLocalAI && !refresh)) return;
-  // A completed action supersedes any poll that started before it.
-  const request = apiFetch(apiUrl("/api/local-ai"));
-  state.fetchingLocalAI = request;
+  const current = state.fetchingLocalAI = {};
+  localHardware ??= createHostDisplay(qs("hw-metrics"), renderHostLabel);
+  const started = startStatsRequest();
   try {
-    const res = await request;
-    if (res.ok) {
-      const data = await res.json();
-      if (state.fetchingLocalAI === request) renderLocalAI(data);
-    }
-  } catch (e) { console.error(e); }
-  finally {
-    if (state.fetchingLocalAI === request) state.fetchingLocalAI = null;
+    const data = await requestHardware(signal => apiFetch(apiUrl("/api/local-ai"), {signal}), started);
+    if (state.fetchingLocalAI !== current) return;
+    if (localHardware(data.hardware, started, data.mode === "demo")) renderLocalAI(data);
+  } catch {
+    if (state.fetchingLocalAI !== current) return;
+    localHardware(null, started, state.demo);
+    renderLocalAI({
+      mode: state.demo ? "demo" : "live",
+      label: state.lastLocalAI?.label || qs("side-model-label").textContent,
+      reachable: false,
+    });
+  } finally {
+    if (state.fetchingLocalAI === current) state.fetchingLocalAI = false;
   }
 }
 

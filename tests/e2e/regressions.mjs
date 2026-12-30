@@ -633,7 +633,7 @@ export async function verifyHelperCards(browser, url, screenshot, checkWidth) {
       ram: {used: 2 ** 30, total: 2 ** 32}, disk: {used: 2 ** 36, total: 2 ** 38}};
     // Hold host readings fixed so a new counter cannot change the layout mid-comparison.
     let hostTs = 50000;
-    await page.route("**/api/telemetry/host", route => route.fulfill({json: {
+    await page.route("**/api/telemetry/hardware", route => route.fulfill({json: {
       ts: ++hostTs, cpu_percent: 24, memory_percent: 50, disk_percent: 60,
     }}));
     let paired = false;
@@ -777,6 +777,7 @@ export async function verifyHelperCards(browser, url, screenshot, checkWidth) {
     }
     assert.equal(await trends.locator("svg").count(), 0);
     await verifyOpaqueLiveCards(page);
+    await verifyHostExpiry(page);
     await page.close();
     console.log("Mixed cards, timed-out poll, recovery and delayed responses passed at " + width + "px.");
   }
@@ -870,3 +871,96 @@ export async function verifyConstellationLayout(page, label) {
   assert.deepEqual(issues, [], issues.join("; "));
 }
 
+// Run under the mixed fleet's controlled clock, at desktop and phone widths.
+async function verifyHostExpiry(page) {
+  const host = "#live-hardware .hardware-health";
+  const view = name => page.click(`.view-switch-btn[data-view="${name}"]`);
+  await view("library");
+  await page.evaluate(() => {
+    const fetch = window.fetch;
+    let polls = 0;
+    window.fetch = async (url, options) => {
+      if (url !== "/api/telemetry/hardware") return fetch(url, options);
+      polls++;
+      if (polls === 2) return new Response(null, {status: 503});
+      if (polls === 3) return new Promise((resolve, reject) =>
+        options.signal.addEventListener("abort", () => reject(options.signal.reason), {once: true}));
+      return Response.json({source: "live", instance_id: "expiry", generation: polls,
+        smart_status: "healthy", fresh_ms: polls === 1 ? 30000 : 2000});
+    };
+  });
+  await view("live");
+  await visibleText(page, host, /Healthy/);
+  await page.clock.fastForward(5100);
+  await visibleText(page, host, /Host readings unavailable/);
+  await view("compact");
+  await view("live");
+  assert.doesNotMatch(await page.innerText(host), /Healthy/, "Reopened Live revived a failed sample");
+  await page.clock.fastForward(3100);
+  await page.clock.fastForward(5100);
+  await visibleText(page, host, /Healthy/);
+  await page.clock.fastForward(2100);
+  await visibleText(page, host, /Host readings unavailable/);
+}
+
+// Exercise the real Local AI poller, including recovery after an ignored abort.
+export async function verifyLocalHardware(browser, url) {
+  const page = await browser.newPage();
+  await page.clock.install();
+  await page.addInitScript(() => {
+    const fetch = window.fetch;
+    window.scenario = "healthy";
+    let generation = 0;
+    window.fetch = async (path, options) => {
+      if (!String(path).startsWith("/api/local-ai?")) return fetch(path, options);
+      if (window.scenario === "failed") return new Response(null, {status: 502});
+      if (window.scenario === "stalled") {
+        window.stalledSignal = options.signal;
+        return {ok: true, json: () => new Promise(() => {})};
+      }
+      return Response.json({
+        mode: "live", configured: true, reachable: true, model: {name: "Lab model"},
+        performance: {gen_tps: 31.5, prompt_tps: 101, draft_accept_pct: 75},
+        hardware: {source: "live", instance_id: "local", generation: ++generation, smart_status: "healthy",
+          fresh_ms: window.scenario === "short" ? 1000 : 30000},
+      });
+    };
+  });
+  await page.goto(url);
+  await page.click("#tab-btn-local-ai");
+  const healthy = () => visibleText(page, "#hw-metrics", /Healthy/);
+  const unavailable = () => visibleText(page, "#hw-metrics", /Host readings unavailable/);
+  const checkAI = async reachable => {
+    await visibleText(page, "#local-ai-status-badge", reachable ? /^Healthy$/ : /^Unreachable$/);
+    assert.equal(await page.textContent("#kpi-gen-tps"), reachable ? "31.5" : "—");
+    assert.equal(await page.textContent("#side-gen-tps"), reachable ? "31.5 tok/s" : "—");
+    assert.equal(await page.textContent("#kpi-prompt-tps"), reachable ? "101.0" : "—");
+    assert.equal(await page.textContent("#kpi-draft-pct"), reachable ? "75.0%" : "N/A");
+  };
+  const poll = async scenario => {
+    await page.evaluate(value => { window.scenario = value; }, scenario);
+    await page.clock.fastForward(2600);
+  };
+  await healthy();
+  await checkAI(true);
+  await poll("failed");
+  await unavailable();
+  await checkAI(false);
+  await poll("short");
+  await healthy();
+  await page.clock.fastForward(1100);
+  await unavailable();
+  await checkAI(true);
+  await poll("healthy");
+  await healthy();
+  await poll("stalled");
+  await page.waitForFunction(() => !!window.stalledSignal);
+  await page.clock.fastForward(3100);
+  await unavailable();
+  await checkAI(false);
+  assert.ok(await page.evaluate(() => window.stalledSignal.aborted));
+  await poll("healthy");
+  await healthy();
+  await checkAI(true);
+  await page.close();
+}

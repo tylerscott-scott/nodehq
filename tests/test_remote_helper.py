@@ -61,6 +61,8 @@ def test_real_token_poll_and_unpaired_card(client, paired, monkeypatch, caplog):
             stats = client.get("/api/fleet/helpers")
             assert stats.json()["peer"]["state"] == "live"
             assert stats.json()["peer"]["disk"]["total"] > 0
+            assert stats.json()["peer"]["smart_status"] in {"healthy", "warning", "failing", "unknown"}
+            assert "gpu_temp_c" in stats.json()["peer"]
             cached = client.get("/api/fleet")
             current = cached.json()["devices"][1]["helper"]
             original = stats.json()["peer"]
@@ -363,6 +365,7 @@ async def test_only_current_device_addresses_receive_auth(monkeypatch, device_id
     async def send(host, request):
         requests.append(host)
         assert authorized(request, config[device_id]["token"])
+        assert request.lower().split(b"\r\n").count(b"x-nodehq-hardware: 1") == 1
         return reply()
 
     network(monkeypatch, send)
