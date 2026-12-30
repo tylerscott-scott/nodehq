@@ -168,7 +168,7 @@
   .topbar .top-status { display: none; }
   .topbar .topbar-right { gap: 6px; }
 }
-@media (max-width: 370px) {
+@media (max-width: 430px) {
   .topbar .brand-name { display: none; }
   #activity-list li { flex-wrap: wrap; gap: 0; }
 }

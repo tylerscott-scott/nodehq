@@ -4,12 +4,11 @@ import asyncio
 import hashlib
 import math
 import re
-import threading
 import time
 from collections import deque
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from itertools import count
-from copy import deepcopy
 from pathlib import Path, PurePath
 from typing import Any, NamedTuple
 
@@ -140,6 +139,14 @@ def parse_prometheus_metrics(text: str) -> dict[str, float]:
         if val is not None:
             metrics[match.group("name")] = val
     return metrics
+
+
+def _counter_rate(metrics: dict[str, float], tokens_keys: tuple[str, ...], sec_keys: tuple[str, ...]) -> float | None:
+    toks = next((metrics[k] for k in tokens_keys if k in metrics), None)
+    secs = next((metrics[k] for k in sec_keys if k in metrics), None)
+    if toks is None or secs is None or secs <= 0 or toks < 0:
+        return None
+    return round(toks / secs, 1)
 
 
 def extract_draft_acceptance(
@@ -307,7 +314,6 @@ class LocalAITelemetryService:
         self.token_store = token_store
         # Query-string demo requests can share this service with a live host.
         self._progress = InferenceProgress(job_stall_seconds)
-        self._snapshot_lock = threading.Lock()
         self._latest_live_snapshot = None
         self._demo_store = TokenUsageStore(":memory:")
         self.cloud_input_usd_per_1m = cloud_input_usd_per_1m
@@ -371,8 +377,8 @@ class LocalAITelemetryService:
             mode=mode,
             simulate=mode == "demo",
             demo_delta=demo_delta,
-            input_usd_per_1m=self.cloud_input_usd_per_1m,
-            output_usd_per_1m=self.cloud_output_usd_per_1m,
+            input_usd_per_1m=3.0 if mode == "demo" else self.cloud_input_usd_per_1m,
+            output_usd_per_1m=15.0 if mode == "demo" else self.cloud_output_usd_per_1m,
             now=now,
         )
 
@@ -612,7 +618,6 @@ class LocalAITelemetryService:
                 "speedup_x": None,
                 "ttft_ms": None,
             },
-            "token_usage_24h": self.token_summary("live", t),
             "slots": {
                 "active": active_slots,
                 "total": total_slots,
@@ -621,20 +626,26 @@ class LocalAITelemetryService:
             },
             "hardware": hw,
         }
-        with self._snapshot_lock:
-            activity = self._progress.observe(
-                normalized_slots, generating if active_slots is not None or generating else None,
-                model_path if model_id else None,
-                (metrics_sample.prompt_tokens, metrics_sample.gen_tokens), t,
-                started_at=slots_started_at if slots_started_at is not None else metrics_started_at,
-            )
-            if activity is None and self._latest_live_snapshot is not None:
-                return deepcopy(self._latest_live_snapshot)
-            self._record_tokens(metrics_sample)
-            snapshot.update(activity or {})
-            snapshot["token_usage_24h"] = self.token_summary("live", t)
-            self._latest_live_snapshot = self._finish_live_snapshot(snapshot, measurements, model_order or poll_order)
+        # Activity needs monotonic observations. Measurements are ordered
+        # independently per endpoint and can still fill missing fields.
+        activity = self._progress.observe(
+            normalized_slots, generating if active_slots is not None or generating else None,
+            model_path if model_id else None,
+            (metrics_sample.prompt_tokens, metrics_sample.gen_tokens), t,
+            started_at=slots_started_at if slots_started_at is not None else metrics_started_at,
+        )
+        if (activity is None and self._latest_live_snapshot is not None
+                and model_id is None and not any(s.fields() for s in measurements)):
+            # No attributable measurements. Do not regress active slot counts
+            # or publish an older context point after a stalled response.
             return deepcopy(self._latest_live_snapshot)
+        self._record_tokens(metrics_sample)
+        snapshot.update(activity or {})
+        snapshot["token_usage_24h"] = self.token_summary("live", t)
+        result = self._finish_live_snapshot(snapshot, measurements, model_order or poll_order)
+        if activity is not None:
+            self._latest_live_snapshot = deepcopy(result)
+        return result
 
     async def _poll(self, http: httpx.AsyncClient, path: str, deadline: float | None) -> httpx.Response:
         if deadline is not None and asyncio.get_running_loop().time() >= deadline:
@@ -851,10 +862,10 @@ class LocalAITelemetryService:
     def _history(self) -> list[dict[str, Any]]:
         return [point for _, point in self._live_history]
 
-    def _add_history(self, sample: _Measurement, ctx_used: int | None, mem_used_gb: float | None) -> None:
+    def _add_history(self, sample: _Measurement, ctx_used: int | None, mem_used_gb: float | None, gpu: float | None) -> None:
         # Worker delivery can lag behind several polls. Keep the bounded chart
         # in measurement order even when every wall-clock timestamp is equal.
-        entry = (sample.order, sample.point(ctx_used, mem_used_gb))
+        entry = (sample.order, {**sample.point(ctx_used, mem_used_gb), "gpu_pct": gpu})
         if not self._live_history or self._live_history[-1][0] <= sample.order:
             self._live_history.append(entry)
         else:
@@ -888,7 +899,7 @@ class LocalAITelemetryService:
 
     def _record_measurements(
         self, measurements: list[_Measurement], model_order: int, *,
-        ctx_used: int | None = None, mem_used_gb: float | None = None,
+        ctx_used: int | None = None, mem_used_gb: float | None = None, gpu: float | None = None,
     ) -> bool:
         model = measurements[0].model
         if not self._select_model(model, model_order):
@@ -915,7 +926,7 @@ class LocalAITelemetryService:
                         changed = True
             newer = not self._live_history or sample.order > self._live_history[-1][0]
             if changed or sample.benchmark_order is not None or newer:
-                self._add_history(sample, ctx_used, mem_used_gb)
+                self._add_history(sample, ctx_used, mem_used_gb, gpu)
         return True
 
     def _source(self, key: str, sample: _Measurement) -> str:
@@ -932,7 +943,7 @@ class LocalAITelemetryService:
     ) -> dict[str, Any]:
         current = self._record_measurements(
             measurements, model_order, ctx_used=snap["model"]["ctx_used"],
-            mem_used_gb=snap["hardware"].get("unified_mem_used_gb"),
+            mem_used_gb=snap["hardware"].get("unified_mem_used_gb"), gpu=snap["hardware"].get("gpu_load_pct"),
         )
         snap["history"] = self._history() if current else []
         # Busy responses show exactly what their requests measured. Only an
@@ -977,7 +988,7 @@ class LocalAITelemetryService:
         try:
             async with httpx.AsyncClient(timeout=1.5) as http:
                 try:
-                    r = await self._poll(http, "/props", deadline)
+                    r = await self._poll(http, "/props", None)
                     if r.status_code == 200 and isinstance(r.json(), dict):
                         props = r.json()
                         path = llama_model_path(props)

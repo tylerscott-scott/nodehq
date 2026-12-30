@@ -1,3 +1,4 @@
+from inventory_fixture import mock_inventory
 import json
 import subprocess
 from dataclasses import replace
@@ -145,6 +146,7 @@ def stub_status_cli(monkeypatch: pytest.MonkeyPatch, primary: dict, app: dict | 
 
     monkeypatch.setattr(tailscale, "tailscale_cli", lambda: "tailscale")
     monkeypatch.setattr(tailscale, "_executable", lambda path: app is not None)
+    monkeypatch.setattr("nodehq.services.map_overlays.local_network", lambda: (None, None))
     monkeypatch.setattr(tailscale.subprocess, "run", run)
 
 
@@ -209,7 +211,7 @@ def test_live_endpoint_only_returns_normalized_times(client: TestClient, monkeyp
 @pytest.mark.parametrize("status", [None, {"Self": {"ID": "host"}}])
 def test_unjoined_lan_has_no_timestamps(monkeypatch: pytest.MonkeyPatch, status: dict | None) -> None:
     monkeypatch.setattr(fleet, "read_status", lambda: status)
-    monkeypatch.setattr(fleet, "_local_config", lambda: {"lan_devices": [{"id": "desk"}]})
+    mock_inventory(monkeypatch, {"lan_devices": [{"id": "desk"}]})
     devices = fleet.get_fleet_status(wol_allowlist=())[0]["devices"]
     lan = next(d for d in devices if d["id"] == "desk")
     assert lan["status"] == "not_joined"

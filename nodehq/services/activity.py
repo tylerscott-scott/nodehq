@@ -38,6 +38,7 @@ MESSAGES = {
     "transfer.started": "Transfer started",
     "transfer.complete": "Transfer complete",
     "transfer.canceled": "Transfer canceled",
+    "terminal.stop": "Terminal session stopped",
     "terminal.create": "Terminal session created",
     "terminal.attach": "Terminal connected",
     "terminal.input": "Terminal input sent",

@@ -4,7 +4,11 @@ A self-hosted Tailscale fleet dashboard, Local AI telemetry monitor, and Add-to-
 
 **[Try the live read-only demo →](https://nodehq.apps.grok.bot)** (no install or Tailscale required).
 
-<img src="docs/media/nodehq-hero-v1.2.0.png" width="1440" alt="NodeHQ Desktop and Mobile">
+<img src="docs/media/nodehq-hero-v1.3.0.png" width="1440" alt="NodeHQ Connections with device activity, key expiry and update counts">
+
+**[What’s new in 1.3.0](docs/RELEASE_NOTES_1.3.0.md)** · [Desktop and phone screenshots](docs/media/pr-proof/v1.3-rc/README.md)
+
+In **Connections**, green means online, gray means offline or not joined, and amber marks idle or stalled activity. Blue highlights controls, charts and update counts. Open **Live** to inspect hardware and history, **Map** to see routes and addresses, or the bell to review activity. External alert delivery is off by default.
 
 ## Quick Start (30 seconds)
 
@@ -39,11 +43,11 @@ After `nodehq init` finds Tailscale, `nodehq` starts the live dashboard on loopb
 
 
 <picture>
-  <source srcset="docs/media/nodehq-walkthrough-v1.2.0.webp" type="image/webp">
-  <img src="docs/media/nodehq-walkthrough-v1.2.0.png" width="1440" alt="NodeHQ Walkthrough">
+  <source srcset="docs/media/nodehq-walkthrough-v1.3.0.webp" type="image/webp">
+  <img src="docs/media/nodehq-walkthrough-v1.3.0.png" width="1440" alt="NodeHQ Walkthrough">
 </picture>
 
-[Watch the tour as an MP4 video](docs/media/nodehq-walkthrough-v1.2.0.mp4)
+[Watch the tour as an MP4 video](docs/media/nodehq-walkthrough-v1.3.0.mp4)
 
 Browse devices and their Direct or DERP relay links, copy a peer’s SSH command, monitor a local llama.cpp or Ollama server, open a host terminal, or use the shared folder, clipboard, Wake-on-LAN, and optional macOS screen controls. On iOS or Android, open your Tailscale Serve URL and tap **Add to Home Screen** for a standalone phone app.
 
@@ -63,7 +67,7 @@ Before configuring credentials or publishing with Serve, run the isolated previe
 NODEHQ_DEMO=1 NODEHQ_ALLOW_NO_AUTH=1 python -m nodehq
 ```
 
-Open `http://127.0.0.1:8840/`. The preview supplies simulated devices, a temporary file share and a sandbox terminal. No-auth requires `NODEHQ_DEMO=1`. It accepts a loopback peer and a Host of `localhost`, `127.0.0.1` or `[::1]`, optionally with a port. Tailscale identity, Funnel and forwarded headers are rejected, even from a loopback connection. Live screen capture, pointer control and tmux are unavailable in this mode. Stop the preview with Ctrl+C before starting the live dashboard.
+Open `http://127.0.0.1:8840/`. The preview supplies simulated devices, a temporary file share and a read-only Terminal notice. No-auth requires `NODEHQ_DEMO=1`. It accepts a loopback peer and a Host of `localhost`, `127.0.0.1` or `[::1]`, optionally with a port. Tailscale identity, Funnel and forwarded headers are rejected, even from a loopback connection. Live screen capture, pointer control and tmux are unavailable in this mode. Stop the preview with Ctrl+C before starting the live dashboard.
 
 ### Clipboard and pinned snippets
 
@@ -98,7 +102,7 @@ docker compose run --build --rm --no-deps -T nodehq sh -c '
 ' < devices.local.json
 ```
 
-For an instant local demo preview, set `NODEHQ_DEMO=1` and `NODEHQ_ALLOW_NO_AUTH=1` in `.env` (or uncomment those lines in `docker-compose.yml`). That preview is simulated, and demo uploads, clipboard, and terminal state can still be changed. For a strictly read-only demo, also set `NODEHQ_HOSTED_DEMO=1`, start the container, and open `http://127.0.0.1:8840/`. For live use, leave Demo off, set `TAILSCALE_ALLOWED_USERS` in `.env`, and run `tailscale serve --bg --https=8840 http://127.0.0.1:8840` on the Docker host. Use Device Settings for display changes. Restart after changing Wake-on-LAN targets. Check status with `docker compose ps`.
+For an instant local demo preview, set `NODEHQ_DEMO=1` and `NODEHQ_ALLOW_NO_AUTH=1` in `.env` (or uncomment those lines in `docker-compose.yml`). That preview is simulated, and demo uploads and clipboard entries can still be changed. For a strictly read-only demo, also set `NODEHQ_HOSTED_DEMO=1`, start the container, and open `http://127.0.0.1:8840/`. For live use, leave Demo off, set `TAILSCALE_ALLOWED_USERS` in `.env`, and run `tailscale serve --bg --https=8840 http://127.0.0.1:8840` on the Docker host. Use Device Settings for display changes. Restart after changing Wake-on-LAN targets. Check status with `docker compose ps`.
 
 Keep the Compose port mapping on `127.0.0.1:8840` and never publish `8840` publicly: Docker's port forwarder makes outside traffic look like it came from loopback. Live Docker mode needs access to the host's Tailscale, and `tailscale serve` runs on the Docker host.
 
@@ -165,6 +169,7 @@ In **Terminal**, choose **Stop** beside a session, verify its name, then choose 
 When opening a listed session over `/ws/terminal`, supply its exact `session` name, `session_id` and `generation`. The attachment and subsequent snapshots identify the displayed `pane_id`. Send the acknowledged `session`, `session_id`, `generation`, `pane_id` and allowlisted `key` to `POST /api/terminal/key`. Commands and keys stay on that pane when another tmux client changes focus. Input is blocked while tmux pane synchronization is enabled. If Create returns a confirmed `session` with `sessions: null`, refresh the list with GET before taking another action.
 
 Active items in `/api/terminal/sessions`, `/api/services` (Blender) and `/api/local-ai` include `progress_state` (`working` or `stalled`), `last_progress_at` (ISO 8601 UTC) and `idle_seconds`. NodeHQ uses tmux session and window activity times, the newest frame timestamp for unfinished renders, and token changes for active inference. Inference tracking starts with the first observed sample, runs in memory while telemetry is polled and resets when the job goes idle or NodeHQ restarts. Empty render folders, completed renders and idle models have no active badge.
+
 ### Phone alerts and activity timeline (v1.3)
 
 Open the bell in the top bar to see **Activity & Alerts**. Filter by device or event type, or choose **Unacknowledged** to review the alerts counted on the bell. Acknowledging an alert clears it for everyone on this hub. The event stays in the timeline.
@@ -201,13 +206,12 @@ Connections shows a warning on the host or a peer when its key has expired or fa
 
 If Tailscale requires sign-in and confirms the host key expired, Connections shows the host as offline and hides cached peers until the host reconnects.
 
-Live Connections refreshes every 30 seconds while visible, including any open device details. A request times out after 10 seconds so you can refresh again. Countdown and **Last seen** labels use the server's clock. Open a device to see exact dates and times in your local time zone.
+Live Connections refreshes every 30 seconds while visible, including any open device details. A fleet request times out after 12 seconds so you can refresh again. Countdown and **Last seen** labels use the server's clock. Open a device to see exact dates and times in your local time zone.
 
 Offline cards show **Last seen** even if the device recently exchanged traffic. If Tailscale supplies no usable time, the card shows **Offline**. In Demo, Workstation PC starts with four days left and the iPhone was last seen 14 minutes ago. Live settings do not affect these examples.
 
 Each device in `GET /api/fleet` includes `key_expiry` and `last_seen` as UTC ISO timestamps, `key_expires_in_days` as signed fractional days, and the booleans `key_expired` and `key_expiry_warning`. Missing, zero or invalid timestamps become `null`. If Tailscale reports `Expired: true`, NodeHQ shows **Key expired** even without a date. A conflicting future expiry and its countdown become `null`. Otherwise an unknown or disabled expiry produces no warning.
 
-### Devices and Wake-on-LAN
 ### Devices, Settings Screen, and Wake-on-LAN
 
 Open the **Device Settings** sheet from the top bar (sliders icon) to edit friendly display names (`aliases`), hardware icons (`icons` from the shipped set in `nodehq/static/devices/`), and Primary / Secondary or custom group labels (`primary`, `groups`) directly in the browser without hand-editing `devices.local.json`. Saving via `PUT /api/settings/devices` requires authenticated live access, writes `devices.local.json` atomically with `0600` permissions, preserves untouched sections such as `lan_devices` and Wake-on-LAN allowlists, logs an audit entry, and updates `/api/fleet` immediately without restarting the server. In Demo mode, the Settings sheet opens as a read-only preview and `PUT /api/settings/devices` returns `403`.
@@ -218,7 +222,7 @@ For API clients, fetch `GET /api/settings/devices` and send its `revision` and a
 
 You can also edit `devices.local.json` directly (or copy `devices.local.example.json` for manual setup) to customize names, icons, groups, and LAN devices. Add a LAN device under `lan_devices` with a stable `id`, exact hostname matches (case-insensitive), and its MAC address to allow Wake-on-LAN for that device. You can also supply a device-ID-to-MAC map in `WOL_ALLOWLIST_JSON` or `WOL_DEVICES_JSON`. The server loads Wake-on-LAN targets at startup. Clients request a wake by ID. The server looks up the destination in its own allowlist. Replace the example’s documentation-only address and placeholder MAC with the device’s actual LAN settings. Keep the local device file private. [Example device file](devices.local.example.json)
 
-### Hardware health in v1.4
+### Hardware health in v1.3
 
 Open **Connections → Live** for the dashboard host and any paired devices. The host panel works without a Local AI endpoint. The same readings appear in **Local AI** when configured. Demo mode uses synthetic readings only. Fleet, Local AI and the host endpoint use the same two-second demo sample. Simulated token usage stays in memory for a rolling 24 hours, including on a live server with `?demo=1`. Look for normal pressure and low swap on the Mac Studio and a disk warning on Workstation PC.
 
@@ -236,7 +240,7 @@ The Mac temperature probe uses IOKit in a short-lived isolated Python process. S
 
 **Healthy** means at least one disk reported a pass with no reported issues. Other disks may lack coverage. **Unknown** means no usable reading. **Warning** or **Failing** identifies an issue to investigate on the device. No elevation, repairs or disk self-tests are requested. Volume names, serial numbers, command output and errors stay off the wire.
 
-The authenticated `/api/fleet` response includes a cached host `hardware` object (initially `pending`) and any paired readings under `devices[].helper`. `/api/telemetry/host` refreshes the host independently. Live and Local AI clear host readings on a failed refresh, a three-second request timeout or expiry. The 30-second freshness limit includes collection, cache age, transit and sleep. A sample generation prevents older replies from replacing newer disk warnings. The dashboard requests optional hardware fields with `X-NodeHQ-Hardware: 1` on the existing authenticated helper request. Older helpers still supply the original readings. Requests without this header keep the original command-free v1 format.
+The authenticated `/api/fleet` response includes a cached host `hardware` object (initially `pending`) and any paired readings under `devices[].helper`. `/api/telemetry/hardware` refreshes the host independently. Live and Local AI clear host readings on a failed refresh, a three-second request timeout or expiry. The 30-second freshness limit includes collection, cache age, transit and sleep. A sample generation prevents older replies from replacing newer disk warnings. The dashboard requests optional hardware fields with `X-NodeHQ-Hardware: 1` on the existing authenticated helper request. Older helpers still supply the original readings. Network rates and updates use separate `X-NodeHQ-Network: 1` and `X-NodeHQ-Updates: 1` headers. A request without any of these headers keeps the original command-free v1 format.
 
 ### Optional live stats from other devices
 
@@ -291,11 +295,12 @@ NodeHQ accepts loopback or a numeric address currently listed for the paired dev
 Refresh Connections, select **Live** and expand **Other Tailnet Nodes** if needed. The visible view polls again five seconds after each attempt. After 2.5 seconds the dashboard returns available readings while slower helpers finish in the background. A dash marks an unavailable counter, including a provider that takes longer than 650 ms or whole-system CPU on Windows machines with multiple processor groups. **Stale** means the sample time differs from the dashboard server clock by at least 30 seconds. The browser counts request time and time asleep and keeps the earliest expiry when the same reading arrives again. **Helper offline** covers verification failures, failed authentication and timeouts. Both keep the last good readings. Check the device clocks, Tailscale status, bind address and token. To unpair, remove the entry, refresh Connections and stop the helper.
 
 If discovery fails, Live keeps the last readings for unchanged pairings and marks them offline. While remote cards are polling, the dashboard retries discovery at most once every five seconds. An incomplete device list triggers a browser refresh after 5, 10, 20 and then 30 seconds between attempts. A fleet request times out after 12 seconds, including the response body. Removing or replacing a pairing clears its old readings.
+
 ### Device card sparklines
 
 In **Connections → Library** or **Live**, each card shows recent CPU and RAM percentages and network traffic when available. The solid blue line shows received bytes per second (Rx). The dashed slate line shows sent bytes per second (Tx) on the same scale. A dot represents one reading. A dash means the latest reading is missing. Unavailable series and offline cards have no chart. Compact rows stay unchanged.
 
-Install the optional `telemetry` extra on the host and psutil on each helper where you want network rates. NodeHQ divides the change in system-wide byte counters by elapsed monotonic time. The first reading, a counter reset or a missing provider produces a null rate. Older helpers still provide their original metrics. Demo uses repeatable simulated readings for joined devices and never samples live counters.
+Install the optional `telemetry` extra on the host and psutil on each helper where you want network rates. NodeHQ divides the change in system-wide byte counters by elapsed monotonic time. The first reading, a counter reset or a missing provider produces a null rate. Older helpers still provide their original metrics. Demo uses repeatable simulated readings for online and idle devices and never samples live counters.
 
 The existing authenticated `GET /api/fleet?points=24` response includes an optional `sparklines` object on each device. Request 1–60 readings per device (default 24). Arrays use the same oldest-first `ts` sequence and include only available fields from `cpu_percent`, `memory_percent`, `net_rx_bps` and `net_tx_bps`. Missing readings within an array are null. Cards update from the host and batch helper polls without a history request per device.
 
@@ -310,7 +315,8 @@ Each dashboard process keeps up to 4,320 readings per device in memory for up to
 Until the fleet identifies this host, local readings stay private. If Tailscale status becomes unavailable, NodeHQ pauses history collection and hides the saved readings. When the fleet and helper configuration recover, only matching devices and pairings regain their history. During a temporary outage, `GET /api/fleet/helpers` returns HTTP 503 with a five-second retry interval. A successful empty response means there are no paired helpers for the current fleet.
 
 The dashboard's access rules apply to `GET /api/fleet/{device_id}/history?window=1h`. Use the `id` from `GET /api/fleet`. The response includes `device_id`, `window`, `points` and a `summary` for percentage metrics. Each point contains `ts` (Unix seconds), `cpu_percent`, `memory_percent`, `disk_percent` and `gpu_percent` (0–100 or null), plus `net_rx_bps` and `net_tx_bps` (bytes per second or null). The current host sample is available at `GET /api/telemetry/host`. Reading history alone never polls a device. Unknown IDs return an empty series.
-### Updates & Uptime (v1.4)
+
+### Updates & Uptime (v1.3)
 
 Open a device in **Connections** or choose **Options**. The blue badge counts known pending OS updates plus one if Tailscale reports a newer client. A required reboot appears separately. A missing badge can mean the device has no update information. In demo mode, open **Other Tailnet Nodes → Linux Mini PC** to see a simulated pending reboot.
 
@@ -329,7 +335,7 @@ Each machine caches local checks in memory for 15 minutes, including unavailable
 
 ### Network map labels
 
-Open **Map** (Tailnet Constellation) and choose a label above the devices. Every device always shows its name and subtitle. **Host** shows only those. Choosing IP, Wi-Fi, Latency or MAC adds a smaller line beneath each device's name and subtitle. Use Tab and the arrow keys to switch labels. The browser remembers just the selection when local storage is available. Devices without a reading keep their name and subtitle. Connection lines show whether each link is Direct or Relay, with its latency when available. Select a device to see its details.
+Open **Map** (Tailnet Constellation) and choose a label above the devices. The first line always shows the device name. **Host** adds its subtitle. Choose **IP**, **Wi-Fi**, **Latency** or **MAC** to replace the subtitle with a smaller reading on the second line. Use Tab and the arrow keys to switch labels. The browser remembers just the selection when local storage is available. Devices without a reading keep their name and subtitle. Connection lines show whether each link is Direct or Relay, with its latency when available. Select a device to see its details.
 
 | Label | Source |
 | --- | --- |
@@ -364,18 +370,9 @@ swift build -c release
 
 `swift run nodehq-notch` also launches it. See [companion/macos-notch/README.md](companion/macos-notch/README.md) for settings and smoke flags.
 
-## Roadmap
-
-v1.2.0 adds an [optional live stats helper](#optional-live-stats-from-other-devices) for Macs, Windows PCs and Linux machines on your tailnet.
-
-Coming next:
-
-1. Real service controls and a live log viewer for Docker, systemd, and launchd.
-2. Offline, render, and disk push alerts (Add-to-Home-Screen phone PWA is already shipped in v1.0).
-
 ## Privacy & Disclaimer
 
-- **No telemetry or tracking:** NodeHQ runs locally on your own hardware and sends no analytics, usage telemetry, or personal data to the author or third parties.
+- **No telemetry or tracking:** NodeHQ runs locally on your own hardware and sends no analytics or usage telemetry to the author. If you configure an alert receiver, NodeHQ sends the documented messages to that receiver.
 - **Public demo:** The hosted read-only demo at [nodehq.apps.grok.bot](https://nodehq.apps.grok.bot) serves simulated sample data only, requires no login, and stores no user input (standard hosting access logs may still apply on the hosting provider).
 - **Use at your own risk:** NodeHQ is open-source software provided "as is" under the [MIT License](LICENSE), without warranty of any kind. You are solely responsible for securing your own machines, Tailscale network, and access controls.
 - **Not affiliated with Tailscale:** NodeHQ is an independent open-source project and is not affiliated with, sponsored by, or endorsed by Tailscale Inc.

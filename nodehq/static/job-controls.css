@@ -30,10 +30,11 @@
   border: 1px solid #b6d8fb;
   box-shadow: inset 0 1px 0 #fff;
 }
+.job-progress[data-state="working"] { border-color: #10B981; }
 .job-progress[data-state="stalled"] {
   color: #07162e;
   background: #fff;
-  border-color: #0057c2;
+  border-color: #a65a00;
   font-weight: 700;
 }
 #panel-services .card-head-row, #slot-list .card-head-row { flex-wrap: wrap; gap: 8px; }

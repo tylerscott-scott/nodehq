@@ -1,210 +1,35 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
-import { runInNewContext } from "node:vm";
+import { renderMap } from "./fixture-map.mjs";
+import { layoutConstellation } from "../nodehq/static/map-overlays.js";
 
-function constellationFixture({ width = 1440, hidden = false } = {}) {
-  const app = readFileSync("nodehq/static/app.js", "utf8");
-  const start = app.indexOf("/* ---------- ANIMATED SVG TAILNET CONSTELLATION MAP ---------- */");
-  const end = app.indexOf("async function fetchTopology() {");
-  assert.ok(start >= 0 && end > start, "Could not locate Constellation block in app.js");
-
-  const attrs = new Map();
-  const classes = new Set();
-  const elements = {
-    "constellation-empty": { hidden: true, textContent: "" },
-    "constellation-focus-card": { hidden: false },
-    "constellation-links-list": { innerHTML: "" },
-    "focus-node-title": { textContent: "" },
-    "focus-node-sub": { textContent: "" },
-  };
-
-  function parseTagAttrs(raw) {
-    const out = {};
-    for (const m of raw.matchAll(/([\w:-]+)="([^"]*)"/g)) out[m[1]] = m[2];
-    return out;
-  }
-
-  function decodeHtml(str) {
-    return str
-      .replaceAll("&amp;", "&")
-      .replaceAll("&lt;", "<")
-      .replaceAll("&gt;", ">")
-      .replaceAll("&quot;", '"')
-      .replaceAll("&#39;", "'");
-  }
-
-  function measureText(text, fontSize, fontWeight) {
-    if (hidden) return { x: 0, y: 0, width: 0, height: 0 };
-    const factor = fontWeight >= 700 ? 0.59 : fontWeight >= 600 ? 0.56 : 0.53;
-    const width = text.length * fontSize * factor;
-    const height = fontSize * 1.15;
-    return { width, height };
-  }
-
-  function parseSvg(html) {
-    const nodes = [];
-    const pills = [];
-    const textEls = [];
-
-    for (const m of html.matchAll(/<g class="const-node"([^>]*)>([\s\S]*?)<\/g>/g)) {
-      const gAttrs = parseTagAttrs(m[1]);
-      const body = m[2];
-      const discMatch = body.match(/<circle class="const-node-disc"([^>]*)\/>/);
-      const titleMatch = body.match(/<text class="const-node-title"([^>]*)>([\s\S]*?)<\/text>/);
-      const subMatch = body.match(/<text class="const-node-sub"([^>]*)>([\s\S]*?)<\/text>/);
-      const disc = discMatch ? parseTagAttrs(discMatch[1]) : {};
-      const titleAttrs = titleMatch ? parseTagAttrs(titleMatch[1]) : {};
-      const subAttrs = subMatch ? parseTagAttrs(subMatch[1]) : {};
-      const titleText = titleMatch ? decodeHtml(titleMatch[2]) : "";
-      const subText = subMatch ? decodeHtml(subMatch[2]) : "";
-
-      const makeTextNode = (cls, tAttrs, text) => {
-        const fs = Number(tAttrs["font-size"] || 12);
-        const fw = Number(tAttrs["font-weight"] || 400);
-        const x = Number(tAttrs.x || 0);
-        const y = Number(tAttrs.y || 0);
-        const el = {
-          className: cls,
-          textContent: text,
-          getAttribute: (k) => tAttrs[k] ?? null,
-          getBBox: () => {
-            if (hidden) return { x: 0, y: 0, width: 0, height: 0 };
-            const mSize = measureText(text, fs, fw);
-            const anchor = tAttrs["text-anchor"] || "start";
-            const left = anchor === "middle" ? x - mSize.width / 2 : anchor === "end" ? x - mSize.width : x;
-            return { x: left, y: y - fs * 0.88, width: mSize.width, height: mSize.height };
-          },
-          realBox: () => {
-            const factor = fw >= 700 ? 0.59 : fw >= 600 ? 0.56 : 0.53;
-            const w = text.length * fs * factor;
-            const h = fs * 1.15;
-            const anchor = tAttrs["text-anchor"] || "start";
-            const left = anchor === "middle" ? x - w / 2 : anchor === "end" ? x - w : x;
-            return { x: left, y: y - fs * 0.88, w, h };
-          },
-        };
-        textEls.push(el);
-        return el;
-      };
-
-      const titleEl = makeTextNode("const-node-title", titleAttrs, titleText);
-      const subEl = makeTextNode("const-node-sub", subAttrs, subText);
-      nodes.push({
-        dataset: { nodeId: gAttrs["data-node-id"] },
-        circle: { x: Number(disc.cx || 0), y: Number(disc.cy || 0), r: Number(disc.r || 0) },
-        title: titleEl,
-        sub: subEl,
-        addEventListener() {},
-      });
-    }
-
-    for (const m of html.matchAll(/<g class="const-pill"([^>]*)>([\s\S]*?)<\/g>/g)) {
-      const gAttrs = parseTagAttrs(m[1]);
-      const body = m[2];
-      const bgMatch = body.match(/<rect class="const-pill-bg"([^>]*)\/>/);
-      const txtMatch = body.match(/<text class="const-pill-text"([^>]*)>([\s\S]*?)<\/text>/);
-      const bgAttrs = bgMatch ? parseTagAttrs(bgMatch[1]) : {};
-      const txtAttrs = txtMatch ? parseTagAttrs(txtMatch[1]) : {};
-      const txt = txtMatch ? decodeHtml(txtMatch[2]) : "";
-      const fs = Number(txtAttrs["font-size"] || 10.5);
-      const fw = Number(txtAttrs["font-weight"] || 600);
-      const textW = txt.length * fs * (fw >= 600 ? 0.56 : 0.53);
-      pills.push({
-        to: gAttrs["data-link-to"],
-        text: txt,
-        bg: {
-          x: Number(bgAttrs.x || 0),
-          y: Number(bgAttrs.y || 0),
-          w: Number(bgAttrs.width || 0),
-          h: Number(bgAttrs.height || 0),
-        },
-        textW,
-      });
-    }
-
-    return { nodes, pills, textEls };
-  }
-
-  let parsed = { nodes: [], pills: [], textEls: [] };
-  let rawHtml = "";
-  const svg = {
-    setAttribute: (k, v) => attrs.set(k, String(v)),
-    getAttribute: (k) => attrs.get(k) ?? null,
-    getBoundingClientRect: () => (hidden ? { width: 0, height: 0 } : { width: width <= 640 ? 340 : 920, height: 540 }),
-    classList: {
-      toggle: (c, force) => (force ? classes.add(c) : classes.delete(c)),
-      contains: (c) => classes.has(c),
-    },
-    get innerHTML() {
-      return rawHtml;
-    },
-    set innerHTML(val) {
-      rawHtml = String(val);
-      parsed = parseSvg(rawHtml);
-    },
-    querySelectorAll(sel) {
-      if (sel === ".const-node-title, .const-node-sub") return parsed.textEls;
-      if (sel === ".const-node") return parsed.nodes;
-      return [];
-    },
-  };
-
-  const context = {
-    window: { innerWidth: width },
-    state: { lastTopology: null },
-    qs: (id) => (id === "constellation-svg" ? svg : elements[id]),
-    safeUrl: (u) => (typeof u === "string" && u.startsWith("/") ? u : ""),
-    escapeHtml: (s) =>
-      String(s ?? "")
-        .replaceAll("&", "&amp;")
-        .replaceAll("<", "&lt;")
-        .replaceAll(">", "&gt;")
-        .replaceAll('"', "&quot;"),
-    statusLabel: (s) => String(s || "Unknown"),
-    clearWolToast() {},
-    chartPalette: () => ({
-      line: "#0066D6",
-      direct: "#0066D6",
-      relay: "#0284C7",
-      labelBg: "rgba(255,255,255,0.92)",
-      labelText: "#0B1B33",
-      unlinked: "rgba(11,27,51,0.35)",
-      nodeText: "#0B1B33",
-      nodeSub: "#334155",
-      online: "#10B981",
-      idle: "#0284C7",
-      offline: "#64748B",
-    }),
-    Math,
-    Map,
-    Set,
-    Number,
-    String,
-    Object,
-    Array,
-  };
-
-  runInNewContext(app.slice(start, end), context);
-
-  return {
-    render(data) {
-      context.renderTopology(data);
-      const vb = (svg.getAttribute("viewBox") || "0 0 0 0").split(/\s+/).map(Number);
-      return {
-        viewBox: { w: vb[2], h: vb[3] },
-        nodes: parsed.nodes.map((n) => ({
-          id: n.dataset.nodeId,
-          circle: n.circle,
-          title: n.title.realBox(),
-          sub: n.sub.realBox(),
-          titleText: n.title.textContent,
-          subText: n.sub.textContent,
-        })),
-        pills: parsed.pills,
-      };
-    },
-  };
+function constellationFixture({ width, hidden }) {
+  return { render(data) {
+    const mobile = width <= 640;
+    const { svg } = renderMap({ data, mobile, hidden, mode: "host" });
+    const layout = layoutConstellation(data.nodes, mobile);
+    const box = (el, scale, height) => {
+      const w = el.textContent.length * scale;
+      return { x: +el.attrs.x - w / 2, y: +el.attrs.y - height + 3, w, h: height };
+    };
+    return {
+      viewBox: { w: layout.width, h: layout.height },
+      nodes: svg.querySelectorAll(".const-node").map(g => {
+        const title = g.querySelector(".const-node-title");
+        const sub = g.querySelector(".const-node-sub");
+        const id = g.dataset.nodeId;
+        return { id, circle: layout.placed.find(n => n.id === id),
+          title: box(title, 7, 14), sub: box(sub, 5.5, 12),
+          titleText: title.textContent, subText: sub.textContent };
+      }),
+      pills: svg.querySelectorAll(".const-pill").map(g => {
+        const bg = g.querySelector(".const-pill-bg").attrs;
+        const text = g.querySelector(".const-pill-text").textContent;
+        return { to: g.attrs["data-link-to"], text, textW: text.length * 6,
+          bg: { x: +bg.x, y: +bg.y, w: +bg.width, h: +bg.height } };
+      }),
+    };
+  }};
 }
 
 function rectsOverlap(a, b, pad = 0) {

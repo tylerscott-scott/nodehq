@@ -418,7 +418,7 @@ def test_extended_and_original_contracts(monkeypatch):
     })
     monkeypatch.setattr(metrics, "_details", details)
     monkeypatch.setattr(metrics, "_health_workers", {key: metrics._Worker() for key in metrics._health_workers})
-    old = metrics.collect(providers)
+    old = metrics.collect(providers, network=False)
     assert old.keys() == legacy_sample().keys()
     assert remote_helper.validate(old)["gpu_pct"] is None
     details.assert_not_called()

@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
 from fastapi.testclient import TestClient
+from status_palette import STATUS_RGB
 import pytest
 
 from helper_network import authorized, network, reply, sample
@@ -355,7 +356,7 @@ def test_synthetic_windows_identity_and_uptime(settings, monkeypatch, mode):
             response = client.get("/api/telemetry/windows", params={"demo": int(mode == "query")})
             assert response.status_code == 200 and cfg.windows_agent_hostname not in response.text
             data = response.json()
-            assert data["hostname"] == data["source_host"] == "Windows PC"
+            assert data["hostname"] == data["source_host"] == "Windows-PC"
             boot = datetime.fromisoformat(data["updates"]["boot_time"]).timestamp()
             assert data["uptime_seconds"] == data["updates"]["uptime_seconds"] == clock.time() - boot
             return boot
@@ -433,4 +434,4 @@ def test_dashboard_palette_excludes_orange_and_purple(asset):
         hue, saturation, _ = rgb_to_hsv(*(channel / 255 for channel in rgb))
         if saturation:
             degrees = hue * 360
-            assert not (15 <= degrees <= 55 or 245 <= degrees <= 315), (asset, rgb)
+            assert tuple(rgb) in STATUS_RGB or not (15 <= degrees <= 55 or 245 <= degrees <= 315), (asset, rgb)

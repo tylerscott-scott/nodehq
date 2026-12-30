@@ -190,7 +190,7 @@ def test_local_ai_snapshot_does_not_reprobe_unknown_model(client, monkeypatch):
     snap = client.get("/api/local-ai").json()
     assert snap["reachable"] and not snap["models"]["models"]
     assert paths.count("/props") == 1 and "/api/ps" not in paths
-    assert snap["hardware"]["instance_id"] == client.get("/api/telemetry/host").json()["instance_id"]
+    assert snap["hardware"]["instance_id"] == client.get("/api/telemetry/hardware").json()["instance_id"]
 
 
 @pytest.mark.anyio

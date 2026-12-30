@@ -1,0 +1,29 @@
+# NodeHQ 1.3.0 release candidate
+
+| Where to look | What changed | Source |
+| --- | --- | --- |
+| Connections | See expiring keys and when an offline device was last seen. | #20 |
+| Home and Terminal | Check stalled jobs. Stop a listed tmux session after confirming its identity. | #21 |
+| Activity & Alerts | Review events and acknowledge alerts. Browser, ntfy and webhook delivery are opt-in. | #22 |
+| Device Settings | Edit display names, icons, groups and placement. Concurrent edits require a refresh. | #23 |
+| Live → History | Inspect 15 minutes, one hour or six hours of in-memory readings. | #24 |
+| Live and Local AI | See supported Apple silicon, GPU, memory pressure, temperature and SMART readings. | #25 |
+| Device options | Check pending OS and Tailscale updates, reboot status and uptime. | #27 |
+| Map | Keep device names visible while switching between subtitles, IP, Wi-Fi, latency and MAC. | #28 |
+| Library and Live | Read CPU, RAM and network trends on the cards. Offline cards omit current charts. | #29 |
+
+## Integration fixes
+
+- Online indicators are green, offline indicators are gray, and idle or stalled indicators are amber. The network graph has space around its Rx and Tx values.
+- The six-device phone map fits above navigation. Direct and Relay labels avoid device text, including the iPad route below Mac Studio. This preserves the collision fix from #33.
+- Demo Terminal retains the read-only notice from #34 and opens no terminal WebSocket. The sample gaming system is **Alienware PC**.
+- Interrupted discovery hides history until ownership can be confirmed. A replacement device starts a new series. Reusing a cached hardware sample no longer resets its age.
+- Stopping a session adds a fixed message to the timeline without including the session name. Access denial clears activity and pending notifications.
+
+## Upgrading
+
+Install the new package using the [README](../README.md). Docker users should follow the [configuration volume migration](../README.md#docker) before starting the updated container. Back up the current private configuration first. Existing helpers keep reporting basic counters. Upgrade helpers to receive the optional hardware, network and update fields. Missing readings stay unavailable.
+
+The release excludes the device allowlist and access-control changes in #26. No alert receiver is enabled by an upgrade.
+
+[Browse the desktop and phone walkthrough](media/pr-proof/v1.3-rc/README.md)

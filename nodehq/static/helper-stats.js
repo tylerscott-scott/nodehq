@@ -267,6 +267,10 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
     } else if (!demo && device.is_self && !device.helper) {
       hostCards.push({element: card, device});
     } else {
+      if (demo && device.helper) {
+        const panel = card.querySelector(".hardware-health");
+        if (panel) showHealth(panel, device.helper);
+      }
       renderSparklines(card, device, demo);
     }
   }

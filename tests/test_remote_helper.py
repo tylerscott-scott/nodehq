@@ -460,7 +460,12 @@ async def test_superseded_discovery_cannot_suspend_or_unpair(settings, monkeypat
         older = asyncio.create_task(client.get("/api/fleet"))
         try:
             assert await asyncio.to_thread(entered.wait, 1)
-            newer = (await client.get("/api/fleet")).json()
+            # Browser and alert monitor use the same serialized status read.
+            # Queue the next discovery before releasing the older read.
+            request = asyncio.create_task(client.get("/api/fleet"))
+            await asyncio.sleep(0)
+            release.set()
+            newer = (await request).json()
             pending = newer["devices"][1]["helper"]
         finally:
             release.set()
@@ -1217,7 +1222,7 @@ async def test_completed_validation_must_match_current_inventory(settings, monke
     paired = json.dumps({"helpers": {"peer": pair}})
     path.write_text("{}" if adding else paired)
     stats = remote.HelperStats()
-    monkeypatch.setattr("nodehq.main.HelperStats", lambda *args: stats)
+    monkeypatch.setattr("nodehq.main.HelperStats", lambda *args, **kwargs: stats)
     generation = remote._generation
 
     def slow():

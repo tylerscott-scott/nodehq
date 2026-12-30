@@ -92,7 +92,7 @@ def test_host_and_helper_collect_only_rates_when_requested(monkeypatch):
     read.assert_called_once_with()
     accepted = remote_helper.validate(sample)
     assert (accepted["net_rx_bps"], accepted["net_tx_bps"]) == (125.5, None)
-    monkeypatch.setattr(metrics, "collect", lambda: sample)
+    monkeypatch.setattr(metrics, "collect", lambda **kwargs: sample)
     point = telemetry.collect_host_stats()
     assert (point.cpu_percent, point.memory_percent, point.net_rx_bps, point.net_tx_bps) == (0, 50, 125.5, None)
 
@@ -460,7 +460,7 @@ def test_demo_cards_are_repeatable_and_isolated(monkeypatch, settings, mode):
 
         cards = batch()
         assert cards == batch()
-        assert set(cards) == {"workstation", "windows-pc", "mini-pc", "iphone", "ipad"}
+        assert set(cards) == {"workstation", "windows-pc", "mini-pc", "ipad"}  # Offline phone has no live data.
         assert cards["workstation"] != cards["windows-pc"]
         for series in cards.values():
             assert set(series) == {"ts", "cpu_percent", "memory_percent", "net_rx_bps", "net_tx_bps"}

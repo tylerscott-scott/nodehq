@@ -73,7 +73,7 @@ test("a slow poll completes before scheduling another, and a hung request aborts
 });
 
 test("dashboard and worker agree on every demo parameter, including mixed values", async () => {
-  const app = { window: { addEventListener() {} } };
+  const app = { createPoll: () => ({}), initJobControls: () => ({}), window: { addEventListener() {} } };
   runInNewContext(script("app.js").replace(/^import .*$/gm, "").replace(/^init\(\);$/m, ""), app);
   for (const [query, demo] of [
     ["", false], ["demo=0", false], ["demo=false&demo=off", false],

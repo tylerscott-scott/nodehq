@@ -67,7 +67,7 @@ def ambiguous_qr_resolution():
     // Extract and test resolveDeviceForHash from app.js so exact ID wins before hostname/name slugs.
     const appSrc = fs.readFileSync("./nodehq/static/app.js", "utf8");
     const start = appSrc.indexOf("function slugifyFragment(");
-    const end = appSrc.indexOf("let lastFocusedDeviceHash");
+    const end = appSrc.indexOf("let handledDeviceHash");
     if (start < 0 || end <= start) {
       throw new Error("Could not locate resolveDeviceForHash in app.js");
     }

@@ -1,13 +1,4 @@
-import {
-  initMapOverlays,
-  drawMapLabels,
-  layoutConstellation,
-  routeLink,
-  stampLatencyAge,
-  freshLatencyMs,
-  nextLatencyExpiryMs,
-  resolveTopologyNode,
-} from "./map-overlays.js";
+import { initMapOverlays, drawMapLabels, layoutConstellation, routeLink, stampLatencyAge, freshLatencyMs, nextLatencyExpiryMs, resolveTopologyNode } from "./map-overlays.js";
 import { initClipboard } from "./clipboard.js";
 import { deviceTimesHTML, refreshDeviceTimes, syncDeviceClock } from "./device-times.js";
 import { initActivity } from "./alerts-timeline.js";
@@ -138,7 +129,7 @@ function syncDemoUI() {
     [...requestErrors.values()].some(message => message.startsWith("Access denied"));
   const active = lastFleet?.tailnet && lastFleet.tailnet !== "unavailable" &&
     lastFleet.devices?.some(device => device.is_self && device.status === "online");
-  const dot = disconnected ? "dot-gray" : state.demo ? "dot-info" : active ? "dot-online" : "dot-gray";
+  const dot = disconnected ? "dot-gray" : state.demo ? "dot-info" : active ? "dot-green" : "dot-gray";
   const label = disconnected ? "Disconnected" : state.readOnly ? "Read-only demo" : state.demo ? "Demo" : "Live";
   const detail = disconnected ? "Disconnected" : state.readOnly ? "Public read-only sample fleet" : state.demo ? "Simulated tailnet" :
     active ? "Tailscale active" : "Tailscale unavailable";
@@ -154,25 +145,14 @@ function syncDemoUI() {
 function chartPalette() {
   if (document.body.classList.contains("theme-glacier")) {
     return {
-      line: "var(--chart-line)",
-      fill: "var(--chart-fill)",
+      line: "#0066D6",
+      fill: "#007AFF",
       dotStroke: "#ffffff",
       grid: "rgba(11,27,51,0.12)",
       axis: "#334155",
       waiting: "#334155",
       baseline: "#0369A1",
       baselineText: "#075985",
-      direct: "#0066D6",
-      relay: "#0369A1",
-      labelBg: "rgba(255,255,255,0.92)",
-      labelText: "#0B1B33",
-      unlinked: "rgba(11,27,51,0.35)",
-      nodeFill: "rgba(255,255,255,0.88)",
-      nodeText: "#0B1B33",
-      nodeSub: "#334155",
-      online: "#0057C2",
-      idle: "#0284C7",
-      offline: "#64748B",
     };
   }
   return {
@@ -184,17 +164,6 @@ function chartPalette() {
     waiting: "rgba(255,255,255,0.6)",
     baseline: "#c4d5eb",
     baselineText: "#e3f3ff",
-    direct: "#91dfff",
-    relay: "#c4d5eb",
-    labelBg: "rgba(8,22,40,0.82)",
-    labelText: "#fff",
-    unlinked: "rgba(255,255,255,0.25)",
-    nodeFill: "rgba(255,255,255,0.14)",
-    nodeText: "#fff",
-    nodeSub: "rgba(255,255,255,0.65)",
-    online: "#91dfff",
-    idle: "#c4d5eb",
-    offline: "#9ca3af",
   };
 }
 
@@ -258,8 +227,8 @@ function switchTab(tabName) {
 
 /* ---------- CONNECTIONS HOME (Apple Liquid Glass Squircle Cards) ---------- */
 function dotClassFor(status) {
-  if (status === "online") return "dot-online";
-  if (status === "idle" || status === "degraded") return "dot-info";
+  if (status === "online") return "dot-green";
+  if (["idle", "degraded", "stalled", "warning"].includes(status)) return "dot-amber";
   return "dot-gray";
 }
 
@@ -614,12 +583,6 @@ function renderFleet(data, started) {
       renderFleet(lastFleet);
     });
   }
-  if (cmdState.open) {
-    const device = findFleetDevice(cmdState.deviceId);
-    if (cmdState.deviceId && !device) return closeCmdPalette();
-    if (device) setDeviceMenuHeader(device);
-    renderCmdList({ preserveSelection: true });
-  }
 }
 
 function pollLiveFleet() {
@@ -686,7 +649,7 @@ async function loadFleet(request) {
     // Only an overlapping inventory can predate a change confirmed by the poll.
     if (fleet.mode === "live" && conflictsWithPoll(fleet, request.changes)) return fetchFleet();
     if (fleet.mode === "live" && lastFleet?.mode === "live") retainOfflineCards(fleet, lastFleet);
-    if (fleet.helpers_pending || fleet.discovery_pending) retryFleet();
+    if (fleet.mode === "live" && (fleet.helpers_pending || fleet.discovery_pending || fleet.helpers_unavailable)) retryFleet();
     else retryDelay = 0;
     setRequestError("/api/fleet", "");
     stampLatencyAge(fleet.devices, fleet.updated_at);
@@ -734,12 +697,9 @@ function clearDeviceDetails() {
   }
 }
 
-function handleFleetAuthDenied() {
-  denyFleetAccess(403);
-}
-
 function denyFleetAccess(status) {
-  topologyAppliedSeq = ++topologyReqSeq;
+  topologyController?.abort();
+  ++topologyReqSeq;
   clearLatencyExpiryTimer();
   clearTopology();
   clearDeviceDetails();
@@ -969,11 +929,11 @@ function renderLocalAI(data) {
   // Full Local AI View
   qs("local-ai-source-badge").textContent = isDemo ? "DEMO" : "LIVE";
   qs("local-ai-source-badge").className = "glass-badge " + (isDemo ? "badge-info" : "badge-mint");
-  qs("local-ai-status-badge").classList.toggle("badge-mint", Boolean(data.reachable));
+  qs("local-ai-status-badge").className = "glass-badge " + (data.reachable ? "badge-active" : "badge-offline");
   qs("local-ai-status-badge").textContent = data.reachable ? "Healthy" : "Unreachable";
   qs("local-ai-model-name").textContent = model.name || "No active model";
   qs("local-ai-model-sub").textContent = [model.accelerator, model.quant].filter(Boolean).join(" · ") || "—";
-  qs("side-local-ai-block").querySelector(".status-dot").className = "status-dot " + (data.reachable ? "dot-online" : "dot-gray");
+  qs("side-local-ai-block").querySelector(".status-dot").className = "status-dot " + (data.reachable ? "dot-green" : "dot-gray");
   qs("local-ai-offline-banner").classList.toggle("hidden", data.reachable || isDemo);
 
   qs("kpi-gen-tps").textContent = formatMetric(perf.gen_tps);
@@ -1010,7 +970,7 @@ function renderLocalAI(data) {
       const pct = s.n_ctx > 0 ? Math.min(100, (s.tokens_used / s.n_ctx) * 100) : 0;
       return (
         '<div class="list-row"><div class="card-head-row"><strong class="mono">Slot ' + escapeHtml(s.id) +
-        '</strong><span class="glass-badge ' + (s.state === "generating" ? "badge-active" : "") + '">' + escapeHtml(s.state) + "</span></div>" +
+        '</strong><span class="glass-badge ' + (s.state === "generating" ? "badge-active" : s.state === "idle" ? "badge-idle" : "") + '">' + escapeHtml(s.state) + "</span></div>" +
         '<div class="side-k">' + escapeHtml(s.task) + " · " + formatMetric(s.gen_tps, 1, " tok/s") + "</div>" +
         '<div class="thin-bar"><div class="thin-bar-fill" style="width:' + pct.toFixed(1) + '%"></div></div></div>'
       );
@@ -1088,6 +1048,13 @@ async function handleModelSwitch(modelId) {
   }
 }
 
+function speedTestStatus(label, badge) {
+  const el = qs("speedtest-badge");
+  if (!el) return;
+  el.textContent = label;
+  el.className = "glass-badge " + badge;
+}
+
 async function runSpeedTest() {
   if (state.readOnly) return;
   const btns = [qs("run-speedtest-btn"), qs("side-speedtest-btn")].filter(Boolean);
@@ -1096,7 +1063,7 @@ async function runSpeedTest() {
     b.dataset.origText = b.dataset.origText || b.textContent;
     b.textContent = "Running…";
   });
-  if (qs("speedtest-badge")) qs("speedtest-badge").textContent = "Running";
+  speedTestStatus("Running", "badge-active");
   if (qs("speedtest-bars")) qs("speedtest-bars").replaceChildren();
   if (qs("speedtest-headline")) qs("speedtest-headline").textContent = "Running throughput test…";
   if (qs("speedtest-meta")) qs("speedtest-meta").textContent = "Measuring generation speed, prefill & speculative draft acceptance…";
@@ -1109,7 +1076,7 @@ async function runSpeedTest() {
     const d = await res.json().catch(() => ({}));
     if (!res.ok || !d.ok) {
       const msg = "Speed test failed: " + (d.detail || ("HTTP " + res.status));
-      if (qs("speedtest-badge")) qs("speedtest-badge").textContent = "Failed";
+      speedTestStatus("Failed", "badge-offline");
       if (qs("speedtest-headline")) qs("speedtest-headline").textContent = "Throughput test failed";
       if (qs("speedtest-meta")) qs("speedtest-meta").textContent = msg;
       if (qs("speedtest-bars")) qs("speedtest-bars").replaceChildren();
@@ -1124,7 +1091,7 @@ async function runSpeedTest() {
     }
     if (qs("speedtest-headline")) {
       qs("speedtest-headline").textContent = summary;
-      qs("speedtest-badge").textContent = "Complete";
+      speedTestStatus("Complete", "badge-active");
       qs("speedtest-meta").textContent = (d.model || "—") + " · " + (d.tokens_generated ?? "—") + " tokens · Prefill " + formatMetric(d.prompt_tps, 1, " tok/s") + (Number.isFinite(d.ttft_ms) ? " · TTFT " + formatMetric(d.ttft_ms, 0, " ms") : "");
       const samples = (d.samples || []).filter(s => Number.isFinite(s.tps));
       const maxT = Math.max(...samples.map(s => s.tps), 1);
@@ -1135,7 +1102,7 @@ async function runSpeedTest() {
     fetchLocalAI({ refresh: true });
   } catch (e) {
     const msg = "Speed test failed: " + (e?.message || "request error");
-    if (qs("speedtest-badge")) qs("speedtest-badge").textContent = "Failed";
+    speedTestStatus("Failed", "badge-offline");
     if (qs("speedtest-headline")) qs("speedtest-headline").textContent = "Throughput test failed";
     if (qs("speedtest-meta")) qs("speedtest-meta").textContent = msg;
     if (qs("speedtest-bars")) qs("speedtest-bars").replaceChildren();
@@ -1177,6 +1144,17 @@ function constPillText(link) {
   if (link.transport === "DIRECT") return ms ? "Direct · " + ms : "Direct";
   if (link.transport === "DERP") return ms ? "Relay · " + ms : "Relay";
   return ms ? "Link · " + ms : "Idle";
+}
+
+function constRectsOverlap(a, b, pad) {
+  return !(a.x + a.w + pad <= b.x || b.x + b.w + pad <= a.x || a.y + a.h + pad <= b.y || b.y + b.h + pad <= a.y);
+}
+function constCircleHitsRect(c, rc, pad) {
+  const nx = Math.max(rc.x, Math.min(c.x, rc.x + rc.w));
+  const ny = Math.max(rc.y, Math.min(c.y, rc.y + rc.h));
+  const dx = c.x - nx, dy = c.y - ny;
+  const rr = c.r + pad;
+  return dx * dx + dy * dy < rr * rr;
 }
 
 function renderTopology(data) {
@@ -1330,6 +1308,7 @@ function renderTopology(data) {
     const pillGroup = svgEl("g", { class: "const-pill", "data-link-to": link.to ?? "" });
     if (Math.abs(best.off) > 20) {
       pillGroup.appendChild(svgEl("line", {
+        mask: "url(#const-label-mask)",
         x1: anchorX.toFixed(1),
         y1: anchorY.toFixed(1),
         x2: best.cxp.toFixed(1),
@@ -1340,7 +1319,7 @@ function renderTopology(data) {
       }));
     }
     pillGroup.appendChild(svgEl("circle", {
-      class: "const-pulse",
+      class: "const-pulse", mask: "url(#const-label-mask)",
       cx: anchorX.toFixed(1),
       cy: anchorY.toFixed(1),
       r: "4",
@@ -1411,8 +1390,7 @@ function renderTopology(data) {
 }
 
 let topologyReqSeq = 0;
-let topologyAppliedSeq = 0;
-let topologyInFlight = 0;
+let topologyController;
 let focusConstellationTimers = [];
 let latencyExpiryTimer = null;
 
@@ -1494,20 +1472,21 @@ function expireStaleLatencies(nowMs = Date.now(), { deferTopologyRender = false 
 
 async function fetchTopology() {
   const seq = ++topologyReqSeq;
-  topologyInFlight += 1;
+  topologyController?.abort();
+  const controller = new AbortController();
+  topologyController = controller;
   try {
-    const res = await apiFetch(apiUrl("/api/fleet/topology"), undefined, {
-      isStale: () => seq < topologyAppliedSeq,
+    const res = await apiFetch(apiUrl("/api/fleet/topology"), {signal: controller.signal}, {
+      isStale: () => seq < topologyReqSeq,
     });
-    if (seq < topologyAppliedSeq) return;
+    if (seq < topologyReqSeq) return;
     if (res.status === 401 || res.status === 403) {
-      handleFleetAuthDenied();
+      denyFleetAccess(res.status);
       return;
     }
     if (res.ok) {
       const data = await res.json();
-      if (seq < topologyAppliedSeq) return;
-      topologyAppliedSeq = seq;
+      if (seq < topologyReqSeq) return;
       setRequestError("/api/fleet/topology", "");
       stampLatencyAge(data.nodes, data.updated_at);
       stampLatencyAge(data.links, data.updated_at);
@@ -1515,12 +1494,11 @@ async function fetchTopology() {
       scheduleLatencyExpiry();
       return;
     }
-  } catch (e) { console.error(e); }
+  } catch (e) { if (!controller.signal.aborted) console.error(e); }
   finally {
-    topologyInFlight = Math.max(0, topologyInFlight - 1);
+    if (topologyController === controller) topologyController = null;
   }
-  if (seq < topologyAppliedSeq) return;
-  topologyAppliedSeq = seq;
+  if (seq < topologyReqSeq) return;
   expireStaleLatencies();
 }
 
@@ -1606,7 +1584,7 @@ function renderServices(data) {
           .join("");
         return (
           '<article class="glass-card"><div class="card-head-row"><h2 class="card-h2">' + escapeHtml(s.name) +
-          '</h2><span class="glass-badge ' + (["running", "rendering", "healthy"].includes(s.status) ? "badge-active" : "") + '">' + escapeHtml(s.status) + "</span></div>" +
+          '</h2><span class="glass-badge ' + (["running", "rendering", "healthy"].includes(s.status) ? "badge-active" : s.status === "idle" ? "badge-idle" : "") + '">' + escapeHtml(s.status) + "</span></div>" +
           '<p class="side-k mono">' + escapeHtml(s.metric) + '</p><div class="chip-row">' + btns + "</div></article>"
         );
       })
@@ -1668,7 +1646,7 @@ function detachSession() {
   qs("term-cwd").textContent = "—";
   qs("term-active-label").textContent = "Select or create a session.";
   qs("term-ws-badge").textContent = "Disconnected";
-  qs("term-ws-badge").classList.remove("badge-active");
+  qs("term-ws-badge").className = "glass-badge badge-offline";
 }
 
 function selectSession(session) {
@@ -1817,7 +1795,7 @@ function ensureTerminalWS() {
       }
       state.activeSession = session;
       qs("term-ws-badge").textContent = "Connected";
-      qs("term-ws-badge").classList.add("badge-active");
+      qs("term-ws-badge").className = "glass-badge badge-active";
       qs("term-input").disabled = state.readOnly;
       state.liveTmux = !state.demo && msg.mode === "tmux";
       updateTerminalKeys(true);
@@ -2358,13 +2336,7 @@ function refreshOpenMenu() {
     setDeviceMenuHeader(device);
   }
   const focused = qs("cmd-list").contains(document.activeElement);
-  const previous = cmdState.filtered[cmdState.selectedIdx];
-  renderCmdList();
-  // Keep the same action selected. If it disappeared, select nothing so
-  // Enter cannot run a different action, such as Wake.
-  const index = previous ? cmdState.filtered.findIndex(a => a.title === previous.title && a.category === previous.category) : -1;
-  cmdState.selectedIdx = index;
-  qs("cmd-list").querySelectorAll(".cmd-item").forEach((b) => b.classList.toggle("selected", Number(b.dataset.cmdIdx) === index));
+  renderCmdList({preserveSelection: true});
   if (focused) qs("cmd-filter-input").focus();
 }
 
@@ -2382,6 +2354,7 @@ function getQuickActions() {
     { title: "Jump to Live Local AI Dashboard", sub: "Generation speed and estimated 24h savings", category: "View", run: () => switchTab("local-ai") },
     { title: "Jump to Tailnet Constellation Map", sub: "Direct vs DERP links & ping sparklines", category: "View", run: () => switchTab("constellation") },
     ...fleetDevices().filter((d) => d.wol_eligible && !state.readOnly).map((d) => ({
+      id: JSON.stringify(["wake", d.id, d.wol_id || d.id]),
       title: "Wake " + d.name + " (Wake-on-LAN)",
       sub: "Send allowlisted magic packet to " + d.name,
       category: "WoL",
@@ -2394,6 +2367,7 @@ function getQuickActions() {
     { title: "Refresh", sub: "Reload the Connections overview", category: "View", run: () => switchTab("connections") },
     ...state.serverDemo ? [] : [{ title: state.demo ? "Switch to Live Mode" : "Switch to Demo Mode", sub: "Toggle simulated Demo vs live host", category: "Mode", run: () => setDemoMode(!state.demo) }],
   ];
+  for (const action of actions) action.id ??= action.title;
   return state.localAIHidden ? actions.filter((a) => !/Local AI/.test(a.title)) : actions;
 }
 
@@ -2745,7 +2719,7 @@ async function init() {
   }, 15000);
   setInterval(() => {
     if (!state.localAIHidden && (state.activeTab === "connections" || state.activeTab === "local-ai")) fetchLocalAI();
-    if (state.activeTab === "constellation") fetchTopology();
+    if (state.activeTab === "constellation" && !topologyController) fetchTopology();
   }, 2500);
 }
 

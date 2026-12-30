@@ -131,7 +131,10 @@ class MetricsHandler(BaseHTTPRequestHandler):
             return
         # Older dashboards require the exact original v1 field set.
         network = self.headers.get("X-NodeHQ-Network") == "1"
-        data = json.dumps(collect(deadline=self.deadline, network=network, hardware=self.headers.get("X-NodeHQ-Hardware") == "1"), allow_nan=False).encode("ascii")
+        sample = collect(deadline=self.deadline, network=network,
+                         hardware=self.headers.get("X-NodeHQ-Hardware") == "1",
+                         updates=self.headers.get("X-NodeHQ-Updates") == "1")
+        data = json.dumps(sample, allow_nan=False).encode("ascii")
         self.send_response_only(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))

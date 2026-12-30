@@ -1,3 +1,4 @@
+from inventory_fixture import mock_inventory
 """Network map and fleet share the same private, measurement-only label sources."""
 
 from dataclasses import replace
@@ -167,7 +168,7 @@ def test_live_routes_share_fields_and_only_fresh_matching_pings(client, monkeypa
     lan = [{"id": "tower", "match": ["NODE"], "mac": "02-00-00-00-00-12"},
            {"id": "desk", "lan_ip": "192.0.2.12", "mac": "02:00:00:00:00:33"},
            {"id": "bad", "mac": "invalid"}]
-    monkeypatch.setattr(fleet, "_local_config", lambda: {"lan_devices": lan})
+    mock_inventory(monkeypatch, {"lan_devices": lan})
     monkeypatch.setattr(fleet, "read_status", lambda: raw)
     monkeypatch.setattr(overlays, "local_network", lambda: (-54, "02:00:00:00:00:11"))
     hub = client.app.state.v2
@@ -297,7 +298,7 @@ def test_ping_scheduler_skips_status_rtts_and_rotates_bounded_budget(settings, m
     import threading
 
     hub = NodeHQV2Manager(settings)
-    monkeypatch.setattr(fleet, "_local_config", lambda: {})
+    mock_inventory(monkeypatch, {})
     monkeypatch.setattr(overlays, "local_network", lambda: (None, None))
     monkeypatch.setattr(threading.Thread, "start", lambda thread: thread.run())
 
@@ -491,7 +492,7 @@ def test_latency_timestamps_returned_and_expire_in_js_after_30s(client, monkeypa
             "p": {"ID": "p", "HostName": "peer", "Online": True, "LatencyMs": 19.5, "TailscaleIPs": ["100.64.10.2"]},
         },
     }
-    monkeypatch.setattr(fleet, "_local_config", lambda: {})
+    mock_inventory(monkeypatch, {})
     monkeypatch.setattr(fleet, "read_status", lambda: raw)
     monkeypatch.setattr(overlays, "local_network", lambda: (None, None))
     hub = client.app.state.v2

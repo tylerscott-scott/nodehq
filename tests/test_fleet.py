@@ -1,4 +1,5 @@
 from __future__ import annotations
+from inventory_fixture import mock_inventory
 
 import json
 import secrets
@@ -206,7 +207,7 @@ def test_wol_ui_and_dispatch_share_validated_targets(tmp_path, monkeypatch, capl
     settings = load_settings(tmp_path / "missing.env")
     assert "Invalid WOL_DEVICES_JSON" in caplog.text
     assert "Invalid devices.local.json lan_devices" in caplog.text
-    cards = parse_tailscale_status({"Peer": {"peer": {"ID": "peer"}}}, wol_allowlist=settings.wol_allowlist)[0]["devices"]
+    cards = parse_tailscale_status({"Peer": {"peer": {"ID": "peer"}}}, wol_allowlist=settings.wol_allowlist)["devices"]
     ids = {card["wol_id"] for card in cards if card["wol_eligible"]}
     assert ids == {"peer"}
     monkeypatch.setattr("nodehq.services.v2_services._default_udp_sender", lambda *_: None)
@@ -253,7 +254,7 @@ def test_case_sensitive_lan_placeholder_wol_id_preserved(tmp_path, monkeypatch) 
         "Self": {"ID": "self-1", "HostName": "mac-studio", "TailscaleIPs": ["100.64.0.11"], "OS": "macOS", "Online": True},
         "Peer": {},
     }
-    parsed = parse_tailscale_status(sample, wol_allowlist=settings.wol_allowlist)[0]["devices"]
+    parsed = parse_tailscale_status(sample, wol_allowlist=settings.wol_allowlist)["devices"]
     lan = next(d for d in parsed if d["name"] == "Studio PC")
     assert lan["wol_eligible"] is True
     assert lan["wol_id"] == "Studio"
@@ -296,7 +297,7 @@ def test_parse_tailscale_status_loads_local_config_once_for_large_fleet(monkeypa
             "lan_devices": [],
         }
 
-    monkeypatch.setattr(fleet, "_local_config", fake_config)
+    mock_inventory(monkeypatch, fake_config)
     raw = {
         "Self": {"ID": "self-1", "HostName": "host", "TailscaleIPs": ["100.64.10.1"], "OS": "macOS", "Online": True},
         "Peer": {
@@ -363,14 +364,14 @@ def test_ambiguous_hostname_does_not_assign_lan_mac_and_prefers_exact_fqdn(monke
             },
         },
     }
-    monkeypatch.setattr(fleet, "_local_config", lambda: {
+    mock_inventory(monkeypatch, {
         "lan_devices": [{"id": "ws", "hostname": "workstation", "mac": "02:00:00:00:00:47"}],
     })
     ambiguous = {d["id"]: d for d in parse_tailscale_status(raw, wol_allowlist=())["devices"]}
     assert ambiguous["p1"]["mac_address"] is None
     assert ambiguous["p2"]["mac_address"] is None
 
-    monkeypatch.setattr(fleet, "_local_config", lambda: {
+    mock_inventory(monkeypatch, {
         "lan_devices": [{
             "id": "ws",
             "hostname": "workstation",
@@ -401,10 +402,13 @@ def test_missing_peer_ids_use_unique_stable_keys_for_duplicate_hostnames(monkeyp
     ids = [d["id"] for d in parsed["devices"]]
     assert len(ids) == len(set(ids)) == 5
     by_id = {d["id"]: d for d in parsed["devices"]}
-    assert by_id["nodekey:aaa"]["ip"] == "100.64.10.2"
-    assert by_id["nodekey:bbb"]["ip"] == "100.64.10.3"
-    assert by_id["nodekey:ccc"]["ip"] == "100.64.10.4"
-    assert by_id["nodekey:ddd"]["ip"] == "100.64.10.5"
+    assert all(not key.startswith("nodekey:") for key in by_id)
+    shuffled = {**raw, "Peer": dict(reversed(list(raw["Peer"].items())))}
+    again = parse_tailscale_status(shuffled, wol_allowlist=())["devices"]
+    assert {d["ip"]: d["id"] for d in again} == {d["ip"]: d["id"] for d in by_id.values()}
+    assert {device["ip"] for key, device in by_id.items() if key != "self"} == {
+        "100.64.10.2", "100.64.10.3", "100.64.10.4", "100.64.10.5",
+    }
 
     hub = NodeHQV2Manager(settings)
     monkeypatch.setattr(hub, "_tailscale_status_json", lambda: raw)
@@ -412,7 +416,7 @@ def test_missing_peer_ids_use_unique_stable_keys_for_duplicate_hostnames(monkeyp
     topo = hub.get_topology()
     node_ids = [n["id"] for n in topo["nodes"]]
     assert len(node_ids) == len(set(node_ids)) == 5
-    assert {l["to"] for l in topo["links"]} == {"nodekey:aaa", "nodekey:bbb", "nodekey:ccc", "nodekey:ddd"}
+    assert {l["to"] for l in topo["links"]} == set(by_id) - {"self"}
 
 
 def test_demo_mini_pc_transport_is_consistent_between_fleet_and_topology(client: TestClient) -> None:
@@ -432,7 +436,7 @@ def test_unmatched_lan_placeholder_allocates_unique_id_and_keeps_wol_id(monkeypa
     from nodehq.services import fleet
     from nodehq.services.v2_hub import NodeHQV2Manager
 
-    monkeypatch.setattr(fleet, "_local_config", lambda: {
+    mock_inventory(monkeypatch, {
         "lan_devices": [{"id": "worker", "name": "LAN Worker", "hostname": "worker", "mac": "02:00:00:00:00:47"}],
     })
     monkeypatch.setattr("nodehq.services.map_overlays.local_network", lambda: (None, None))
@@ -449,8 +453,8 @@ def test_unmatched_lan_placeholder_allocates_unique_id_and_keeps_wol_id(monkeypa
     assert len(ids) == len(set(ids)) == 3
     hub = next(d for d in devices if d["is_self"])
     placeholder = next(d for d in devices if d["status"] == "not_joined")
-    assert hub["id"] == "worker"
-    assert placeholder["id"] != "worker"
+    assert hub["id"] != "worker"
+    assert placeholder["id"] == "worker"
     assert placeholder["lan_id"] == "worker"
     assert placeholder["wol_eligible"] is True
     assert placeholder["wol_id"] == "worker"
@@ -462,5 +466,5 @@ def test_unmatched_lan_placeholder_allocates_unique_id_and_keeps_wol_id(monkeypa
     topo = hub_mgr.get_topology()
     node_ids = [n["id"] for n in topo["nodes"]]
     assert len(node_ids) == len(set(node_ids)) == 3
-    assert any(n["is_hub"] and n["id"] == "worker" for n in topo["nodes"])
+    assert any(n["is_hub"] and n["id"] == hub["id"] for n in topo["nodes"])
     assert any(n["id"] == placeholder["id"] and not n["is_hub"] for n in topo["nodes"])

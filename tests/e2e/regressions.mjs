@@ -612,6 +612,25 @@ async function verifyLiveKeyWindow(browser, url, days, screenshot, checkWidth) {
   await page.close();
 }
 
+async function verifyActivityDenial(browser, url) {
+  const page = await browser.newPage({extraHTTPHeaders: {"Tailscale-User-Login": "operator@example.test"}});
+  const event = {kind: "alert", message: "Disk nearly full", time: 1700000000, id: "fixture", device_id: "lab"};
+  await page.route("**/api/alerts?*", r => r.fulfill({json: {mode: "live", config: {}, alerts: [event]}}));
+  await page.route("**/api/timeline?*", r => r.fulfill({json: {events: [event]}}));
+  await page.goto(url);
+  await page.click("#activity-open");
+  await visibleText(page, "#activity-list", event.message);
+  await page.keyboard.press("Escape");
+  await page.route("**/api/timeline?*", r => r.fulfill({status: 403, json: {}}));
+  await page.click("#activity-open");
+  await visibleText(page, "#activity-error", "refresh");
+  await page.selectOption("#activity-kind", "unread");
+  assert.equal(await page.locator("#activity-list li").count(), 0);
+  assert.equal(await page.locator("#activity-device option").count(), 1);
+  assert.ok(await page.isHidden("#activity-badge"));
+  await page.close();
+}
+
 async function verifyFleetRefresh(browser, url) {
   const page = await browser.newPage({
     viewport: {width: 1440, height: 900},
@@ -692,8 +711,8 @@ async function verifyFleetRefresh(browser, url) {
   });
   await stallNextFleet();
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
-  await page.clock.fastForward(11000);
-  await visibleText(page, "#connection-error", "Connection failed");
+  await page.clock.fastForward(12500);
+  await visibleText(page, "#connection-error", "Fleet data unavailable");
   const next = snapshots + 1;
   await page.click("#refresh-btn");
   await visibleText(page, ".hw-name", "Lab " + next);
@@ -715,7 +734,7 @@ async function verifyFleetRefresh(browser, url) {
     await trigger.press("Enter");
     await page.waitForSelector(".qr-sheet[open]");
   } finally { release(); }
-  await visibleText(page, "#connection-error", "Fleet offline");
+  await visibleText(page, "#connection-error", "Fleet data unavailable");
   await page.keyboard.press("Escape");
   await page.waitForSelector(".qr-sheet", {state: "hidden"});
   assert.ok(await trigger.evaluate(el => el.isConnected && document.activeElement === el));
@@ -728,8 +747,8 @@ async function verifyFleetRefresh(browser, url) {
   const manualTrigger = await page.locator(".hw-qr").elementHandle();
   await manualTrigger.press("Enter");
   await page.waitForSelector(".qr-sheet[open]");
-  await page.clock.fastForward(11000);
-  await visibleText(page, "#connection-error", "Connection failed");
+  await page.clock.fastForward(12500);
+  await visibleText(page, "#connection-error", "Fleet data unavailable");
   await page.keyboard.press("Escape");
   await page.waitForSelector(".qr-sheet", {state: "hidden"});
   assert.ok(await manualTrigger.evaluate(el => el.isConnected && document.activeElement === el));
@@ -783,6 +802,7 @@ export async function verifyLive(browser, url, screenshot, checkWidth) {
   assert.ok(setup.ok && (await setup.text()).includes("serve --bg --https=" + new URL(url).port));
   for (const days of [7, 0]) await verifyLiveKeyWindow(browser, url, days, screenshot, checkWidth);
   await verifyFleetRefresh(browser, url);
+  await verifyActivityDenial(browser, url);
   const preview = await browser.newPage({extraHTTPHeaders: {"Tailscale-User-Login": "operator@example.test"}});
   for (const query of ["demo=true", "demo=0&demo=1", "demo=1&demo=0"]) {
     const activity = endpoint => preview.waitForResponse(res => new URL(res.url()).pathname === "/api/" + endpoint);
@@ -967,7 +987,7 @@ export async function verifyHelperCards(browser, url, screenshot, checkWidth) {
       ram: {used: 2 ** 30, total: 2 ** 32}, disk: {used: 2 ** 36, total: 2 ** 38}};
     // Hold host readings fixed so a new counter cannot change the layout mid-comparison.
     let hostTs = 50000;
-    await page.route("**/api/telemetry/hardware", route => route.fulfill({json: {
+    await page.route("**/api/telemetry/host", route => route.fulfill({json: {
       ts: ++hostTs, cpu_percent: 24, memory_percent: 50, disk_percent: 60,
     }}));
     let paired = false;
@@ -1310,6 +1330,7 @@ export async function verifyUpdateBadges(browser, url) {
     updates: {os: {name: "Ubuntu", pending_updates: pending}, tailscale: {version, update_available: null}},
   });
   let sample = reading(10, 6);
+  let newerPoll = false;
   let duplicate = false;
   let polls = 0;
   await page.route("**/api/fleet?*", async route => {
@@ -1320,7 +1341,7 @@ export async function verifyUpdateBadges(browser, url) {
   });
   await page.route("**/api/fleet/helpers", route => {
     polls++;
-    return route.fulfill({json: {peer: reading(13, 2, client.version)}});
+    return route.fulfill({json: {peer: newerPoll ? reading(13, 2, client.version) : sample}});
   });
   const badge = page.locator("#fleet-grid .update-count");
   await page.goto(url);
@@ -1335,7 +1356,8 @@ export async function verifyUpdateBadges(browser, url) {
   assert.equal(await badge.textContent(), "6 updates", "New client inherited old version advice");
   await page.clock.fastForward(2500);
   assert.equal(await badge.textContent(), "1 update", "Compact restarted the expiry clock");
-  assert.equal(polls, 0);
+  assert.ok(polls > 0, "Library refreshes paired sparklines");
+  newerPoll = true;
 
   // Keep a detail response in flight while the Live view receives a later sample.
   await page.evaluate(() => {
@@ -1454,9 +1476,10 @@ export async function verifyMapOverlayHardening(browser, baseUrl, checkWidth) {
   await page.route("**/api/meta", route => route.fulfill({
     json: { demo_mode: false, local_ai_configured: false, screen_control_enabled: false, read_only: false },
   }));
-  await page.route("**/api/fleet?*", route => route.fulfill({
+  // The inventory refreshes every 30s, but its last measured ping does not.
+  await page.route("**/api/fleet?*", async route => route.fulfill({
     json: {
-      mode: "live", tailnet: "example.test", updated_at: baseSec,
+      mode: "live", tailnet: "example.test", updated_at: await page.evaluate(() => Date.now() / 1000),
       devices: [
         { id: "self", name: "Host", hostname: "host.example.test", ip: "100.64.x.1", tailscale_ip: "100.64.x.1",
           role: "Local Tailscale Host", os: "macOS", status: "online", status_label: "This host",
@@ -1529,7 +1552,7 @@ export async function verifyMapOverlayHardening(browser, baseUrl, checkWidth) {
   await radio("Latency").check();
   assert.deepEqual(await page.locator("#constellation-svg .map-label-value").allTextContents(), ["17 ms"]);
 
-  // Return to Connections (which does not auto-poll /api/fleet) and advance 31 seconds -> latency expires to "—".
+  // Return to Connections and advance 31 seconds -> latency expires to "—".
   await Promise.all([
     page.waitForResponse(res => new URL(res.url()).pathname === "/api/fleet" && res.ok()),
     page.click("#tab-btn-connections"),
@@ -1548,6 +1571,12 @@ export async function verifyMapOverlayHardening(browser, baseUrl, checkWidth) {
   assert.match(await page.textContent("#constellation-links-list"), /Ping expired/);
 
   // Trigger topoCall 3 (slow 200) and then topoCall 4 (401); 401 must clear both caches, sidebar, and reject late 200 & its error clear.
+  // Emulate a transport that delivers a stale response even after cancellation.
+  await page.evaluate(() => {
+    const send = window.fetch;
+    window.fetch = (url, options) => String(url).startsWith("/api/fleet/topology?")
+      ? send(url, {...options, signal: undefined}) : send(url, options);
+  });
   await Promise.all([lateStarted, page.click("#tab-btn-constellation")]);
   await Promise.all([
     page.waitForResponse(res => new URL(res.url()).pathname === "/api/fleet/topology" && res.status() === 401),

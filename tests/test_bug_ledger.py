@@ -987,6 +987,8 @@ def actions_during_poll() -> str:
     for (const action of ["handleModelSwitch", "runSpeedTest"]) for (const oldFirst of [true, false]) {
       const requests = [], rendered = [];
       const context = {
+        localHardware: () => true, startStatsRequest: () => ({}),
+        requestHardware: async load => (await load()).json(),
         state: {demo: true}, apiUrl: p => p, qs: () => null, formatMetric: String,
         renderLocalAI: data => rendered.push(data.models.active_model_id),
         apiFetch: async path => {

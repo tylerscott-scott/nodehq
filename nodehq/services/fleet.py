@@ -356,7 +356,6 @@ def _lan_placeholder(lan: dict[str, Any], now: datetime, demo: bool = False) -> 
 
 DEMO_PEER_TRANSPORTS: dict[str, tuple[str, str | None]] = {
     "windows-pc": ("DIRECT", None),
-    "iphone": ("DIRECT", None),
     "ipad": ("DIRECT", None),
     "mini-pc": ("DERP", "nyc"),
 }
@@ -421,7 +420,7 @@ def _demo_fleet(now: float | None = None) -> dict[str, Any]:
                 "status_label": "This Host",
                 **device_times(snapshot),
                 "footer": f"100.64.x.10 · This host · Local AI {gen_tps} tok/s",
-                "image": "/static/devices/mini-pc.png",
+                "image": "/static/devices/mac-studio.png",
                 "latency_ms": round(1.2 + 0.3 * abs(wave), 1),
                 "cpu_pct": hardware["cpu_load_pct"],
                 "ram_used_gb": hardware["unified_mem_used_gb"],
@@ -443,7 +442,7 @@ def _demo_fleet(now: float | None = None) -> dict[str, Any]:
                 "status_label": "Direct",
                 **device_times(snapshot, expiry=snapshot + timedelta(days=4)),
                 "footer": f"100.64.x.13 · Direct · {ram_free} GB RAM free",
-                "image": "/static/devices/mini-pc.png",
+                "image": "/static/devices/windows-pc.png",
                 "latency_ms": round(2.6 + 0.5 * abs(wave2), 1),
                 "cpu_pct": windows_cpu,
                 "ram_used_gb": ram_used,
@@ -563,49 +562,6 @@ def _automatic_image(name: str, os_name: str, dns_name: str = "") -> str:
     return DEVICE_DIR + ICON_FILES["linux"]
 
 
-def peer_id(node: dict[str, Any], peer_key: str | None = None, *, is_self: bool = False) -> str:
-    raw_id = str(node.get("ID") or "").strip()
-    if raw_id:
-        return raw_id.lower()
-    if peer_key is not None and str(peer_key).strip():
-        return str(peer_key).strip().lower()
-    pub = str(node.get("PublicKey") or "").strip()
-    if pub:
-        return pub.lower()
-    if is_self:
-        return str(node.get("HostName") or (node.get("DNSName") or "").split(".")[0] or "self").strip().lower()
-    dns_name = str(node.get("DNSName") or "").strip().rstrip(".")
-    return (dns_name or str(node.get("HostName") or "").strip() or "unknown").lower()
-
-
-def indexed_peers(raw_json: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
-    """Return unique, stable (device_id, peer_node) pairs for Tailscale peers."""
-    used: set[str] = set()
-    self_node = raw_json.get("Self")
-    if isinstance(self_node, dict):
-        used.add(peer_id(self_node, is_self=True))
-    peers = raw_json.get("Peer") or {}
-    if not isinstance(peers, dict):
-        return []
-    out: list[tuple[str, dict[str, Any]]] = []
-    for raw_key, peer in peers.items():
-        if not isinstance(peer, dict):
-            continue
-        key_str = str(raw_key).strip()
-        candidate = peer_id(peer, peer_key=key_str or None)
-        if candidate in used:
-            if key_str and key_str.lower() not in used:
-                candidate = key_str.lower()
-            else:
-                suffix = 2
-                while f"{candidate}-{suffix}" in used:
-                    suffix += 1
-                candidate = f"{candidate}-{suffix}"
-        used.add(candidate)
-        out.append((candidate, peer))
-    return out
-
-
 def peer_transport(node: dict[str, Any]) -> tuple[str, str | None]:
     """Classify the current route reported by tailscale status."""
     if str(node.get("CurAddr") or "").strip():
@@ -719,7 +675,7 @@ def _parse_status(raw_json: dict[str, Any], inventory: DeviceSnapshot | None, no
         device = {
             "id": raw_id or synthetic_id,
             "name": display_name,
-            "hostname": dns_name or raw_host or "unknown",
+            "hostname": dns_name or raw_host or None,
             "ip": ip,
             "tailscale_ip": tailscale_ip,
             "role": role,

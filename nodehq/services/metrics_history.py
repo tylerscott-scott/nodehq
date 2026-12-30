@@ -205,7 +205,7 @@ class MetricsHistory:
     def record_host(self, hardware: dict[str, Any]) -> None:
         """Accept both Local AI hardware and the Windows host telemetry schema."""
         self.record(None, Point(
-            time.time(),
+            hardware.get("observed_at", time.time()),
             _percent(hardware.get("cpu_load_pct", hardware.get("cpu_percent"))),
             _percent(hardware.get("unified_mem_pct", hardware.get("memory_percent"))),
             _percent(hardware.get("disk_percent")),

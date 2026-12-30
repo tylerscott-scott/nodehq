@@ -51,7 +51,7 @@
                stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M5.5 10a6.5 6.5 0 0 1 13 0c0 5 2.5 5.1 2.5 7H3c0-1.9 2.5-2 2.5-7ZM10 20a2.4 2.4 0 0 0 4 0M12 2v1"/>
           </svg>
-          <span>Activity</span><span id="activity-badge" hidden></span>
+          <span>Activity</span> <span id="activity-badge" aria-hidden="true" hidden></span>
         </button>
         <button type="button" class="top-pill mode-toggle" id="demo-toggle" disabled aria-pressed="false" title="Toggle Demo / Live mode">
           <span class="status-dot dot-gray" id="mode-dot"></span>
@@ -74,7 +74,7 @@
       </div>
     </header>
 
-    <div class="deck-body">
+    <div class="deck-body" tabindex="0">
       <!-- Desktop Floating Frosted-Glass Left Icon Rail -->
       <aside class="left-rail glass-pill" aria-label="NodeHQ Navigation">
         <button class="rail-btn active" data-tab="connections" id="tab-btn-connections" title="Connections" aria-label="Connections">
@@ -162,7 +162,7 @@
                 <!-- Live Local AI Sparkline Block -->
                 <div class="side-metric-block" id="side-local-ai-block">
                   <div class="side-row-head">
-                    <span class="side-peer"><span class="status-dot dot-online"></span><strong id="side-model-label">Local AI</strong></span>
+                    <span class="side-peer"><span class="status-dot dot-green"></span><strong id="side-model-label">Local AI</strong></span>
                     <span class="side-tag" id="side-local-ai-mode">—</span>
                   </div>
                   <div class="side-two-col">
@@ -190,7 +190,7 @@
                 <!-- 24h Local Economics Block -->
                 <div class="side-metric-block" id="side-local-ai-savings">
                   <div class="side-row-head">
-                    <span class="side-peer"><span class="status-dot dot-online"></span><strong>24h Local Savings</strong></span>
+                    <span class="side-peer"><span class="status-dot dot-info"></span><strong>24h Local Savings</strong></span>
                     <span class="side-tag" id="side-savings-badge">—</span>
                   </div>
                   <div class="side-two-col">
@@ -330,7 +330,7 @@
                   <span class="side-k">GENERATION THROUGHPUT</span>
                   <h2 class="card-h2" id="speedtest-headline">Ready to benchmark</h2>
                 </div>
-                <span class="glass-badge badge-active" id="speedtest-badge">Idle</span>
+                <span class="glass-badge badge-idle" id="speedtest-badge">Idle</span>
               </div>
               <p class="side-k mono" id="speedtest-meta">Click "Run Throughput Test" to measure peak, average, prefill &amp; speculative draft acceptance.</p>
               <div class="speed-bars" id="speedtest-bars"></div>
@@ -540,7 +540,7 @@
                     <h2 class="card-h2">NodeHQ Upload</h2>
                     <p class="side-k">Chunked upload with SHA-256 verification</p>
                   </div>
-                  <span class="glass-badge badge-active" id="upload-status-badge">Ready</span>
+                  <span class="glass-badge" id="upload-status-badge">Ready</span>
                 </div>
                 <div class="inline-form">
                   <input type="file" id="nodehq-file-input" class="glass-input" aria-label="Select file to upload" />
@@ -620,7 +620,7 @@
             <article class="glass-card trackpad-card">
               <div class="card-head-row">
                 <h2 class="card-h2">Touch Trackpad</h2>
-                <span class="glass-badge badge-active mono" id="trackpad-feedback" role="status">Ready</span>
+                <span class="glass-badge mono" id="trackpad-feedback" role="status">Ready</span>
               </div>
               <div class="trackpad-surface" id="trackpad-surface" tabindex="0" role="application" aria-label="Touch trackpad surface">
                 <span class="trackpad-hint">Drag to move · Tap to click</span>
@@ -720,9 +720,9 @@
       <div class="cmd-header">
         <span id="cmd-dialog-title" class="sr-only">NodeHQ Quick Actions</span>
         <input type="text" id="cmd-filter-input" class="cmd-input" placeholder="Search devices, views, or actions..." autocomplete="off" aria-label="Filter quick actions" />
-        <button type="button" class="cmd-close-btn" id="cmd-close-btn" aria-label="Close">Esc</button>
+        <button type="button" class="cmd-close-btn" id="cmd-close-btn" aria-label="Esc to close">Esc</button>
       </div>
-      <div class="cmd-list" id="cmd-list" role="listbox" aria-label="Quick actions"></div>
+      <div class="cmd-list" id="cmd-list" role="group" aria-label="Quick actions"></div>
       <div class="cmd-footer mono">
         <span>↑↓ Navigate</span>
         <span>↵ Run</span>
@@ -780,7 +780,7 @@
       <button type="button" class="settings-close-btn" id="settings-close-btn" aria-label="Close settings">&times;</button>
     </div>
 
-    <div class="settings-body" id="settings-body">
+    <div class="settings-body" id="settings-body" tabindex="0">
       <div class="settings-banner" id="settings-demo-banner" role="status" hidden>
         <span><strong>Demo mode preview</strong> — settings are read-only here. Switch to Live mode on your tailnet to save changes.</span>
       </div>

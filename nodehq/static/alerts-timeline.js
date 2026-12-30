@@ -27,12 +27,29 @@ export function initActivity({ apiUrl, demo, fleetDevices }) {
   const acknowledging = new Set();
   let rendering = "";
   let sending = false;
+  let accessEpoch = 0;
+
+  function clearActivity() {
+    accessEpoch++;
+    previous = null;
+    events = [];
+    unread.clear();
+    rendering = "";
+    list.replaceChildren();
+    device.replaceChildren(new Option("All devices", ""));
+    byId("badge").hidden = true;
+    byId("badge").textContent = "";
+    byId("channels").textContent = "";
+    open.setAttribute("aria-label", "Activity & Alerts");
+    test.disabled = true;
+  }
 
   async function request(path, method = "GET") {
     const controller = new AbortController();
     const deadline = setTimeout(() => controller.abort(), 30000);
     try {
       const response = await fetch(apiUrl(path), { method, cache: "no-store", signal: controller.signal });
+      if (response.status === 401 || response.status === 403) clearActivity();
       if (!response.ok) throw new Error("Request failed");
       return await response.json();
     } finally {
@@ -62,7 +79,7 @@ export function initActivity({ apiUrl, demo, fleetDevices }) {
     }
   });
 
-  async function notify(alert) {
+  async function notify(alert, epoch) {
     const options = { body: alert.message, tag: alert.id };
     try {
       // Mobile browsers can require persistent notifications from a service worker.
@@ -78,7 +95,7 @@ export function initActivity({ apiUrl, demo, fleetDevices }) {
             });
           });
         }
-        if (toggle.checked && optedIn()) await registration.showNotification("NodeHQ", options);
+        if (epoch === accessEpoch && unread.has(alert.id) && toggle.checked && optedIn()) await registration.showNotification("NodeHQ", options);
       } else {
         new Notification("NodeHQ", options);
       }
@@ -166,11 +183,13 @@ export function initActivity({ apiUrl, demo, fleetDevices }) {
 
   async function refreshOnce() {
     try {
+      const epoch = accessEpoch;
       const data = await request("/api/alerts");
+      if (epoch !== accessEpoch) return;
       unread = new Set(data.alerts.filter(a => !a.acked).map(a => a.id));
       byId("badge").hidden = !unread.size;
       byId("badge").textContent = unread.size;
-      open.setAttribute("aria-label", "Activity & Alerts, " + unread.size + " unacknowledged");
+      open.setAttribute("aria-label", "Activity " + unread.size + (unread.size === 1 ? " unacknowledged alert" : " unacknowledged alerts"));
       const status = configured => configured ? "configured" : "off";
       byId("channels").textContent = "ntfy " + status(data.config.ntfy) + "  ·  Webhook " + status(data.config.webhook);
       test.disabled = demo || data.mode === "demo" || sending;
@@ -180,13 +199,14 @@ export function initActivity({ apiUrl, demo, fleetDevices }) {
         for (const alert of data.alerts.slice().reverse()) {
           if (alert.acked || previous.has(alert.id)) continue;
           notifications = notifications.then(() => {
-            if (toggle.checked && optedIn() && unread.has(alert.id)) return notify(alert);
+            if (epoch === accessEpoch && toggle.checked && optedIn() && unread.has(alert.id)) return notify(alert, epoch);
           });
         }
       }
       previous = new Set(data.alerts.map(a => a.id));
       if (!sheet.open) return;
       const timeline = await request("/api/timeline?limit=500");
+      if (epoch !== accessEpoch) return;
       events = timeline.events;
       const devices = new Set(events.map(event => event.device_id));
       if (device.value) devices.add(device.value);

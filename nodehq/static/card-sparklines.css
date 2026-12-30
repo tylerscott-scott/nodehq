@@ -44,6 +44,7 @@
 }
 .spark-line.tx { stroke: var(--spark-slate); stroke-dasharray: 3 3; }
 .spark-net > div { column-gap: 12px; }
+.spark-net svg { margin-block: 6px; }
 .spark-net span { flex: 0 1 auto; align-items: center; justify-content: flex-start; }
 .spark-net span::before {
   content: "";

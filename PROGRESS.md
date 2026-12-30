@@ -1,7 +1,7 @@
-# CC-382 · Live stats helper
+# NodeHQ 1.3.0 release candidate
 
-Round 10 fixes all eight reported issues on draft PR #30. Fleet requests share a private device snapshot. Polls bound the lock wait and config check, discard late work and verify pairings independently before connecting and writing. Transient refresh failures preserve the last readings offline and retry. Access failures clear the fleet. Linked LAN cards keep one pairing, menus reflect the current inventory and keyboard focus follows the device across grouping changes and QR dismissal. See the [regression ledger](docs/BUG_LEDGER.md).
+The release branch combines #20, #21, #22, #23, #24, #25, #27, #28 and #29 on main after #33 and #34. Tyler is handling #26 separately.
 
-Targeted checks passed 202 Python cases and 48 Node cases. A 15-device inventory with a 300 ms metadata delay took 0.301 seconds. Isolated Chrome with synthetic devices passed at 390, 768, 1024, 1280 and 1440 px. Axe-core found no fleet-grid violations. The helper and browser ast-grep checks passed.
+See the [release notes](docs/RELEASE_NOTES_1.3.0.md) for the upgrade path and the [Playwright gallery](docs/media/pr-proof/v1.3-rc/README.md) for all seven tabs plus six additional views at both viewport sizes. The phone captures use Chromium touch emulation. Hardware, network events and update counts in the gallery are simulated.
 
-The change stays local. The next checks are independent review, the full gate and Playwright on the box. Native Safari, assistive technology, Windows and a disposable tailnet remain unverified. A timed-out filesystem call may occupy its worker until the OS returns. The polling lock and shared batch can move on without its result.
+Run the full browser gate with `REQUIRE_E2E=1 ./scripts/test.sh`. Keep tmux on PATH to exercise the two disposable terminal servers. The ledger tracks the two known expected failures under BUG-091 and BUG-111. Native phone testing and live alert delivery remain outside this review.

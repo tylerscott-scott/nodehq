@@ -37,10 +37,10 @@ def server(token):
             thread.join(timeout=2)
 
 
-def request(server, method="GET", token="", path="/metrics"):
+def request(server, method="GET", token="", path="/metrics", extensions=None):
     conn = http.client.HTTPConnection(*server, timeout=3)
     try:
-        conn.request(method, path, headers={"Authorization": f"Bearer {token}"} if token else {})
+        conn.request(method, path, headers={"Authorization": f"Bearer {token}", **(extensions or {})} if token else {})
         response = conn.getresponse()
         return response.status, response.headers, response.read()
     finally:
@@ -64,6 +64,18 @@ def test_auth_path_and_no_logging(server, token, monkeypatch, capsys):
 def test_get_only(server, token, method):
     status, headers, body = request(server, method, token)
     assert status == 405 and headers["Allow"] == "GET" and not body
+
+
+def test_helper_negotiates_extensions(server, token, monkeypatch):
+    keys = {"cpu_pct", "gpu_pct", "ram", "disk", "version", "timestamp", "reasons"}
+    collect_updates = Mock(return_value={})
+    monkeypatch.setattr(metrics, "collect_updates", collect_updates)
+    assert json.loads(request(server, token=token)[2]).keys() == keys
+    collect_updates.assert_not_called()
+    headers = {"X-NodeHQ-" + key: "1" for key in ("Updates", "Hardware", "Network")}
+    extended = json.loads(request(server, token=token, extensions=headers)[2])
+    assert extended.keys() >= keys | {"updates", "net_rx_bps", "smart_status"}
+    collect_updates.assert_called_once()
 
 
 def test_no_process_or_shell_even_on_real_read(server, token, monkeypatch):
@@ -296,7 +308,7 @@ def test_windows_multi_group_cpu_unavailable(monkeypatch):
 def test_linux_docker_permissions_documented():
     readme = Path("README.md").read_text()
     assert "--uid 10001" in Path("Dockerfile").read_text()
-    assert "devices.local.json:/app/devices.local.json:ro" in Path("docker-compose.yml").read_text()
+    assert "nodehq-config:/app/config" in Path("docker-compose.yml").read_text()
     assert "setfacl -m u:10001:r-- devices.local.json" in readme
     assert "chmod 600 devices.local.json" in readme
 

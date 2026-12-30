@@ -217,7 +217,7 @@ def _details() -> dict[str, Callable[[], dict[str, Any]]]:
 
 
 def collect(providers: Providers | None = None, *, deadline: float = float("inf"),
-            hardware: bool | None = None, network: bool = True) -> dict[str, Any]:
+            hardware: bool | None = None, network: bool = True, updates: bool = True) -> dict[str, Any]:
     # A caller supplying the four original providers never triggers additional
     # host reads by default. The HTTP handler explicitly negotiates details.
     if hardware is None:
@@ -230,7 +230,7 @@ def collect(providers: Providers | None = None, *, deadline: float = float("inf"
             if key != "gpu_pct" or not hardware}
     reasons: dict[str, str] = {}
     result: dict[str, Any] = {"version": 1, "reasons": reasons}
-    if providers is None:
+    if providers is None and updates:
         result["updates"] = collect_updates(max(0, min(0.1, deadline - time.monotonic())))
     if network:
         result.update(collect_network(deadline=deadline))

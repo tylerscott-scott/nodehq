@@ -1,4 +1,4 @@
-// NodeHQ v1.4 — Device Settings Sheet (edit names, icons, and groups without hand-editing devices.local.json)
+// NodeHQ v1.3 — Device Settings Sheet (edit names, icons, and groups without hand-editing devices.local.json)
 
 const SETTINGS_API = "/api/settings/devices";
 const FALLBACK_ICON_URL = "/static/devices/mini-pc.png";
@@ -312,7 +312,7 @@ export function initSettingsSheet({ state, apiFetch, apiUrl, showDeckToast, onSa
       const fields = el("div", "stg-fields");
       const metaBar = el("div", "stg-meta-bar");
       const hostLine = el("div", "stg-host-line");
-      const dot = el("span", "stg-dot" + (row.status === "online" ? " stg-dot-online" : ""));
+      const dot = el("span", "stg-dot" + (row.status === "online" ? " stg-dot-online" : row.status === "idle" ? " stg-dot-idle" : ""));
       const hostSpan = el("span", "stg-host-key mono", row.key);
       const osText = row.os ? " · " + row.os : "";
       hostLine.append(dot, hostSpan, el("span", "", osText));

@@ -16,6 +16,9 @@ from nodehq.services.metrics_history import Point, counter_point
 from nodehq.helper.readings import FIELDS, empty_health
 from nodehq.helper.sensors import parse_memory_pressure, parse_swapusage, parse_vm_stat
 
+__all__ = ["parse_memory_pressure", "parse_swapusage", "parse_vm_stat", "parse_top_cpu",
+           "collect_host_telemetry", "collect_host_stats", "HostReadings", "demo_hardware"]
+
 TOP_CPU_RE = re.compile(
     r"CPU usage:\s*([\d.]+)%\s*user,\s*([\d.]+)%\s*sys,\s*([\d.]+)%\s*idle",
     re.IGNORECASE,
@@ -97,7 +100,7 @@ class HostReadings:
 
     def _cached(self, age: float) -> dict[str, Any]:
         return {**self._sample, "instance_id": self._instance_id, "generation": self._generation,
-                "fresh_ms": int((self.MAX_AGE - age) * 1000)}
+                "observed_at": self._wall_updated, "fresh_ms": int((self.MAX_AGE - age) * 1000)}
 
     def snapshot(self, *, wait: bool = False) -> dict[str, Any]:
         with self._lock:

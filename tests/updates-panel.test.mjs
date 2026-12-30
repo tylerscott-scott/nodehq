@@ -36,7 +36,7 @@ function fixture(t) {
     },
   };
   const card = {dataset: {deviceId: "peer"}, querySelector: () => name};
-  const grid = {querySelector: () => null, querySelectorAll: () => [card]};
+  const grid = {dataset: {view: "compact"}, querySelector: () => null, querySelectorAll: () => [card]};
   let device;
   function render(helper, started = startStatsRequest()) {
     label = null;

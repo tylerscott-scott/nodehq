@@ -187,7 +187,7 @@ async function verifyOpaqueSurfaces(browser, baseUrl, screenshot, checkWidth, wi
     await page.click(phone ? '.mob-nav-btn[data-tab="' + tab + '"]' : "#tab-btn-" + tab);
     await page.waitForSelector(selectors[0]);
     await checkWidth(page, tab + " reduced transparency " + width);
-    await page.locator(selectors[0]).first().scrollIntoViewIfNeeded();
+    await page.locator(selectors[0]).first().evaluate(el => el.scrollIntoView({block: "center"}));
     await screenshot(page, "opaque-" + tab + "-" + width + ".png");
     for (const theme of ["glacier", "slate", "dusk"]) {
       assert.ok(await page.locator("body.theme-" + theme).count());

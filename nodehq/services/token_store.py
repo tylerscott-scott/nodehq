@@ -162,9 +162,12 @@ class TokenUsageStore:
         if not self._is_memory:
             raise ValueError("Simulated usage requires an in-memory store")
         with self._lock, self._conn:
-            self._conn.execute(
-                "DELETE FROM token_events WHERE mode = 'demo' AND ts < ?", (t - WINDOW_24H_SECONDS,),
-            )
+            # Avoid SQLite's trigger work on the common no-expiry path.
+            if self._conn.execute(
+                "SELECT 1 FROM token_events WHERE mode = 'demo' AND ts < ? LIMIT 1",
+                (t - WINDOW_24H_SECONDS,),
+            ).fetchone():
+                self._prune_demo(t)
             if self._conn.execute("SELECT samples FROM demo_totals").fetchone()[0] == 0:
                 self._seed_demo(t)
             if delta is not None:

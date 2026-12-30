@@ -12,6 +12,7 @@ from urllib.parse import quote
 
 from fastapi.testclient import TestClient
 from PIL import ImageColor
+from status_palette import STATUS_RGB
 import pytest
 
 from nodehq.config import load_settings
@@ -80,6 +81,9 @@ def test_one_exact_session_only_and_private_audit(live, tmux):
     event = json.loads(audit)
     assert (event["event"], event["result"], event["actor"]) == ("tmux.stop", "ok", "operator")
     assert "build_1" not in audit and live.app.state.settings.api_token not in audit
+    timeline = live.app.state.alerts.activity.recent()
+    assert timeline[0]["code"] == "terminal.stop"
+    assert "build_1" not in json.dumps(timeline)
 
 
 def test_replacement_between_listing_and_kill_is_untouched(live, tmux):
@@ -297,7 +301,7 @@ def test_demo_events_expire_in_memory():
     for day in range(3):
         summary = service.get_demo_snapshot(now=100000 + day * 90000)["token_usage_24h"]
         assert summary["samples_24h"] == 13
-        store = service.demo_token_store
+        store = service._demo_store
         assert store._conn.execute("SELECT COUNT(*) FROM token_events").fetchone() == (13,)
 
 
@@ -456,5 +460,5 @@ def test_dashboard_palette_only_blue_and_neutrals(asset):
         else:
             rgb = ImageColor.getrgb(color)[:3]
         hue, saturation, _ = colorsys.rgb_to_hsv(*rgb)
-        assert saturation == 0 or 195 <= hue * 360 <= 230, color
+        assert tuple(rgb) in STATUS_RGB or saturation == 0 or 195 <= hue * 360 <= 230, color
     assert not re.search(r"\b(?:hsl|hsla|hwb|lab|lch|oklab|oklch|color)\(", source, re.I)

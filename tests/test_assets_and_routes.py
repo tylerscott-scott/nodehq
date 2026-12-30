@@ -4,6 +4,7 @@ from colorsys import rgb_to_hsv
 from html.parser import HTMLParser
 from io import BytesIO
 import json
+from status_palette import STATUS_RGB
 import re
 from urllib.parse import unquote, urljoin, urlsplit
 
@@ -81,10 +82,18 @@ def test_dashboard_color_literals_are_blue_or_neutral() -> None:
         source = asset.read_text(encoding="utf-8")
         for value in re.findall(r"#(?:[\da-f]{3,4}|[\da-f]{6}|[\da-f]{8})(?![\w-])", source, re.I):
             red, green, blue = ImageColor.getrgb(value)[:3]
-            assert red <= green <= blue, (asset.name, value)
+            assert red <= green <= blue or (red, green, blue) in STATUS_RGB, (asset.name, value)
         for channels in re.findall(r"rgba?\(\s*(\d+),\s*(\d+),\s*(\d+)", source):
             red, green, blue = map(int, channels)
-            assert red <= green <= blue, (asset.name, channels)
+            assert red <= green <= blue or (red, green, blue) in STATUS_RGB, (asset.name, channels)
+
+
+def test_keyboard_access_to_scroll_regions():
+    page = (STATIC_DIR / "index.html").read_text()
+    for selector in ('class="deck-body"', 'id="settings-body"'):
+        assert re.search(r'<div [^>]*' + selector + r'[^>]*tabindex="0"', page)
+    assert 'id="cmd-list" role="group"' in page
+    assert 'id="cmd-close-btn" aria-label="Esc to close"' in page
 
 
 def test_readme_targets():
@@ -160,7 +169,7 @@ def test_dashboard_palette_only_blues_and_neutrals():
                                  source, re.I), path
         for color in colors:
             hue, saturation, _ = rgb_to_hsv(*(channel / 255 for channel in color))
-            assert saturation == 0 or 195 <= 360 * hue <= 230, (path, color.hex())
+            assert tuple(color) in STATUS_RGB or saturation == 0 or 195 <= 360 * hue <= 230, (path, color.hex())
 def test_dashboard_and_charts_use_blue_or_neutral_colors():
     # Include both desktop and coarse pointer rules, and all chart themes.
     files = ["styles.css", "hardware-health.css", "helper-stats.css", "app.js"]
@@ -173,14 +182,14 @@ def test_dashboard_and_charts_use_blue_or_neutral_colors():
                       re.findall(r"rgba?\((\d+)[, ]+(\d+)[, ]+(\d+)", source))
         assert colors
         for red, green, blue in colors:
-            assert red <= green <= blue, (name, red, green, blue)
+            assert red <= green <= blue or (red, green, blue) in STATUS_RGB, (name, red, green, blue)
 def assert_blue_or_neutral(source, colors):
     import colorsys
 
     assert colors, source
     for color in colors:
         hue, saturation, _ = colorsys.rgb_to_hsv(*(value / 255 for value in color))
-        if saturation > 0.08:
+        if saturation > 0.08 and tuple(color) not in STATUS_RGB:
             assert 190 <= hue * 360 <= 235, (source, color)
 
 

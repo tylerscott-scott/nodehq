@@ -7,7 +7,6 @@ import functools
 from concurrent.futures import Future, ThreadPoolExecutor
 import json
 import socket
-import stat
 import time
 from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable
@@ -207,6 +206,7 @@ class HelperStats:
         self.names: dict[str, tuple[str, ...]] = {}
         self.targets: dict[str, Pair | None] = {}
         self.suspended = False
+        self._suspension_epoch = 0
         self._pair_generations: dict[str, object] = {}
         self.samples: dict[str, dict[str, Any]] = {}
         self._epoch = uuid4().hex
@@ -351,6 +351,20 @@ class HelperStats:
             pass
         return {}, None
 
+    def invalidate_changed_devices(self, devices: list[dict[str, Any]]) -> None:
+        # Discovery can revoke ownership even while the private file is
+        # unreadable. It may never grant a pairing without validation.
+        current = {d["id"]: ("host" if d.get("is_self") else
+                             "lan" if d.get("status") == "not_joined" else "peer",
+                             d.get("_stable_id", d["id"]))
+                   for d in devices if d.get("history_available", True)}
+        for key, identity in list(self._identities.items()):
+            if current.get(key) != identity:
+                self._forget(key)
+                self.targets.pop(key, None)
+                self._history_ids.pop(key, None)
+                self._identities.pop(key)
+
     def _attach(self, devices: list[dict[str, Any]], entries: dict[str, Pair | None]) -> dict[str, Any]:
         ids: dict[str, list[str]] = defaultdict(list)
         lan_ids: dict[str, list[str]] = defaultdict(list)
@@ -430,13 +444,15 @@ class HelperStats:
         if self.public_roots and not path.is_file():
             return {}
         try:
-            config = read_devices(path).get("helpers")
+            config = helpers(path)
         except (FileNotFoundError, NotADirectoryError):
             return {}
         return self._pairings(path, config)
 
     def _pairings(self, path: Path, config: Any) -> dict[str, Pair | None]:
-        if not isinstance(config, dict) or not config:
+        if config is not None and not isinstance(config, dict):
+            raise ValueError
+        if not config:
             return {}
         roots = [root.resolve() for root in self.public_roots]
         resolved = path.resolve()
@@ -458,8 +474,9 @@ class HelperStats:
             async with asyncio.timeout(AUTH_TIMEOUT), self._config_lock:
                 # Always read independently before a dispatch. A display
                 # result can neither authorize it nor reverse a newer change.
+                epoch = self._suspension_epoch
                 entries, generation = await self.config_call(self._load)
-                if generation is None:
+                if generation is None or epoch != self._suspension_epoch:
                     return None
                 pending = self._reading
                 if pending and pending.done() and not pending.cancelled() and pending.result() != (entries, generation):
@@ -525,6 +542,7 @@ class HelperStats:
     def _apply(self, entries: dict[str, Pair | None] | None) -> None:
         if entries is None:
             self.suspended = True
+            self._suspension_epoch += 1
             self._pair_generations.clear()
             self.next_poll = 0
             return
@@ -566,6 +584,7 @@ class HelperStats:
         request = protocol.send(h11.Request(method="GET", target="/metrics", headers=[
             ("Host", url.netloc), ("Accept-Encoding", "identity"), ("Connection", "close"),
             ("Authorization", f"Bearer {pair.token}"), ("X-NodeHQ-Network", "1"), ("X-NodeHQ-Hardware", "1"),
+            ("X-NodeHQ-Updates", "1"),
         ]))
         protocol.send(h11.EndOfMessage())
         generation, initial, before = await verify(remote, False)
@@ -600,12 +619,26 @@ class HelperStats:
                 writer.close()
 
     async def _poll_once(self) -> None:
-        if self.suspended:
-            return
         await self._rediscover()
+        if self.suspended:
+            async with self._config_lock:
+                try:
+                    entries, generation = await self._read(snapshot=None)
+                except TimeoutError:
+                    return
+                if generation is None:
+                    return
+                self._apply(entries)
         if await self._refresh() is None:
+            if self.history is not None:
+                self._apply(None)
             for key, sample in self.samples.items():
-                self.samples[key] = {**sample, "state": "offline"}
+                if sample["state"] != "pending":
+                    self.samples[key] = {**sample, "state": "offline"}
+            return
+        if not self.discovery_available and self.history is not None:
+            # The fallback inventory cannot authorize retained peer samples.
+            # Keep an unsampled replacement pending until discovery recovers.
             return
         if not self.targets or time.monotonic() < self.next_poll:
             return
@@ -687,7 +720,11 @@ class HelperStats:
             batch.result()
         if self.suspended:
             return {}
-        return {key: self.snapshot(key) for key in self.targets}
+        result = {key: self.snapshot(key) for key in self.targets}
+        if not self.discovery_available and self.history is not None:
+            # Keep the internal pairing pending while its public card is offline.
+            return {key: {**sample, "state": "offline"} for key, sample in result.items()}
+        return result
 
     async def close(self) -> None:
         if self._batch and not self._batch.done():

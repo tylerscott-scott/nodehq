@@ -19,6 +19,23 @@ from nodehq.services.metrics_history import MAX_DEVICES, MAX_POINTS, MetricsHist
 NOW = 50_000
 
 
+def test_cached_hardware_does_not_extend_history(monkeypatch):
+    history = MetricsHistory()
+    history.set_host_id("host")
+    readings = telemetry.HostReadings()
+    monkeypatch.setattr(telemetry, "collect_host_telemetry", lambda: {"cpu_load_pct": 25})
+    sample = readings.snapshot(wait=True)
+    start = sample["observed_at"]
+    history.record_host(sample)
+    monkeypatch.setattr(metrics_history, "time", SimpleNamespace(time=lambda: start + 15))
+    history.record_host(sample)
+    assert [p["ts"] for p in history.read("host")["points"]] == [start]
+    monkeypatch.setattr(metrics_history, "time", SimpleNamespace(time=lambda: start + 31))
+    card = {"is_self": True, "id": "host"}
+    history.attach_sparklines([card], 24, demo=False)
+    assert "sparklines" not in card
+
+
 def point(ts, cpu=10):
     return Point(ts, cpu, 50, 75, None)
 
@@ -201,7 +218,7 @@ def test_history_requires_dashboard_access(settings, path):
         assert client.get(path, params={"token": "wrong"}).status_code == 401
 
 
-def counters():
+def counters(**kwargs):
     return {"timestamp": time.time() - 1, "cpu_pct": 12.5, "gpu_pct": 0,
             "ram": {"used": 2, "total": 8}, "disk": {"used": 2, "total": 3}}
 
@@ -247,7 +264,7 @@ def test_fleet_outage_hides_and_reconciles_history(client, tmp_path, monkeypatch
     assert host and peer
     status = None
     assert client.get("/api/fleet").json()["helpers_unavailable"]
-    monkeypatch.setattr(telemetry.metrics, "collect", lambda: {**counters(), "cpu_pct": 99})
+    monkeypatch.setattr(telemetry.metrics, "collect", lambda **kwargs: {**counters(), "cpu_pct": 99})
     assert client.get("/api/telemetry/host").json()["cpu_percent"] == 99
     assert client.get("/api/fleet/helpers").status_code == 503
     assert readings("box") == readings("peer") == []
@@ -407,7 +424,7 @@ def test_live_host_sources_share_fleet_id_and_discard_metadata(client, monkeypat
     start = int(time.time()) - 20
     clock = SimpleNamespace(time=lambda: start)
     monkeypatch.setattr(metrics_history, "time", clock)
-    monkeypatch.setattr(telemetry.metrics, "collect", lambda: {**counters(), "timestamp": start + 10})
+    monkeypatch.setattr(telemetry.metrics, "collect", lambda **kwargs: {**counters(), "timestamp": start + 10})
     monkeypatch.setattr("nodehq.main.get_windows_telemetry", lambda **kwargs: {
         "cpu_percent": 20, "memory_percent": 30, "disk_percent": 60, "top_processes": ["hidden"],
     })
@@ -431,7 +448,7 @@ def test_live_host_sources_share_fleet_id_and_discard_metadata(client, monkeypat
 
 
 def test_unavailable_and_malformed_counters_do_not_fabricate_usage(client, monkeypatch):
-    monkeypatch.setattr(telemetry.metrics, "collect", lambda: {
+    monkeypatch.setattr(telemetry.metrics, "collect", lambda **kwargs: {
         "timestamp": time.time(), "cpu_pct": True, "ram": {"used": 5, "total": 0},
         "gpu_pct": float("nan"), "disk": None,
     })
@@ -571,22 +588,25 @@ async def test_older_config_read_cannot_lift_timeout(monkeypatch, tmp_path):
     monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(path))
     path.write_text(json.dumps({"helpers": {"peer": {
         "url": "http://127.0.0.1", "token": secrets.token_urlsafe(32)}}}))
-    helpers = remote_helper.HelperStats()
+    helpers = remote_helper.HelperStats(history=remote_helper.MetricsHistory())
     devices = [{"id": "peer", "hostname": "box"}]
     await helpers.attach(devices)
     request = AsyncMock(return_value=counters())
     monkeypatch.setattr(helpers, "_request", request)
-    read = helpers._read
+    read = helpers._load
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def delayed():
-        result = await read()
-        entered.set()
-        await release.wait()
+    call = helpers.config_call
+
+    async def delayed(fn, *args, **kwargs):
+        result = await call(fn, *args, **kwargs)
+        if fn == read:
+            entered.set()
+            await release.wait()
         return result
 
     with monkeypatch.context() as patch:
-        patch.setattr(helpers, "_read", delayed)
+        patch.setattr(helpers, "config_call", delayed)
         patch.setattr(remote_helper, "ATTACH_TIMEOUT", 0.01)
         poll = asyncio.create_task(helpers.poll())
         try:
@@ -631,7 +651,7 @@ async def test_config_uncertainty_suspends_polling_without_forgetting(monkeypatc
     assert helpers.targets == confirmed and set(confirmed) == {"peer"}
     assert history.read("peer")["points"] == before
     with monkeypatch.context() as patch:
-        patch.setattr(helpers, "_load", lambda: ({}, None))
+        patch.setattr(helpers, "_load", lambda snapshot=None: ({}, None))
         assert await helpers.poll() == {}
     path.write_text("{")
     assert await helpers.poll() == {}

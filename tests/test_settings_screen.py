@@ -1,4 +1,4 @@
-"""Tests for NodeHQ v1.4 Device Settings Screen (GET/PUT /api/settings/devices)."""
+"""Tests for NodeHQ v1.3 Device Settings Screen (GET/PUT /api/settings/devices)."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from fastapi.testclient import TestClient
+from status_palette import STATUS_RGB
 import pytest
 
 from nodehq.devices import clear_devices_cache, load_wol_allowlist
@@ -650,6 +651,8 @@ def test_settings_and_shared_palette():
         if asset.suffix not in {".css", ".js", ".html"}:
             continue
         for token, rgb in _palette_colors(asset.read_text(encoding="utf-8")):
+            if tuple(rgb) in STATUS_RGB:
+                continue
             hue, saturation, _ = colorsys.rgb_to_hsv(*(c / 255.0 for c in rgb))
             hue_deg = hue * 360.0
             assert saturation < 0.15 or (190.0 <= hue_deg <= 245.0), (asset.name, token, round(hue_deg, 1), round(saturation, 2))
@@ -669,7 +672,8 @@ def test_settings_and_shared_palette():
             assert not {"exif", "xmp", "comment", "XML:com.adobe.xmp"}.intersection(image.info), img_path.name
             rgb_img = image.convert("RGB")
             rgb_img.thumbnail((256, 256))
-            for r, g, b in rgb_img.getdata():
+            pixels = getattr(rgb_img, "get_flattened_data", rgb_img.getdata)
+            for r, g, b in pixels():
                 hue, saturation, value = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
                 if saturation >= 0.15 and value >= 0.10:
                     hue_deg = hue * 360.0
@@ -748,7 +752,7 @@ def test_dns_only_peers_keep_full_dns_key_and_never_target_unknown(client, tmp_p
     rows = client.get(URL).json()["devices"]
     by_host = {row["hostname"]: row for row in rows}
     assert by_host["lab.home"]["key"] == "lab.home"
-    anon = by_host["unknown"]
+    anon = by_host[None]
     assert anon["key"].startswith("device-")
     assert anon["id"] == anon["key"]
     assert "unknown" not in anon["override_keys"]
@@ -1238,7 +1242,7 @@ def constellation_and_topology_checks():
     const uniqueLabelFallback = makeFinder(uniqueDevices)(uniqueTopo, "workstation", uniqueDevices[0])?.id ?? null;
 
     // 2. fetchTopology cancels superseded requests and ignores stale responses/errors.
-    const topoStart = src.indexOf("let topologyRequestGen = 0;");
+    const topoStart = src.indexOf("let topologyReqSeq = 0;");
     const topoEnd = src.indexOf("let wolToastTimer = null;");
     if (topoStart < 0 || topoEnd <= topoStart) {
       throw new Error("Could not locate fetchTopology in app.js");
@@ -1255,7 +1259,7 @@ def constellation_and_topology_checks():
       "apiUrl",
       "renderTopology",
       "console",
-      src.slice(topoStart, topoEnd) + "\nreturn fetchTopology;",
+      src.slice(topoStart, topoEnd) + "\nfunction setRequestError() {} function stampLatencyAge() {} function scheduleLatencyExpiry() {}" + "\nreturn fetchTopology;",
     )(apiFetch, (p) => p, (data) => rendered.push(data), { error: (e) => errors.push(String(e)) });
 
     const p1 = fetchTopology();

@@ -58,10 +58,10 @@ export async function verifyHistoryRefresh(browser, url) {
     await page.addInitScript(() => {
       Object.defineProperty(AbortSignal, "any", {value: undefined});
     });
-    const point = {ts: 50000, cpu_percent: 24, memory_percent: 50, disk_percent: 60, gpu_percent: null};
+    const point = {ts: Date.now() / 1000, cpu_percent: 24, memory_percent: 50, disk_percent: 60, gpu_percent: null};
     const stats = value => ({min: value, max: value, avg: value});
     let count = 0;
-    await page.route("**/api/telemetry/host", route => route.fulfill({json: point}));
+    await page.route("**/api/telemetry/host", route => route.fulfill({json: {...point, ts: Date.now() / 1000}}));
     await page.route("**/api/fleet/lab/history?*", route => {
       const points = Array.from({length: ++count}, (_, i) => ({...point, ts: point.ts + 5 * i}));
       return route.fulfill({json: {

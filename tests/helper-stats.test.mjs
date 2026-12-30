@@ -120,7 +120,7 @@ function dashboard(t, hash = "") {
   document.getElementById = id => {
     if (["wol-device-btn", "other-nodes-toggle"].includes(id)) return elements.get(id) ?? null;
     if (!elements.has(id)) elements.set(id, {
-      parentElement: {}, setAttribute() {}, classList: {add() {}, remove() {}},
+      parentElement: {}, replaceChildren() {}, setAttribute() {}, classList: {add() {}, remove() {}},
       querySelectorAll: () => [], contains: () => false, focus() { document.activeElement = this; },
     });
     return elements.get(id);
@@ -131,8 +131,11 @@ function dashboard(t, hash = "") {
   const location = {hash};
   const controls = runInNewContext(source + `
     state.demo = false;
-    fetchServices = fetchLocalAI = () => {};
+    fetchLocalAI = () => {};
     ({fetchFleet, switchTab, state, openDeviceMenu, openDeviceQR, cmdState, fleetDevices});`, {
+    createPoll: () => ({refresh() {}, invalidate() {}}), initJobControls: () => ({refresh() {}}),
+    watchHost() {}, showUpdates() {}, showUpdateBadges() {}, freshLatencyMs: () => null, nextLatencyExpiryMs: () => null,
+    stampLatencyAge() {}, syncDeviceClock() {}, deviceTimesHTML: () => "",
     document, window, helperStats, pauseHelpers, readFleetResponse, startStatsRequest, setTimeout, clearTimeout, AbortController,
     showDeviceQR, matchMedia: () => ({matches: false}),
     watchHelpers(grid, fleet, ...args) {
@@ -685,7 +688,7 @@ test("a stale reading cannot follow a reused card ID", async function changedIde
 test("an inconclusive fleet retries without helper markup", async function retryAttachment(t) {
   const {fetchFleet, requests, timers, retry} = dashboard(t);
   const pending = fetchFleet();
-  requests.shift().resolve(Response.json({mode: "live", devices: [], helpers_unavailable: true}));
+  requests.shift().resolve(Response.json({mode: "live", devices: [], helpers_pending: true}));
   await pending;
   document.hidden = true;
   retry(5000);
@@ -697,7 +700,7 @@ test("an inconclusive fleet retries without helper markup", async function retry
   await recovered;
   assert.equal(timers.size, 0);
   const demo = fetchFleet();
-  requests.shift().resolve(Response.json({mode: "demo", devices: [], helpers_unavailable: true}));
+  requests.shift().resolve(Response.json({mode: "demo", devices: [], helpers_pending: true}));
   await demo;
   assert.equal(timers.size, 0);
 });
@@ -716,7 +719,7 @@ test("host History survives retries until identity or view changes", async funct
   const card = {dataset: {deviceId: "host"}, querySelector: () => button, getClientRects: () => []};
   grid.querySelectorAll = selector => selector === ".hw-live[data-device-id]" ? [card] : [];
   const host = {id: "host", name: "Host", is_self: true, history_identity: "first"};
-  const pending = {helpers_unavailable: true, helpers_pending: true};
+  const pending = {helpers_pending: true, helpers_pending: true};
   await render([host], undefined, pending);
   button.dispatchEvent(new Event("click"));
   assert.equal(sheet.open, true);

@@ -118,11 +118,12 @@ export function layoutConstellation(nodes, mobile) {
   const grid = mobile || count > 8;
   const spacing = 126;
   const edge = 92;
-  const height = grid ? 250 + rows * spacing : 540;
+  const compact = mobile && count <= 6;
+  const height = compact ? 150 + rows * 110 : grid ? 250 + rows * spacing : 540;
   const cx = width / 2;
-  const aboveRows = Math.ceil(rows / 2);
+  const aboveRows = compact ? Math.floor(rows / 2) : Math.ceil(rows / 2);
   const belowRows = rows - aboveRows;
-  const cy = !grid ? 262
+  const cy = compact ? 65 + aboveRows * 110 : !grid ? 262
     : rows === 0 ? Math.round(height / 2)
     : belowRows > 0
       ? Math.round((edge + (aboveRows - 1) * spacing + (height - edge - (belowRows - 1) * spacing)) / 2)
@@ -135,11 +136,11 @@ export function layoutConstellation(nodes, mobile) {
       const above = row < aboveRows;
       const inRow = Math.min(columns, count - row * columns);
       x = (i % columns + 0.5) * width / inRow;
-      y = above ? edge + row * spacing : height - edge - (rows - row - 1) * spacing;
+      y = compact ? 66 + row * 110 + (above ? 0 : 120) : above ? edge + row * spacing : height - edge - (rows - row - 1) * spacing;
     } else {
       const angle = -Math.PI / 2 + (2 * Math.PI * i) / count + (count > 1 ? Math.PI / count : 0);
       x = cx + 345 * Math.cos(angle);
-      y = cy + 172 * Math.sin(angle);
+      y = cy + 192 * Math.sin(angle);
     }
     placed.push({ ...node, x: Math.round(x), y: Math.round(y), r: mobile ? 25 : 27,
       hub: false, labelAbove: y < cy - 60 });
@@ -384,8 +385,6 @@ export function routeLink(a, b, placed, bounds, pad = 6) {
   };
 }
 
-// Keep the device name and its subtitle in every mode. The selected overlay
-// is an additional, smaller line beneath them.
 export function drawMapLabels(svg, nodeMap, mode, width) {
   const nowMs = Date.now();
   const light = !document.body || document.body.classList.contains("theme-glacier");
@@ -402,13 +401,15 @@ export function drawMapLabels(svg, nodeMap, mode, width) {
     const node = nodeMap.get(group.dataset.nodeId);
     const value = mode === "host" ? "" : mapLabel(node, mode, nowMs);
     const name = String(node.label || mapLabel(node, "host", nowMs) || node.id || "");
-    const sub = node.sub == null ? "" : String(node.sub);
-    const description = [name, sub, value].filter(Boolean).join(", ");
+    const sub = value || node.sub == null ? "" : String(node.sub);
+    const description = [name, sub, value].filter(Boolean).join(" ");
     group.setAttribute("aria-label", description);
     const title = document.createElementNS(svgNS, "title");
     title.textContent = description;
+    title.setAttribute("aria-hidden", "true");
     group.prepend(title);
     const entries = [{ text: makeText(group, "const-node-title", name), kind: "name" }];
+    if (value || sub) group.append(document.createTextNode(" "));
     if (sub) entries.push({ text: makeText(group, "const-node-sub", sub), kind: "sub" });
     if (value) entries.push({ text: makeText(group, "map-label-value", value), kind: "value" });
     entries[0].text.setAttribute("fill", light ? "#0B1B33" : "#fff");

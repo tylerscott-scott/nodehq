@@ -526,6 +526,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         demo: Annotated[bool | None, Query()] = None,
         points: Annotated[int, Query(ge=1, le=MAX_SPARK_POINTS)] = 24,
     ) -> dict[str, Any]:
+        return await load_fleet(demo, points)
+
+    async def load_fleet(
+        demo: bool | None, points: int = 24, *, counts: bool = True,
+    ) -> dict[str, Any]:
         nonlocal last_fleet_start
         started = time.monotonic_ns()
         simulated = _is_demo(demo)
@@ -559,7 +564,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         last_fleet_start = started
         available = not fleet.get("fleet_unavailable") and fleet.get("tailnet") != "unavailable"
         if not available:
+            fleet["helpers_unavailable"] = True
             history.suspend()
+        elif snapshot is None:
+            helpers.invalidate_changed_devices(fleet["devices"])
         if snapshot is not None:
             fleet.update(await helpers.attach(fleet["devices"], discovery_available=available,
                                               discovery=discovery, snapshot=snapshot))
@@ -576,7 +584,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             history.set_host_id(host_id, resume=not helpers.suspended)
             if not helpers.suspended:
                 history.attach_sparklines(fleet["devices"], points, demo=False)
-        await asyncio.to_thread(updates.attach_counts, fleet["devices"], demo=False)
+        if counts:
+            await asyncio.to_thread(updates.attach_counts, fleet["devices"], demo=False)
         return fleet
 
     async def retry_discovery() -> None:
@@ -591,7 +600,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/fleet/{device_id}/updates")
     async def api_device_updates(device_id: str, demo: bool | None = Query(default=None)) -> dict[str, Any]:
         simulated = _is_demo(demo)
-        fleet = await api_fleet(demo=simulated)
+        fleet = await load_fleet(simulated, counts=False)
         matches = [d for d in fleet["devices"] if d["id"] == device_id]
         if len(matches) != 1:
             raise HTTPException(404, "Device unavailable")
@@ -612,7 +621,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return {}
         await retry_discovery()
         samples = await helpers.poll()
-        if helpers.suspended:
+        if helpers.suspended or not helpers.discovery_available:
             # Only a successful empty response confirms removal to Live cards.
             response.status_code = 503
             response.headers["Retry-After"] = "5"
@@ -1078,15 +1087,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         default_session = terminal.default_session(effective)
         live_tmux = not effective and terminal.mode == "tmux"
 
+        def run_action(event, action, *args, **kwargs):
+            with tmux_action(websocket, event, effective):
+                return action(*args, demo=effective, **kwargs)
+
         async def attach(name, expected_id=None, generation=None):
             if cfg.hosted_demo:
                 known = {item["name"] for item in terminal.list_sessions(True)}
                 clean = "".join(ch for ch in str(name).strip() if ch.isalnum() or ch in {"-", "_"})[:32]
                 if clean not in known:
                     name = default_session
-            with tmux_action(websocket, "tmux.attach", effective):
-                attached = await asyncio.to_thread(terminal.attach, name, demo=effective,
-                                                   expected_id=expected_id, generation=generation)
+            attached = await asyncio.to_thread(run_action, "tmux.attach", terminal.attach, name,
+                                               expected_id=expected_id, generation=generation)
             target = LivePane(attached["session_id"], attached["generation"], attached["pane_id"]) if live_tmux else None
             await websocket.send_json({"type": "attached", "session": attached["session"], "mode": attached["mode"],
                                        "session_id": attached.get("session_id"),
@@ -1151,15 +1163,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 elif cfg.hosted_demo:
                     await websocket.send_json({"type": "error", "detail": "Read-only demo"})
                 elif msg.get("type") == "create":
-                    with tmux_action(websocket, "tmux.create", effective):
-                        created = await asyncio.to_thread(terminal.create_session, str(msg.get("name", "")), demo=effective)
+                    created = await asyncio.to_thread(run_action, "tmux.create", terminal.create_session,
+                                                      str(msg.get("name", "")))
                     session, target, last_pane = await attach(
                         created["name"], created.get("session_id"), created.get("generation")
                     )
                 elif msg.get("type", "input") == "input":
                     cmd = str(msg.get("data", ""))
-                    with tmux_action(websocket, "tmux.input", effective):
-                        lines = await asyncio.to_thread(terminal.execute_command, session, cmd, demo=effective, pane=target)
+                    lines = await asyncio.to_thread(run_action, "tmux.input", terminal.execute_command,
+                                                    session, cmd, pane=target)
                     if live_tmux:
                         if cmd.strip():
                             await websocket.send_json({"type": "snapshot", "session": session,

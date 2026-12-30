@@ -115,12 +115,13 @@ async function verifyDeviceTimes(page, openDetails = false) {
 
 function themeColors(theme) {
   return theme === "glacier"
-    ? {info: "rgb(11, 79, 168)", online: "rgb(0, 102, 214)", line: "rgb(0, 102, 214)", fill: "rgb(0, 122, 255)"}
-    : {info: "rgb(120, 199, 255)", online: "rgb(64, 156, 255)", line: "rgb(169, 216, 255)", fill: "rgb(169, 216, 255)"};
+    ? {info: "rgb(0, 102, 214)", online: "rgb(16, 185, 129)", line: "rgb(0, 102, 214)", fill: "rgb(0, 122, 255)"}
+    : {info: "rgb(135, 205, 255)", online: "rgb(74, 222, 128)", line: "rgb(145, 223, 255)", fill: "rgb(145, 223, 255)"};
 }
 
 async function verifyPalette(page, theme) {
   const colors = themeColors(theme);
+  const danger = theme === "glacier" ? "rgb(0, 60, 143)" : "rgb(255, 255, 255)";
   const actual = await page.evaluate(() => {
     const style = selector => getComputedStyle(document.querySelector(selector));
     // Probe the real transfer selectors without uploading files or changing the queue.
@@ -133,6 +134,7 @@ async function verifyPalette(page, theme) {
     });
     state.remove();
     return {
+      idle: getComputedStyle(document.querySelector("#speedtest-badge"), "::before").backgroundColor,
       mode: style("#mode-dot").backgroundColor,
       online: style('[data-device-id="workstation"] .status-dot').backgroundColor,
       spark: style("#side-spark-gen polyline").stroke,
@@ -143,8 +145,9 @@ async function verifyPalette(page, theme) {
     };
   });
   assert.deepEqual(actual, {
+    idle: theme === "glacier" ? "rgb(166, 90, 0)" : "rgb(251, 191, 36)",
     mode: colors.info, online: colors.online, spark: colors.line, line: colors.line,
-    fill: colors.fill, send: "rgb(0, 102, 214)", transfers: [colors.info, colors.info],
+    fill: colors.fill, send: "rgb(0, 87, 194)", transfers: [danger, danger],
   }, theme + " dashboard palette");
 }
 
@@ -177,6 +180,9 @@ async function verifyMapOverlays(page) {
           dot: g.querySelector(".const-node-dot").getAttribute("fill"),
         };
       });
+      for (const pulse of svg.querySelectorAll(".const-pulse, .const-pill line")) {
+        if (pulse.getAttribute("mask") !== "url(#const-label-mask)") throw Error("Link markers cover device names");
+      }
       for (const pill of svg.querySelectorAll(".const-pill")) {
         boxes.push(rect(pill.querySelector(".const-pill-bg")));
       }
@@ -188,9 +194,9 @@ async function verifyMapOverlays(page) {
       return { nodes, good, pills: [...svg.querySelectorAll(".const-pill-text")].map(e => e.textContent) };
     });
     assert.deepEqual(result.nodes.map(n => n.name), names, mode);
-    assert.deepEqual(result.nodes.map(n => n.sub), subtitles, mode);
+    assert.deepEqual(result.nodes.map(n => n.sub), subtitles.map((sub, i) => result.nodes[i].value ? undefined : sub), mode);
     assert.ok(result.good, "Overlapping or clipped map labels in " + mode);
-    assert.equal(result.pills.length, 4, mode);
+    assert.equal(result.pills.length, 3, mode);
     assert.ok(result.pills.every(p => /^(Direct|Relay) · \d+ms$/.test(p)), mode);
     assert.equal(result.nodes[0].dot, "#10B981");
     assert.equal(result.nodes[5].dot, "#64748B");
@@ -198,13 +204,21 @@ async function verifyMapOverlays(page) {
       if (["Host", "Wi-Fi", "Latency"].includes(mode)) assert.equal(n.value, null, mode);
       if (n.value !== null) {
         assert.ok(n.sizes.at(-1) < n.sizes[0]);
-        assert.ok(n.ys.at(-1) > n.ys[1] && n.ys[1] > n.ys[0]);
+        assert.ok(n.ys.length === 2 && n.ys[1] > n.ys[0]);
       }
     }
     await assertNoHorizontalOverflow(page, "map-" + mode + "-" + page.viewportSize().width);
   }
 
   assert.ok(await radio("Host").isChecked());
+  if (page.viewportSize().width <= 640) {
+    const fit = await page.evaluate(() => {
+      const map = document.querySelector("#constellation-svg").getBoundingClientRect();
+      const nav = document.querySelector('.mob-nav-btn[data-tab="constellation"]').getBoundingClientRect();
+      return map.left >= 0 && map.right <= innerWidth && map.top >= 0 && map.bottom < nav.top;
+    });
+    assert.ok(fit, "Phone map must clear the navigation bar without scrolling");
+  }
   await checkMap("Host");
   assert.equal(await page.locator('.hw-card[data-device-id="windows-pc"] .status-dot').first().evaluate(
     el => getComputedStyle(el).backgroundColor), "rgb(16, 185, 129)");
@@ -388,7 +402,14 @@ async function verifyLiveWithHelpers(url) {
 
 async function verifyCardSparklines(page) {
   const plots = page.locator(".hw-card .card-sparklines");
-  for (const id of ["workstation", "windows-pc", "iphone", "ipad", "mini-pc"]) {
+  const gaps = await page.locator(".spark-net:visible").evaluateAll(charts => charts.map(el => {
+    const captions = el.querySelector("div").getBoundingClientRect();
+    const line = el.querySelector("svg").getBoundingClientRect();
+    return Math.max(captions.top - line.bottom, line.top - captions.bottom);
+  }));
+  assert.ok(gaps.length && gaps.every(gap => gap >= 5), "Network plot must clear Rx/Tx captions");
+  assert.equal(await page.locator('[data-device-id="iphone"] .card-spark').count(), 0);
+  for (const id of ["workstation", "windows-pc", "ipad", "mini-pc"]) {
     const inset = page.locator(`[data-device-id="${id}"] .card-sparklines`);
     assert.equal(await inset.locator('.card-spark[role="img"][aria-label]').count(), 3);
     assert.equal(await inset.locator("svg .spark-line").count(), 4);
@@ -410,7 +431,7 @@ async function verifyCardSparklines(page) {
     });
     await page.waitForFunction(() => matchMedia("(prefers-reduced-transparency: reduce)").matches);
     const opaqueCards = page.locator(".hw-card:has(.card-sparklines:not(:empty))");
-    assert.equal(await opaqueCards.count(), 5);
+    assert.equal(await opaqueCards.count(), 4);
     for (const card of await opaqueCards.all()) {
       const styles = await card.evaluate(el => {
         const css = getComputedStyle(el);
@@ -483,7 +504,7 @@ async function verifyDemo(BASE_URL) {
     await verifyPalette(page, theme);
     const wallpaper = page.locator(".wallpaper-layer");
     if (theme === "slate") {
-      assert.match(await wallpaper.evaluate(el => getComputedStyle(el).backgroundImage), /rgba\(10, 132, 255,/);
+      assert.match(await wallpaper.evaluate(el => getComputedStyle(el).backgroundImage), /rgba\(76, 161, 255,/);
     }
     if (theme === "dusk") {
       assert.match(await wallpaper.evaluate(el => getComputedStyle(el).backgroundBlendMode), /luminosity/);
@@ -856,18 +877,18 @@ async function verifyDemo(BASE_URL) {
   await assertNoHorizontalOverflow(mPage, "constellation-390x844");
   await screenshot(mPage, "v2-fleet-constellation-390x844.png");
   const idle = mPage.locator('[data-node-id="ipad"] .const-node-dot');
-  const relay = mPage.locator('#constellation-svg line[stroke-dasharray="6 4"]');
+  const relay = mPage.locator('#constellation-svg path.const-link[stroke-dasharray="6 4"]');
   const online = mPage.locator('[data-node-id="workstation"] .const-node-dot');
-  const direct = mPage.locator("#constellation-svg > line:not([stroke-dasharray])");
+  const direct = mPage.locator("#constellation-svg path.const-link:not([stroke-dasharray])");
   for (const theme of ["glacier", "slate", "dusk"]) {
     await mPage.waitForSelector("body.theme-" + theme);
     const colors = themeColors(theme);
-    const secondary = theme === "glacier" ? "rgb(2, 132, 199)" : colors.info;
-    assert.equal(await idle.evaluate(el => getComputedStyle(el).fill), secondary);
-    assert.equal(await relay.evaluate(el => getComputedStyle(el).stroke), secondary);
+    const light = theme === "glacier";
+    assert.equal(await idle.evaluate(el => getComputedStyle(el).fill), light ? "rgb(166, 90, 0)" : "rgb(251, 191, 36)");
+    assert.equal(await relay.evaluate(el => getComputedStyle(el).stroke), light ? "rgb(2, 132, 199)" : "rgb(125, 211, 252)");
     assert.equal(await online.evaluate(el => getComputedStyle(el).fill), colors.online);
     assert.deepEqual(await direct.evaluateAll(lines => lines.map(el => getComputedStyle(el).stroke)),
-      [colors.line, colors.line]);
+      ["rgb(0, 102, 214)", "rgb(0, 102, 214)"]);
     await mPage.click("#mob-theme-btn");
   }
 
