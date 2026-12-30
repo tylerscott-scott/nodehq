@@ -395,6 +395,8 @@ export async function verifyReadOnly(browser, url) {
         assert.equal(overflow, false, `Horizontal overflow on read-only terminal (${label})`);
       }
       if (tab === "local-ai") {
+        await visibleText(page, "#speedtest-headline", /^Throughput test$/);
+        await visibleText(page, "#speedtest-badge", "Read-only");
         await visibleText(page, "#speedtest-meta", /off in the read-only demo/);
         assert.ok(await page.isDisabled("#run-speedtest-btn"));
       }
@@ -410,6 +412,7 @@ export async function verifyReadOnly(browser, url) {
       }
       if (tab === "files") {
         await visibleText(page, "#upload-status-badge", "Read-only");
+        await visibleText(page, "#transfer-dropzone-hint", "File transfers unavailable");
         await visibleText(page, "#upload-feedback", /off in the read-only demo/);
         assert.ok(await page.isDisabled("#nodehq-upload-btn"));
       }
@@ -528,6 +531,7 @@ async function verifyClipboard(page, completed) {
 
 async function verifyTransfers(page, completed) {
   const file = name => ({name, mimeType: "text/plain", buffer: Buffer.from("sample text")});
+  await visibleText(page, "#transfer-dropzone-hint", "Drop files here");
   assert.ok(await page.locator("#transfer-dropzone").evaluate(el => el.tabIndex < 0));
   assert.equal(await page.locator('#transfer-dropzone[role=button]').count(), 0);
   assert.equal(await page.getAttribute("#transfer-list", "aria-live"), null);

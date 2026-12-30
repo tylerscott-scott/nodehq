@@ -459,6 +459,7 @@ export function initTransfers({ state, apiUrl, onDelivered }) {
   function syncMode() {
     const ro = readOnly();
     card.classList.toggle("is-readonly", ro);
+    byId("transfer-dropzone-hint").textContent = ro ? "File transfers unavailable" : "Drop files here";
     notice.hidden = !ro;
     pick.disabled = ro;
     if (ro) pick.title = notice.textContent;

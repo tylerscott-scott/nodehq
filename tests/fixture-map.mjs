@@ -68,6 +68,7 @@ class Svg extends Element {
 export function renderMap(input) {
   globalThis.hidden = input.hidden;
   const svg = new Svg();
+  svg.clientWidth = input.clientWidth;
   const elements = { "constellation-svg": svg };
   globalThis.window = { innerWidth: input.mobile ? 390 : 1440 };
   globalThis.document = {

@@ -190,3 +190,18 @@ test("constellationAnyDeviceCountNoOverlap", function constellationAnyDeviceCoun
     }
   }
 });
+
+test("tabletCaptionSpacing", function tabletCaptionSpacing() {
+  const data = syntheticTopology(10);
+  data.nodes[1].label = "Shared build workstation A";
+  data.nodes[2].label = "Shared build workstation B";
+  for (const clientWidth of [660, 700, 920]) {
+    const {svg} = renderMap({data, clientWidth, mode: "host"});
+    const [a, b] = svg.querySelectorAll(".const-node-title").slice(1, 3);
+    assert.equal(a.textContent, data.nodes[1].label);
+    assert.equal(b.textContent, data.nodes[2].label);
+    const gap = Number(b.attrs.x) - Number(a.attrs.x) - (a.getComputedTextLength() + b.getComputedTextLength()) / 2;
+    assert.ok(gap >= 4, clientWidth + "px tablet caption gap was " + gap);
+    assert.equal(svg.dataset.layout, clientWidth === 920 ? "radial" : "paired");
+  }
+});

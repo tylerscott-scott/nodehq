@@ -2667,6 +2667,8 @@ async function init() {
     state.demo = state.serverDemo || demoRequested(new URLSearchParams(location.search));
     document.body.classList.toggle("read-only-demo", state.readOnly);
     if (state.readOnly) {
+      speedTestStatus("Read-only", "badge-info");
+      qs("speedtest-headline").textContent = "Throughput test";
       qs("speedtest-meta").textContent = "Throughput tests are off in the read-only demo.";
       qs("upload-status-badge").textContent = "Read-only";
       qs("upload-feedback").textContent = "Uploads are off in the read-only demo.";

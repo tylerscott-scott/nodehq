@@ -435,8 +435,11 @@ export function drawMapLabels(svg, nodeMap, mode, width, paired = false) {
   // A phone row can lend space to its longer name. Keep each caption
   // close to its disc and use the row fallback when both need that space.
   // With one peer on either side the three names can share the full width.
-  const radialWidth = labels.length === 3 ? Math.floor((width - 20) / 3) : 208;
-  const maxWidth = paired ? (width <= 340 ? 324 : width / 2 - 20) : (width <= 340 ? 230 : radialWidth);
+  let maxWidth = width <= 340 ? 230 : 208;
+  if (paired) maxWidth = width <= 340 ? 324 : width / 2 - 20;
+  else if (width > 340 && labels.length === 3) maxWidth = Math.floor((width - 20) / 3);
+  // Reserve a gutter between the four columns before accepting a dense map.
+  else if (width > 340 && labels.length > 9) maxWidth = Math.min(maxWidth, width / 4 - 8);
   for (const label of labels) {
     const natural = label.entries.map(e => Math.ceil(e.size) + (e.kind === "value" ? 16 : 8));
     label.w = Math.min(maxWidth, Math.max(...natural));
