@@ -11,13 +11,15 @@ services:
       - path: .env
         required: false
     # Instant read-only preview at http://127.0.0.1:8840/ (leave off for live use):
-    # environment:
+    environment:
+      NODEHQ_DEVICES_FILE: /app/config/devices.local.json
     #   NODEHQ_DEMO: "1"
     #   NODEHQ_ALLOW_NO_AUTH: "1"
     volumes:
-      # Create it first: cp devices.local.example.json devices.local.json
-      - ./devices.local.json:/app/devices.local.json:ro
+      # Atomic saves create a sibling temporary file and rename it.
+      - nodehq-config:/app/config
       - nodehq-data:/app/data
 
 volumes:
+  nodehq-config:
   nodehq-data:

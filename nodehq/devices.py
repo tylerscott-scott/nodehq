@@ -60,6 +60,9 @@ def device_generation() -> Generation:
     return Generation(path, (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
 
 
+def clear_devices_cache() -> None:
+    _read_devices.cache_clear()
+
 def device_inventory() -> DeviceSnapshot | None:
     """Return the config and its private cache key. An absent file is empty."""
     try:

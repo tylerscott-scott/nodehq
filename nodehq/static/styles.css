@@ -408,6 +408,7 @@ body.theme-slate .wallpaper-layer {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  min-width: 0;
 }
 
 .hw-name {
@@ -416,6 +417,8 @@ body.theme-slate .wallpaper-layer {
   font-weight: 700;
   letter-spacing: -0.02em;
   color: #fff;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .hw-spec {
@@ -424,6 +427,14 @@ body.theme-slate .wallpaper-layer {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.hw-group {
+  display: block;
+  font-weight: 600;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .hw-footer {
@@ -1416,7 +1427,7 @@ body.theme-glacier .cmd-item-cat { background: rgba(0, 102, 214, 0.10); color: #
   z-index: 5;
 }
 .hw-live-head { min-width: 0; }
-.hw-live-head > div { min-width: 0; }
+.hw-live-head > div { min-width: 0; max-width: 100%; }
 .hw-live .hw-name { overflow-wrap: anywhere; }
 
 @media (max-width: 640px) {

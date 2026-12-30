@@ -203,7 +203,7 @@ def test_wol_ui_and_dispatch_share_validated_targets(tmp_path, monkeypatch, capl
     settings = load_settings(tmp_path / "missing.env")
     assert "Invalid WOL_DEVICES_JSON" in caplog.text
     assert "Invalid devices.local.json lan_devices" in caplog.text
-    cards = parse_tailscale_status({"Peer": {"peer": {"ID": "peer"}}}, wol_allowlist=settings.wol_allowlist)["devices"]
+    cards = parse_tailscale_status({"Peer": {"peer": {"ID": "peer"}}}, wol_allowlist=settings.wol_allowlist)[0]["devices"]
     ids = {card["wol_id"] for card in cards if card["wol_eligible"]}
     assert ids == {"peer"}
     monkeypatch.setattr("nodehq.services.v2_services._default_udp_sender", lambda *_: None)
@@ -227,3 +227,54 @@ def test_demo_host_and_card_share_one_sample():
         assert host["ram_used_gb"] == hw["unified_mem_used_gb"]
         loads.add(host["cpu_pct"])
     assert len(loads) > 1
+def test_case_sensitive_lan_placeholder_wol_id_preserved(tmp_path, monkeypatch) -> None:
+    from nodehq.config import load_settings
+    from nodehq.services.fleet import get_fleet_status
+    from nodehq.services.v2_hub import NodeHQV2Manager
+
+    # Mixed-case LAN placeholder keeps its original WoL ID even when a separate lowercase
+    # allowlist entry exists.
+    _write_devices(tmp_path, monkeypatch, {
+        "lan_devices": [
+            {
+                "id": "Studio",
+                "name": "Studio PC",
+                "hostname": "studio-pc",
+                "mac": "02:00:00:00:00:11",
+            }
+        ],
+        "WOL_ALLOWLIST_JSON": {"studio": "02:00:00:00:00:22"},
+    })
+    settings = load_settings(tmp_path / "missing.env")
+    sample = {
+        "Self": {"ID": "self-1", "HostName": "mac-studio", "TailscaleIPs": ["100.64.0.11"], "OS": "macOS", "Online": True},
+        "Peer": {},
+    }
+    parsed = parse_tailscale_status(sample, wol_allowlist=settings.wol_allowlist)[0]["devices"]
+    lan = next(d for d in parsed if d["name"] == "Studio PC")
+    assert lan["wol_eligible"] is True
+    assert lan["wol_id"] == "Studio"
+
+    # Tailscale-unavailable fallback also preserves the original LAN WoL ID.
+    monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: None)
+    offline = get_fleet_status(wol_allowlist=settings.wol_allowlist)[0]["devices"]
+    assert offline[0]["wol_eligible"] is True
+    assert offline[0]["wol_id"] == "Studio"
+
+    # Dispatching with wol_id sends the magic packet for "Studio" (02:...:11), not "studio" (02:...:22).
+    sent: list[bytes] = []
+    monkeypatch.setattr("nodehq.services.v2_services._default_udp_sender", lambda packet, _addr: sent.append(packet))
+    res = NodeHQV2Manager(settings).wake_device(lan["wol_id"])
+    assert res["ok"] is True
+    assert sent and sent[0].endswith(bytes.fromhex("020000000011") * 16)
+
+    # Without its own MAC, "Studio" must NOT match the separate lowercase "studio" allowlist entry.
+    _write_devices(tmp_path, monkeypatch, {
+        "lan_devices": [{"id": "Studio", "name": "Studio PC", "hostname": "studio-pc"}],
+        "WOL_ALLOWLIST_JSON": {"studio": "02:00:00:00:00:22"},
+    })
+    settings_no_mac = load_settings(tmp_path / "missing.env")
+    parsed_no_mac = parse_tailscale_status(sample, wol_allowlist=settings_no_mac.wol_allowlist)["devices"]
+    lan_no_mac = next(d for d in parsed_no_mac if d["name"] == "Studio PC")
+    assert lan_no_mac["wol_eligible"] is False
+    assert lan_no_mac["wol_id"] is None

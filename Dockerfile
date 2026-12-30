@@ -11,7 +11,8 @@ COPY pyproject.toml README.md LICENSE ./
 COPY nodehq ./nodehq
 RUN python -m pip install . \
     && useradd --system --uid 10001 --home-dir /app --shell /usr/sbin/nologin nodehq \
-    && mkdir -p /app/data \
+    && mkdir -p /app/data /app/config \
+    && chmod 0700 /app/config \
     && chown -R nodehq:nodehq /app
 
 COPY docker/entrypoint.py /usr/local/bin/nodehq-docker-entrypoint

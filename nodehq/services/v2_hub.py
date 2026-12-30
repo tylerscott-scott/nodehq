@@ -430,7 +430,7 @@ class NodeHQV2Manager:
 
     def _live_topology(self) -> dict[str, Any]:
         import math as _math
-        from nodehq.services.fleet import parse_tailscale_status, peer_transport
+        from nodehq.services.fleet import parse_tailscale_status
 
         t = time.time()
         raw = self._tailscale_status_json()
@@ -444,14 +444,9 @@ class NodeHQV2Manager:
                 "links": [],
             }
 
-        fleet = parse_tailscale_status(raw, wol_allowlist=self.settings.wol_allowlist)
-        raw_nodes: dict[str, dict[str, Any]] = {}
-        self_raw = raw.get("Self") if isinstance(raw.get("Self"), dict) else None
-        if self_raw:
-            raw_nodes[str(self_raw.get("ID") or "").lower()] = self_raw
-        for peer in (raw.get("Peer") or {}).values():
-            if isinstance(peer, dict):
-                raw_nodes[str(peer.get("ID") or "").lower()] = peer
+        fleet = parse_tailscale_status(
+            raw, wol_allowlist=self.settings.wol_allowlist, include_transport=True,
+        )
 
         devices = list(fleet.get("devices") or [])
         hub = next((d for d in devices if d.get("is_self")), None)
@@ -479,22 +474,21 @@ class NodeHQV2Manager:
 
         targets: dict[str, str] = {}
         for d in others:
-            rn = raw_nodes.get(str(d["id"]).lower())
             ip = (d.get("ip") or "").strip()
-            if rn is not None and ip and ip != "—" and d.get("status") != "not_joined":
+            if d.get("_transport") is not None and ip and ip != "—" and d.get("status") != "not_joined":
                 targets[d["id"]] = ip
         self._schedule_pings(targets)
 
         links = []
         if hub:
             for d in others:
-                rn = raw_nodes.get(str(d["id"]).lower())
-                if rn is None or d.get("status") == "not_joined":
+                transport_info = d.get("_transport")
+                if transport_info is None or d.get("status") == "not_joined":
                     continue
                 with self._ping_lock:
                     hist = list(self._ping_hist.get(d["id"], []))
                     measured_at = self._ping_last.get(d["id"])
-                transport, relay_label = peer_transport(rn)
+                transport, relay_label = transport_info
                 ping_status = "ok" if hist else ("failed" if measured_at else "no_ping_yet")
                 if hist and measured_at is not None and t - measured_at > 30:
                     ping_status = "stale"

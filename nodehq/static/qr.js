@@ -265,16 +265,30 @@ function slugify(value) {
   return String(value ?? "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
 }
 
-export function liveDeviceSlug(device) {
-  // Prefer the MagicDNS label so a scanned link names the device people recognize.
-  const host = String(device.hostname ?? "").trim().replace(/\.$/, "");
-  const label = host.split(".")[0] || "";
-  const rawId = String(device.id ?? "");
-  const id = /@|[?&][^#]*=|(?:^|#)token=|:\/\//.test(rawId) ? "" : rawId;
-  return slugify(label) || slugify(id) || slugify(device.name) || "device";
+function hostLabelSlug(device) {
+  const host = String(device?.hostname ?? "").trim().replace(/\.$/, "");
+  return slugify(host.split(".")[0] || "");
 }
 
-export function shareUrlForDevice(device, { demo, serverDemo, readOnly, origin } = {}) {
+function safeIdSlug(device) {
+  const rawId = String(device?.id ?? "");
+  const id = /@|[?&][^#]*=|(?:^|#)token=|:\/\//.test(rawId) ? "" : rawId;
+  return slugify(id);
+}
+
+export function liveDeviceSlug(device, devices = []) {
+  // Prefer the MagicDNS label when unambiguous so a scanned link names the device people recognize.
+  const label = hostLabelSlug(device);
+  const id = safeIdSlug(device);
+  const generic = label === "localhost" || label === "unknown";
+  const ambiguous = Boolean(label) && (
+    generic || (Array.isArray(devices) && devices.filter((d) => hostLabelSlug(d) === label).length > 1)
+  );
+  if (ambiguous && id) return id;
+  return label || id || slugify(device?.name) || "device";
+}
+
+export function shareUrlForDevice(device, { demo, serverDemo, readOnly, origin, devices } = {}) {
   // A configured ID can be arbitrary text. Do not carry embedded credentials
   // or query strings into the demo slug or dashboard fragment.
   const rawId = String(device.id ?? "");
@@ -288,7 +302,7 @@ export function shareUrlForDevice(device, { demo, serverDemo, readOnly, origin }
   // address is not the NodeHQ server, and https://<magicdns>/ is port 443.
   let base = "";
   try { base = new URL(origin).origin; } catch { base = ""; }
-  const fragment = "/#device=" + encodeURIComponent(liveDeviceSlug(device));
+  const fragment = "/#device=" + encodeURIComponent(liveDeviceSlug(device, devices));
   if (!base || base === "null") return fragment;
   return base + fragment;
 }
@@ -319,9 +333,9 @@ async function copyLink(dialog, url) {
   }
 }
 
-export function showDeviceQR(device, state, restoreFocus) {
+export function showDeviceQR(device, state, restoreFocus, devices = []) {
   const demo = state.demo || state.serverDemo || state.readOnly;
-  const url = shareUrlForDevice(device, { demo, origin: location.origin });
+  const url = shareUrlForDevice(device, { demo, origin: location.origin, devices });
   const dialog = document.createElement("dialog");
   dialog.className = "qr-sheet";
   dialog.setAttribute("closedby", "any");

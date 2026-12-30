@@ -2,6 +2,7 @@ import { initClipboard } from "./clipboard.js";
 import { deviceTimesHTML, refreshDeviceTimes, syncDeviceClock } from "./device-times.js";
 import { initActivity } from "./alerts-timeline.js";
 import { liveDeviceSlug, showDeviceQR } from "./qr.js";
+import { initSettingsSheet } from "./settings-sheet.js";
 import { initTransfers } from "./transfers.js";
 import { Sha256 } from "./sha256.js";
 import { helperStats, pauseHelpers, readFleetResponse, startStatsRequest, watchHelpers } from "./helper-stats.js";
@@ -68,7 +69,7 @@ async function apiFetch(url, options) {
   const stopping = path.startsWith("/api/terminal/sessions/") && path.endsWith("/stop");
   try {
     const res = await fetch(url, options);
-    options?.signal?.throwIfAborted();
+    if (options?.signal?.aborted) throw new DOMException("Aborted", "AbortError");
     if ((path === "/api/screen/snapshot" || path === "/api/screen/input") &&
         res.status === 403 && res.headers.get("X-Screen-Status") === "disabled") {
       setScreenEnabled(false);
@@ -78,7 +79,7 @@ async function apiFetch(url, options) {
       report("");
     } else if (!res.ok && (path === "/api/meta" || res.status === 401 || res.status === 403 || res.status >= 500)) {
       const body = await res.clone().json().catch(() => ({}));
-      options?.signal?.throwIfAborted();
+      if (options?.signal?.aborted) throw new DOMException("Aborted", "AbortError");
       const auth = res.status === 401 || res.status === 403;
       const setup = res.status === 503 && body.detail === "No authentication credentials configured";
       const hint = setup ? "Run nodehq init on the host to configure access, or start the preview with NODEHQ_DEMO=1 NODEHQ_ALLOW_NO_AUTH=1 python -m nodehq."
@@ -317,6 +318,13 @@ function cardStatus(d) {
     dotClassFor(d.status) + '"></span><span>' + escapeHtml(status) + detail + "</span></span>";
 }
 
+function fleetSpec(device) {
+  const group = device.group;
+  const label = group && !/^(primary|secondary|other)$/i.test(group)
+    ? '<span class="hw-group">' + escapeHtml(group) + '</span>' : "";
+  return label + escapeHtml(device.role || device.os);
+}
+
 function libraryCard(d, starred) {
   const wakeBtn = d.wol_eligible && !state.readOnly
     ? '<button type="button" class="hw-wake-link" data-wol="' + escapeHtml(d.wol_id || d.id) + '">Wake</button>'
@@ -333,7 +341,7 @@ function libraryCard(d, starred) {
     "</div>" +
     '<div class="hw-card-bottom">' +
     '<h2 class="hw-name">' + escapeHtml(d.name) + "</h2>" +
-    '<div class="hw-spec">' + escapeHtml(d.role || d.os) + "</div>" +
+    '<div class="hw-spec">' + fleetSpec(d) + "</div>" +
     deviceTimesHTML(d) +
     '<div class="hw-footer"><span>' + escapeHtml(d.footer || d.ip) + "</span>" + wakeBtn + "</div>" +
     "</div>" +
@@ -368,7 +376,7 @@ function liveCard(d, starred) {
     '<div class="hw-live-head">' +
     '<img class="hw-img hw-img-sm" src="' + escapeHtml(safeUrl(d.image, "/static/devices/mini-pc.png")) + '" alt="" />' +
     '<div><h2 class="hw-name">' + escapeHtml(d.name) + "</h2>" +
-    '<div class="hw-spec">' + escapeHtml(d.role || d.os) + "</div></div>" +
+    '<div class="hw-spec">' + fleetSpec(d) + "</div></div>" +
     "</div>" +
     deviceTimesHTML(d) +
     (d.helper
@@ -388,7 +396,7 @@ function compactRow(d, starred) {
     '<article class="glass-card hw-row" data-device-id="' + escapeHtml(d.id) + '">' +
     '<span class="status-dot ' + dotCls + '" role="img" aria-label="' + escapeHtml(statusLabel(d.status)) + '"></span>' +
     '<strong class="hw-name">' + escapeHtml(d.name) + "</strong>" +
-    '<span class="hw-spec">' + escapeHtml(d.role || d.os) + deviceTimesHTML(d) + "</span>" +
+    '<span class="hw-spec">' + fleetSpec(d) + deviceTimesHTML(d) + "</span>" +
     '<span class="hw-row-metric mono">' + escapeHtml(m.ping) + "</span>" +
     '<span class="hw-top-actions">' + qrButton(d) + starButton(d, starred) + "</span>" +
     actionButtons(d) +
@@ -397,11 +405,28 @@ function compactRow(d, starred) {
 }
 
 
-function deviceHashSlugs(device) {
+function slugifyFragment(value) {
+  return String(value || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+}
+
+function deviceHashSlugs(device, devices = []) {
   const host = String(device.hostname || "").trim().replace(/\.$/, "").split(".")[0];
-  return new Set([liveDeviceSlug(device), host, device.id, device.name].map((value) =>
-    String(value || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")
-  ).filter(Boolean));
+  return new Set([liveDeviceSlug(device, devices), host, device.id, device.name].map(slugifyFragment).filter(Boolean));
+}
+
+function resolveDeviceForHash(devices, slug) {
+  const list = devices || [];
+  const slugNorm = slugifyFragment(slug);
+  const byExactId = list.find((item) => String(item.id || "").trim().toLowerCase() === slug);
+  if (byExactId) return byExactId;
+  if (slugNorm) {
+    const bySlugId = list.find((item) => slugifyFragment(item.id) === slugNorm);
+    if (bySlugId) return bySlugId;
+  }
+  return list.find((item) => {
+    const slugs = deviceHashSlugs(item, list);
+    return slugs.has(slug) || (slugNorm && slugs.has(slugNorm));
+  }) || null;
 }
 
 let handledDeviceHash = null;
@@ -414,7 +439,7 @@ function focusDeviceFromHash() {
   try { slug = decodeURIComponent(match[1]).toLowerCase(); } catch { return; }
   if (!slug) return;
   if (location.hash === handledDeviceHash) return;
-  const device = (lastFleet.devices || []).find((item) => deviceHashSlugs(item).has(slug));
+  const device = resolveDeviceForHash(lastFleet.devices, slug);
   if (!device) return;
   if (state.activeTab !== "connections") switchTab("connections");
   const card = [...document.querySelectorAll("[data-device-id]")].find((el) => el.dataset.deviceId === String(device.id));
@@ -458,7 +483,7 @@ function openDeviceQR(event) {
   event.stopPropagation();
   const id = trigger.closest("[data-device-id]").dataset.deviceId;
   const device = findFleetDevice(id);
-  if (device) showDeviceQR(device, state, () => focusFleetDevice(id, ".hw-qr"));
+  if (device) showDeviceQR(device, state, () => focusFleetDevice(id, ".hw-qr"), fleetDevices());
 }
 
 function fleetFocus(grid) {
@@ -2220,20 +2245,29 @@ function toggleStar(id) {
   return idx < 0;
 }
 
+function findTopologyNode(topo, deviceId, dev) {
+  const nodes = topo?.nodes || [];
+  const exact = nodes.find((x) => x.id === deviceId);
+  if (exact) return exact;
+  if (!dev) return null;
+  if (fleetDevices().filter((x) => x.name === dev.name).length !== 1) return null;
+  const labelMatches = nodes.filter((x) => x.label === dev.name);
+  return labelMatches.length === 1 ? labelMatches[0] : null;
+}
+
 function focusConstellationNode(deviceId) {
   switchTab("constellation");
   const apply = () => {
     const topo = state.lastTopology;
     const dev = findFleetDevice(deviceId);
-    const n = topo && (topo.nodes || []).find((x) => x.id === deviceId || (dev && x.label === dev.name));
-    const d = findFleetDevice(deviceId);
+    const n = findTopologyNode(topo, deviceId, dev);
     if (n) {
       qs("focus-node-title").textContent = n.label;
       qs("focus-node-sub").textContent = n.sub + " · Status: " + statusLabel(n.status);
-    } else if (d) {
-      qs("focus-node-title").textContent = d.name;
-      const label = d.status === "not_joined" ? statusLabel(d.status) : d.status_label || statusLabel(d.status);
-      qs("focus-node-sub").textContent = (d.role || d.os || "") + " · Status: " + label;
+    } else if (dev) {
+      qs("focus-node-title").textContent = dev.name;
+      const label = dev.status === "not_joined" ? statusLabel(dev.status) : dev.status_label || statusLabel(dev.status);
+      qs("focus-node-sub").textContent = (dev.role || dev.os || "") + " · Status: " + label;
     }
     document.querySelectorAll("#constellation-svg .const-node").forEach((g) => {
       g.classList.toggle("const-node-focus", Boolean(n) && g.dataset.nodeId === n.id);
@@ -2255,9 +2289,9 @@ const DEVICE_TAB_INFO = {
 
 function deviceKind(d) {
   const id = String(d.id || "").toLowerCase();
-  const blob = [id, d.name, d.os, d.role, d.hostname].map((x) => String(x || "").toLowerCase()).join(" ");
+  const blob = [id, d.os, d.role, d.hostname].map((x) => String(x || "").toLowerCase()).join(" ");
   if (d.is_self) return "host";
-  if (/iphone|ipad|ios|ipados|android|mobile/.test(blob)) return "mobile";
+  if (/iphone|ipad|ipados|android|mobile|\bios\b/.test(blob)) return "mobile";
   if (id === "gaming-pc" || d.status === "not_joined") return "lan";
   return "compute";
 }
@@ -2568,7 +2602,7 @@ async function init() {
   qs("cmd-modal").addEventListener("click", (e) => { if (e.target === qs("cmd-modal")) closeCmdPalette(); });
   qs("cmd-filter-input").addEventListener("input", () => { cmdState.selectedIdx = 0; renderCmdList(); });
   document.addEventListener("keydown", (e) => {
-    if (qs("history-sheet").open) return;
+    if (qs("settings-dialog")?.open || qs("history-sheet").open) return;
     if (qs("stop-sheet").open) return;
     if (qs("clipboard-editor")?.open || qs("activity-sheet").open) return;
     if (document.querySelector(".qr-sheet[open]")) return;
@@ -2701,6 +2735,16 @@ async function init() {
   syncClipboardVisibility = initClipboard({ state, apiFetch, apiUrl, showDeckToast });
   syncTransfersMode = initTransfers({ state, apiUrl, onDelivered: () => fetchFiles(state.currentPath) });
   syncTransfersMode();
+  initSettingsSheet({
+    state,
+    apiFetch,
+    apiUrl,
+    showDeckToast,
+    onSaved: async () => {
+      await fetchFleet();
+      if (state.activeTab === "constellation") await fetchTopology();
+    },
+  });
 
   // Screen & Touch Trackpad
   qs("screen-refresh-btn").addEventListener("click", refreshScreenFrame);

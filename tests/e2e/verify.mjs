@@ -8,6 +8,7 @@ import path from "node:path";
 import { verifyUpdateBadges, verifyLocalHardware, verifyConstellationLayout, verifyHelperCards, verifyLive, verifyReadOnly, verifyFeedback, verifyIdle } from "./regressions.mjs";
 
 import { verifyJobControls } from "./job-controls.mjs";
+import { verifySettings, verifySettingsDemo } from "./settings.mjs";
 import { verifyHistory, verifyHistoryRefresh } from "./history.mjs";
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const PROOF_DIR = path.resolve(process.env.NODEHQ_PROOF_DIR || path.join(ROOT, "proof"));
@@ -260,6 +261,7 @@ main()
       PATH: work + path.delimiter + process.env.PATH,
       HOME: work, TMPDIR: work, PYTHONPATH: ROOT, PYTHONDONTWRITEBYTECODE: "1",
       NODEHQ_HOST: "127.0.0.1",
+      NODEHQ_ALIASES: '{"managed":"Managed host"}',
       TAILSCALE_ALLOWED_USERS: mode === "live" ? "operator@example.test" : "",
       FILE_BROWSER_ROOT: shared, NODEHQ_DB_PATH: ":memory:", TERMINAL_MODE: "sandbox",
       NODEHQ_DEMO: mode === "live" ? "0" : "1",
@@ -296,6 +298,7 @@ async function verifyLiveWithHelpers(url) {
   await verifyLive(browser, url, screenshot, assertNoHorizontalOverflow);
   await verifyHelperCards(browser, url, screenshot, assertNoHorizontalOverflow);
   await verifyHistoryRefresh(browser, url);
+  await verifySettings(browser, url, screenshot, assertNoHorizontalOverflow);
   await verifyUpdateBadges(browser, url);
 }
 
@@ -370,6 +373,7 @@ async function verifyDemo(BASE_URL) {
   await screenshot(page, "v21-library-1440x900.png");
   await verifyUpdates(page);
   await verifyDeviceTimes(page, true);
+  await verifySettingsDemo(page);
   await verifyQR(page, "glacier");
   assert.equal(await page.getAttribute("#fleet-grid", "data-view"), "library");
   assert.ok(await page.locator("#jobs-strip").isVisible());

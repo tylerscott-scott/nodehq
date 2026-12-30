@@ -7,6 +7,9 @@
     "build-node": "linux"
   },
   "primary": ["build-node"],
+  "groups": {
+    "build-node": "Build Servers"
+  },
   "lan_devices": [
     {
       "id": "render-node",

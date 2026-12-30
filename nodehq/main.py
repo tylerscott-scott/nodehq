@@ -37,6 +37,12 @@ from nodehq.services.activity import Activity, ActivityHandler, LIMIT
 from nodehq.services.alerts import AlertConfig, Alerts
 from nodehq.services.clipboard import ClipNotFound, Kind
 from nodehq.services.files import list_directory, open_asset, open_shared_file, preview_file
+from nodehq.services.device_settings import (
+    DeviceSettingsConflictError,
+    DeviceSettingsValidationError,
+    get_device_settings,
+    save_device_settings,
+)
 from nodehq.services.fleet import get_fleet_status
 from nodehq.services.local_ai import LocalAITelemetryService
 from nodehq.services.metrics_history import MAX_SPARK_POINTS, MetricsHistory, WINDOWS, valid_id
@@ -53,6 +59,7 @@ from nodehq.services.windows_telemetry import DEFAULT_HOSTNAME, get_windows_tele
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 CLIPBOARD_SWEEP_SECONDS = 60
 TRANSFER_SWEEP_SECONDS = 3600
+SETTINGS_MAX_BYTES = 256 * 1024
 TERMINAL_MAX_BYTES = 16 * 1024
 TERMINAL_MESSAGES_PER_SECOND = 30
 DOCS_PAGES = {"/docs", "/docs/oauth2-redirect", "/redoc"}
@@ -367,7 +374,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             request.scope["query_string"] += b"&demo=1"
         # Enforce read-only before body validation, including an empty PUT.
         # Keep the original collection POST available to the local demo.
-        readonly_clip = mutating and path.startswith("/api/clipboard/") and _is_demo(query_demo)
+        readonly_clip = mutating and (
+            path.startswith("/api/clipboard/") or path == "/api/settings/devices"
+        ) and _is_demo(
+            any(v.lower() in {"1", "true", "yes", "on", "t", "y"} for v in request.query_params.getlist("demo"))
+        )
         try:
             expected = verify_host(request, cfg)
             if "token" in request.query_params:
@@ -455,6 +466,54 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         feed = demo_alerts if _is_demo(demo) else alerts
         return {"mode": "demo" if _is_demo(demo) else "live",
                 "events": feed.timeline(limit, kind, device_id)}
+    # --- Device Settings (names, icons, primary/groups) ---
+    @app.get("/api/settings/devices")
+    async def api_settings_devices_get(demo: bool | None = Query(default=None)) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            get_device_settings,
+            demo=_is_demo(demo),
+            windows_hostname=app.state.settings.windows_agent_hostname,
+            wol_allowlist=cfg.wol_allowlist,
+        )
+
+    @app.put("/api/settings/devices")
+    async def api_settings_devices_put(request: Request, demo: bool | None = Query(default=None)):
+        blocked = _demo_readonly(bool(demo))
+        if blocked is not None:
+            return blocked
+        actor = getattr(request.state, "actor", None)
+        if cfg.allow_no_auth or not actor or actor in {"no-auth", "hosted-demo"}:
+            raise HTTPException(403, "Authenticated admin access required")
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > SETTINGS_MAX_BYTES:
+                record(request, "settings.devices.save", "rejected")
+                raise HTTPException(413, "Device settings payload too large")
+            body.extend(chunk)
+        try:
+            payload = json.loads(body)
+        except (ValueError, RecursionError):
+            record(request, "settings.devices.save", "rejected")
+            raise HTTPException(400, "Invalid JSON payload") from None
+        try:
+            await asyncio.to_thread(save_device_settings, payload)
+        except DeviceSettingsValidationError as exc:
+            record(request, "settings.devices.save", "rejected")
+            raise HTTPException(400, str(exc)) from exc
+        except DeviceSettingsConflictError as exc:
+            record(request, "settings.devices.save", "failed")
+            raise HTTPException(409, str(exc)) from exc
+        except OSError:
+            record(request, "settings.devices.save", "failed")
+            raise HTTPException(500, "Could not save device settings") from None
+        record(request, "settings.devices.save", "ok")
+        result = await asyncio.to_thread(
+            get_device_settings,
+            demo=False,
+            windows_hostname=app.state.settings.windows_agent_hostname,
+            wol_allowlist=cfg.wol_allowlist,
+        )
+        return {"ok": True, "saved": True, **result}
 
     # --- Fleet & Constellation & WoL ---
     history = MetricsHistory()
