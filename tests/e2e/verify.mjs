@@ -453,6 +453,31 @@ async function verifyCardSparklines(page) {
   }
 }
 
+async function verifyMobileMapColors(page) {
+  for (const theme of ["glacier", "slate", "dusk"]) {
+    await page.waitForSelector("body.theme-" + theme);
+    // Polls replace the SVG nodes. Resolve and measure the same render in one browser task.
+    const colors = await page.evaluate(() => {
+      const svg = document.getElementById("constellation-svg");
+      const style = selector => getComputedStyle(svg.querySelector(selector));
+      const direct = svg.querySelectorAll("path.const-link:not([stroke-dasharray])");
+      return {
+        idle: style('[data-node-id="ipad"] .const-node-dot').fill,
+        online: style('[data-node-id="workstation"] .const-node-dot').fill,
+        relay: style('path.const-link[stroke-dasharray="6 4"]').stroke,
+        direct: Array.from(direct, line => getComputedStyle(line).stroke),
+      };
+    });
+    assert.deepEqual(colors, {
+      idle: "rgb(245, 158, 11)",
+      online: themeColors(theme).online,
+      relay: theme === "glacier" ? "rgb(2, 132, 199)" : "rgb(125, 211, 252)",
+      direct: ["rgb(0, 102, 214)", "rgb(0, 102, 214)"],
+    }, theme);
+    await page.click("#mob-theme-btn");
+  }
+}
+
 async function verifyDemo(BASE_URL) {
   await verifyReleaseThemes(browser, BASE_URL);
   await verifyLocalHardware(browser, BASE_URL);
@@ -737,21 +762,7 @@ async function verifyDemo(BASE_URL) {
   await verifyMapOverlays(mPage);
   await assertNoHorizontalOverflow(mPage, "constellation-390x844");
   await screenshot(mPage, "v2-fleet-constellation-390x844.png");
-  const idle = mPage.locator('[data-node-id="ipad"] .const-node-dot');
-  const relay = mPage.locator('#constellation-svg path.const-link[stroke-dasharray="6 4"]');
-  const online = mPage.locator('[data-node-id="workstation"] .const-node-dot');
-  const direct = mPage.locator("#constellation-svg path.const-link:not([stroke-dasharray])");
-  for (const theme of ["glacier", "slate", "dusk"]) {
-    await mPage.waitForSelector("body.theme-" + theme);
-    const colors = themeColors(theme);
-    const light = theme === "glacier";
-    assert.equal(await idle.evaluate(el => getComputedStyle(el).fill), "rgb(245, 158, 11)");
-    assert.equal(await relay.evaluate(el => getComputedStyle(el).stroke), light ? "rgb(2, 132, 199)" : "rgb(125, 211, 252)");
-    assert.equal(await online.evaluate(el => getComputedStyle(el).fill), colors.online);
-    assert.deepEqual(await direct.evaluateAll(lines => lines.map(el => getComputedStyle(el).stroke)),
-      ["rgb(0, 102, 214)", "rgb(0, 102, 214)"]);
-    await mPage.click("#mob-theme-btn");
-  }
+  await verifyMobileMapColors(mPage);
 
   // Mobile Quick-Action bottom sheet
   await mPage.click("#mob-bottom-search-btn");

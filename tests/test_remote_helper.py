@@ -1285,22 +1285,44 @@ async def test_attachment_retains_slow_metadata_validation(monkeypatch):
     config = _config(monkeypatch, ["peer"])
     stats = remote.HelperStats()
     devices = [{"id": "peer", "hostname": "box"}]
-    generation = remote._generation
-
-    def slow_metadata():
-        time.sleep(0.3)
-        return generation()
-
-    metadata = Mock(side_effect=slow_metadata)
+    metadata = Mock(wraps=remote._generation)
     monkeypatch.setattr(remote, "_generation", metadata)
+    config_call = stats.config_call
+    resume = asyncio.Event()
+
+    async def held(fn, *args, **kwargs):
+        # Expire the display request while its read or validation is in flight.
+        # Keep the independent authorization deadline and real worker calls.
+        if fn == stats._load or fn is metadata:
+            deadlines.expire()
+            await resume.wait()
+        return await config_call(fn, *args, **kwargs)
+
     try:
         async with asyncio.timeout(3):
-            for _ in range(6):
+            with monkeypatch.context() as stalled:
+                stalled.setattr(stats, "config_call", held)
+                for step in ("_reading", "_validation"):
+                    deadlines = _ControlledDeadlines(remote.HelperStats.attach)
+                    stalled.setattr(remote, "asyncio", deadlines)
+                    resume.clear()
+                    assert (await stats.attach(devices))["helpers_pending"]
+                    assert "helper" not in devices[0] and deadlines.expired == 1
+                    task = getattr(stats, step)
+                    assert task is not None and not task.done()
+                    if step == "_reading":
+                        resume.set()
+                        await asyncio.shield(task)
+
+                # Resume only after the retry starts waiting on the same validation.
+                # A completed validation would require a fresh inventory observation.
+                deadlines = _ControlledDeadlines(remote.HelperStats.attach)
+                stalled.setattr(remote, "asyncio", deadlines)
+                asyncio.get_running_loop().call_soon(resume.set)
                 result = await stats.attach(devices)
-                if not result.get("helpers_pending"):
-                    break
-            assert devices[0]["helper"]["state"] == "pending"
-            assert metadata.call_count == 3
+                assert not result.get("helpers_pending") and deadlines.expired == 0
+                assert devices[0]["helper"]["state"] == "pending"
+                assert metadata.call_count == 3
         # The display check is never sufficient to authorize a connection.
         config.clear()
         connect = AsyncMock(side_effect=ConnectionError)
