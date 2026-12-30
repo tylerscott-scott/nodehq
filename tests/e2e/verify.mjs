@@ -1,50 +1,15 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { createServer } from "node:net";
 import { once } from "node:events";
 import path from "node:path";
-import { verifyConstellationLayout, verifyHelperCards, verifyLive, verifyReadOnly, verifyFeedback, verifyIdle } from "./regressions.mjs";
+import { chromium, launchOptions } from "./browser.mjs";
+import { screenshot as capture, assertNoHorizontalOverflow, verifyConstellationLayout, verifyHelperCards, verifyLive, verifyReadOnly, verifyFeedback, verifyLiveRecovery, verifyMobileActions, verifyMobileLandscape, verifyMobileModals } from "./regressions.mjs";
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const PROOF_DIR = path.resolve(process.env.NODEHQ_PROOF_DIR || path.join(ROOT, "proof"));
-
-function findChrome() {
-  const names = ["chromium", "google-chrome", "chromium-browser"];
-  const dirs = (process.env.PATH || "").split(path.delimiter);
-  const candidates = process.env.CHROME_PATH ? [process.env.CHROME_PATH] : [
-    ...dirs.flatMap(dir => names.map(name => path.join(dir, name))),
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-  ];
-  return candidates.find(candidate => {
-    try { accessSync(candidate, constants.X_OK); return true; }
-    catch { return false; }
-  });
-}
-
-const executablePath = findChrome();
-const { chromium } = await import("playwright-core").catch(() => ({}));
-if (!chromium || !executablePath) {
-  console.error(!chromium ? "playwright-core is unavailable." : "Chrome/Chromium is unavailable. Check CHROME_PATH.");
-  process.exit(process.argv.includes("--check") ? 77 : 1);
-}
-const launchOptions = {
-  executablePath,
-  headless: true,
-  args: ["--no-sandbox", "--disable-dev-shm-usage"],
-};
-if (process.argv.includes("--check")) {
-  try {
-    const probe = await chromium.launch(launchOptions);
-    await probe.close();
-  } catch (error) {
-    console.error("Chrome/Chromium could not start: " + error.message.split("\n")[0]);
-    process.exit(77);
-  }
-  process.exit(0);
-}
 
 mkdirSync(PROOF_DIR, { recursive: true });
 
@@ -60,26 +25,7 @@ async function waitForHealth(url, timeoutMs = 15000) {
   throw new Error("Server did not become healthy in time");
 }
 
-async function screenshot(page, filename) {
-  const options = { path: path.join(PROOF_DIR, filename) };
-  try {
-    await page.screenshot(options);
-  } catch (error) {
-    if (!error.message.includes("Page.captureScreenshot") || !error.message.includes("Unable to capture screenshot")) throw error;
-    await page.screenshot(options);
-  }
-}
-
-async function assertNoHorizontalOverflow(page, label) {
-  const metrics = await page.evaluate(() => ({
-    scrollWidth: document.documentElement.scrollWidth,
-    clientWidth: document.documentElement.clientWidth,
-  }));
-  assert.ok(
-    metrics.scrollWidth <= metrics.clientWidth + 1,
-    `Horizontal overflow on ${label}: scrollWidth=${metrics.scrollWidth} > clientWidth=${metrics.clientWidth}`
-  );
-}
+const screenshot = (page, filename) => capture(page, filename, PROOF_DIR);
 
 async function verifyQR(page, theme) {
   const errors = [];
@@ -360,150 +306,7 @@ async function verifyDemo(BASE_URL) {
   assert.deepEqual(demoTermSockets, []);
   page.off("websocket", trackDemoSocket);
 
-  // Exercise failure and recovery without connecting the test server to a real tailnet.
-  await page.route("**/api/meta", route => route.fulfill({ status: 401, json: { detail: "Missing identity" } }));
-  await page.reload();
-  await page.waitForSelector("#connection-error");
-  assert.match(await page.textContent("#connection-error"), /401.*Missing identity/);
-  assert.ok(await page.locator("#mode-dot.dot-gray").count());
-  assert.ok(await page.locator("#panel-connections").isHidden());
-  assert.ok(await page.locator("#tab-btn-local-ai").isHidden());
-  await page.unroute("**/api/meta");
-  await page.route("**/api/meta", route => route.fulfill({ json: { demo_mode: false, local_ai_configured: true, screen_control_enabled: false } }));
-  await page.route("**/api/fleet?*", route => route.fulfill({ status: 503, json: { detail: "No authentication credentials configured" } }));
-  await page.route("**/api/local-ai?*", route => route.fulfill({ json: {
-    mode: "live", configured: true, history: [{ gen_tps: 12 }, { gen_tps: 10 }], models: { models: [{ id: "installed", label: "Installed" }], switch_supported: false }
-  } }));
-  await page.click("#connection-retry");
-  await page.waitForFunction(() => document.querySelector("#connection-error").textContent.includes("503"));
-  assert.match(await page.textContent("#connection-error"), /Run nodehq init/);
-  assert.equal(await page.textContent("#side-tailnet-meta"), "Disconnected");
-  await page.unroute("**/api/fleet?*");
-  await page.route("**/api/fleet?*", route => route.fulfill({ json: { mode: "live", devices: [], notice: "No peers found" } }));
-  await page.click("#refresh-btn");
-  await page.waitForFunction(() => document.querySelector("#fleet-grid").textContent.includes("No peers found"));
-  assert.ok(await page.locator("#connection-error").isHidden());
-  await page.route("**/api/fleet/topology?*", route => route.fulfill({ json: { nodes: [], links: [] } }));
-  await page.click("#tab-btn-constellation");
-  await page.waitForSelector("#constellation-empty");
-  assert.ok(await page.locator("#constellation-svg").isHidden());
-  assert.ok(await page.locator("#side-model-select").isDisabled());
-  await page.click("#tab-btn-services");
-  await page.waitForSelector("#services-grid [data-act=health]");
-  assert.equal(await page.locator("#services-grid [data-act=restart]").count(), 0);
-  await page.click("#tab-btn-local-ai");
-  await page.waitForFunction(() => document.querySelector("#kpi-gen-tps").textContent === "—");
-  assert.equal(await page.locator("#local-ai-chart").getByText(/Baseline/).count(), 0);
-  assert.equal(await page.textContent("#kpi-ctx-tokens"), "— / — tokens");
-  assert.equal(await page.textContent("#kpi-draft-pct"), "N/A");
-  assert.equal(await page.textContent("#kpi-ttft"), "");
-  assert.ok(await page.locator("#job-blender").isHidden());
-  await verifyIdle(page);
-  await page.route("**/api/services?*", route => route.fulfill({ status: 500, json: { detail: "Service probe failed" } }));
-  await page.click("#tab-btn-services");
-  await page.waitForFunction(() => document.querySelector("#connection-message").textContent.includes("Service probe failed"));
-  await page.unroute("**/api/services?*");
-  await page.route("**/api/services?*", route => route.fulfill({ json: {
-    services: ["unreachable", "not configured"].map(status => ({ name: "Example", status }))
-  } }));
-  await page.click("#tab-btn-services");
-  await page.waitForFunction(() => document.querySelector("#services-grid").textContent.includes("unreachable"));
-  assert.equal(await page.locator("#services-grid .badge-mint").count(), 0);
-  await page.route("**/api/files/list?*", route => route.fulfill({ status: 500, json: { detail: "Directory unavailable" } }));
-  await page.click("#tab-btn-files");
-  await page.waitForFunction(() => document.querySelector("#connection-message").textContent.includes("Directory unavailable"));
-  await page.locator("#files-list").getByText("Directory unavailable").waitFor();
-  await page.unroute("**/api/files/list?*");
-  await page.click("#tab-btn-files");
-  await page.waitForSelector("#connection-error", { state: "hidden" });
-  await page.route("**/api/screen/info?*", route => route.fulfill({ json: { snapshot_enabled: false } }));
-  let snapshots = 0;
-  page.on("request", req => { if (new URL(req.url()).pathname === "/api/screen/snapshot") snapshots++; });
-  await page.click("#tab-btn-screen");
-  assert.match(await page.textContent("#screen-unavailable"), /NODEHQ_ENABLE_SCREEN_CONTROL=1/);
-  assert.ok(await page.locator("#screen-refresh-btn").isDisabled());
-  assert.equal(snapshots, 0);
-  const socketPromise = page.waitForEvent("websocket");
-  await page.click("#tab-btn-terminal");
-  const socket = await socketPromise;
-  assert.equal(new URL(socket.url()).searchParams.get("demo"), "0");
-  await page.waitForFunction(() => document.querySelector("#term-ws-badge").textContent === "Connected");
-  assert.ok(await page.locator("#term-demo-notice").isHidden());
-  // Switching from Live to Demo must close the live socket and show the read-only notice without opening a demo socket.
-  const leaving = Promise.race([
-    socket.waitForEvent("close"),
-    page.waitForRequest(req => req.isNavigationRequest() && new URL(req.url()).searchParams.get("demo") === "1"),
-  ]);
-  const postToggleSockets = [];
-  const trackToggleSocket = ws => postToggleSockets.push(ws.url());
-  page.on("websocket", trackToggleSocket);
-  await page.click("#demo-toggle");
-  await leaving;
-  await page.waitForFunction(() => document.querySelector("#mode-label").textContent === "Demo");
-  await page.waitForSelector("#panel-terminal.active");
-  await page.waitForSelector("#term-demo-notice:visible");
-  assert.ok(await page.locator("#term-live-layout").isHidden());
-  assert.deepEqual(postToggleSockets, []);
-  page.off("websocket", trackToggleSocket);
-
-  // The transport is stubbed here so live toolbar checks never touch a host terminal.
-  await page.unroute("**/api/meta");
-  await page.route("**/api/meta", route => route.fulfill({ json: {
-    demo_mode: false, terminal_mode: "tmux", local_ai_configured: false, screen_control_enabled: false
-  } }));
-  await page.routeWebSocket("**/ws/terminal?*", ws => {
-    ws.send(JSON.stringify({ type: "attached", session: "example", mode: "tmux", host: "localhost" }));
-    for (const lines of [["immediate"], ["immediate", "late-output-marker"]]) {
-      ws.send(JSON.stringify({ type: "snapshot", session: "example", lines }));
-    }
-  });
-  const sentKeys = [];
-  await page.route("**/api/terminal/key?*", route => {
-    const { key, session } = route.request().postDataJSON();
-    assert.equal(session, "example");
-    sentKeys.push(key);
-    return route.fulfill({ json: { ok: true } });
-  });
-  let localAIPolls = 0;
-  page.on("request", req => { if (new URL(req.url()).pathname === "/api/local-ai") localAIPolls++; });
-  await page.clock.install();
-  await page.goto(BASE_URL);
-  await page.waitForSelector("#tab-btn-local-ai", { state: "hidden" });
-  await page.clock.runFor(3100);
-  assert.equal(localAIPolls, 0);
-  await page.click("#tab-btn-screen");
-  await page.clock.runFor(3100);
-  assert.equal(snapshots, 0);
-  assert.ok(await page.locator("#connection-error").isHidden());
-  // A running tab can outlive a host configuration change.
-  await page.unroute("**/api/screen/info?*");
-  await page.route("**/api/screen/info?*", route => route.fulfill({ json: { snapshot_enabled: true } }));
-  await page.route("**/api/screen/snapshot?*", route => route.fulfill({
-    status: 403, headers: { "X-Screen-Status": "disabled" }, json: { detail: "Disabled by configuration" }
-  }));
-  const disabledSnapshot = page.waitForResponse(res => new URL(res.url()).pathname === "/api/screen/snapshot");
-  await page.click("#tab-btn-screen");
-  await disabledSnapshot;
-  await page.waitForFunction(() => document.querySelector("#screen-refresh-btn").disabled);
-  await page.clock.runFor(4000);
-  assert.equal(snapshots, 1);
-  assert.ok(await page.locator("#connection-error").isHidden());
-  await page.unroute("**/api/screen/snapshot?*");
-  await page.route("**/api/screen/snapshot?*", route => route.fulfill({ status: 403, json: { detail: "Forbidden identity" } }));
-  await page.click("#tab-btn-screen");
-  await page.waitForFunction(() => document.querySelector("#connection-message").textContent.includes("Forbidden identity"));
-  await page.click("#tab-btn-terminal");
-  await page.waitForFunction(() => document.querySelector("#term-mode-badge").textContent === "TMUX");
-  await page.waitForFunction(() => document.querySelector("#term-output").textContent.includes("late-output-marker"));
-  assert.equal(await page.textContent("#term-output"), "immediate\nlate-output-marker");
-  await page.fill("#term-input", "lla");
-  for (const [index, key] of ["C-c", "C-l", "Escape", "Tab", "Up", "Down"].entries()) {
-    const reply = page.waitForResponse(res => new URL(res.url()).pathname === "/api/terminal/key");
-    await page.click('[data-tmux-key="' + key + '"]');
-    await reply;
-    assert.equal(sentKeys[index], key);
-  }
-  assert.equal(await page.inputValue("#term-input"), "lla");
+  await verifyLiveRecovery(page, BASE_URL);
 
   assert.equal(pageErrors.length, 0, `Desktop page errors: ${pageErrors.join("; ")}`);
   await desktopCtx.close();
@@ -628,6 +431,10 @@ async function verifyDemo(BASE_URL) {
   }
   assert.equal(mErrors.length, 0, `Mobile page errors: ${mErrors.join("; ")}`);
   await mobileCtx.close();
+
+  await verifyMobileActions(browser, BASE_URL);
+  await verifyMobileLandscape(browser, BASE_URL);
+  await verifyMobileModals(browser, BASE_URL);
 
   console.log("NodeHQ desktop and mobile browser checks passed.");
 }

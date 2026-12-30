@@ -18,6 +18,7 @@ const state = {
   selectedFile: null,
   screenAuto: true,
   lastTopology: null,
+  selectedNodeId: null,
 };
 
 function qs(id) { return document.getElementById(id); }
@@ -45,11 +46,17 @@ function safeUrl(value, fallback = "") {
 }
 
 const requestErrors = new Map();
+const globalErrors = new Set();
+const latestRequests = new Map();
+let tabVisit = 0;
 
-function setRequestError(path, message) {
+function setRequestError(path, message, global = false) {
+  if (global) globalErrors.add(path);
+  else globalErrors.delete(path);
   if (message) requestErrors.set(path, message);
   else requestErrors.delete(path);
-  const first = requestErrors.get("/api/meta") || requestErrors.get("/api/fleet") || requestErrors.values().next().value;
+  const first = requestErrors.get("/api/meta") || requestErrors.get(globalErrors.values().next().value) ||
+    requestErrors.get("/api/fleet") || requestErrors.values().next().value;
   qs("connection-message").textContent = first || "";
   qs("connection-error").hidden = !first;
   syncDemoUI();
@@ -57,32 +64,51 @@ function setRequestError(path, message) {
 
 async function apiFetch(url, options) {
   const path = url.split("?")[0];
-  const report = message => setRequestError(path, message);
+  const core = path === "/api/meta" || path === "/api/fleet";
+  // Actions report ordinary failures at their controls. A panel load may
+  // raise a banner only during this visit. Access errors always survive navigation.
+  const background = (path === "/api/services" && !["connections", "services"].includes(state.activeTab)) ||
+    (path === "/api/local-ai" && !["connections", "local-ai"].includes(state.activeTab));
+  const local = background || !!options?.method || path.startsWith("/api/clipboard") ||
+    path === "/api/files/preview" || path === "/api/screen/snapshot";
+  const visit = tabVisit;
+  const token = Symbol();
+  latestRequests.set(path, token);
+  const current = () => latestRequests.get(path) === token && (core || visit === tabVisit);
   try {
     const res = await fetch(url, options);
     if ((path === "/api/screen/snapshot" || path === "/api/screen/input") &&
         res.status === 403 && res.headers.get("X-Screen-Status") === "disabled") {
-      setScreenEnabled(false);
-      report("");
+      if (current()) {
+        setScreenEnabled(false);
+        setRequestError(path, "");
+      }
     } else if (path === "/api/local-ai/speedtest" && res.status === 503) {
       // The throughput test reports an unavailable model server inline.
-      report("");
+      if (current() && !globalErrors.has(path)) setRequestError(path, "");
     } else if (!res.ok && (path === "/api/meta" || res.status === 401 || res.status === 403 || res.status >= 500)) {
       const body = await res.clone().json().catch(() => ({}));
+      // Access failures survive navigation, but not a newer request for the same endpoint.
+      if (latestRequests.get(path) !== token) return res;
       const auth = res.status === 401 || res.status === 403;
       const setup = res.status === 503 && body.detail === "No authentication credentials configured";
+      if (!auth && !setup && (local || !current() || globalErrors.has(path))) return res;
       const hint = setup ? "Run nodehq init on the host to configure access, or start the preview with NODEHQ_DEMO=1 NODEHQ_ALLOW_NO_AUTH=1 python -m nodehq."
         : auth ? "Open the Serve URL with an allowed Tailscale account and check access settings."
         : "Check the NodeHQ service and its configuration, then reload.";
-      report((auth ? "Access denied" : "Request failed") + " (" + res.status + "). " +
-        (body.detail ? body.detail + ". " : "") + hint);
-    } else if (res.ok) {
-      report("");
+      setRequestError(path, (auth ? "Access denied" : "Request failed") + " (" + res.status + "). " +
+        (body.detail ? body.detail + ". " : "") + hint, auth || setup);
+    } else if (res.ok && current()) {
+      setRequestError(path, "");
     }
     return res;
   } catch (error) {
-    report("Connection failed. Check that NodeHQ is running and your device is connected, then reload.");
+    if (!local && current() && !globalErrors.has(path)) {
+      setRequestError(path, "Connection failed. Check that NodeHQ is running and your device is connected, then reload.");
+    }
     throw error;
+  } finally {
+    if (latestRequests.get(path) === token) latestRequests.delete(path);
   }
 }
 
@@ -141,7 +167,7 @@ function chartPalette() {
       nodeText: "#0B1B33",
       nodeSub: "#334155",
       online: "#10B981",
-      idle: "#0284C7",
+      idle: "#a65a00",
       offline: "#64748B",
     };
   }
@@ -152,10 +178,10 @@ function chartPalette() {
     grid: "rgba(255,255,255,0.12)",
     axis: "rgba(255,255,255,0.55)",
     waiting: "rgba(255,255,255,0.6)",
-    baseline: "#fcd34d",
-    baselineText: "#fef3c7",
+    baseline: "#8bd1ff",
+    baselineText: "#c5e4ff",
     direct: "#6ee7b7",
-    relay: "#fcd34d",
+    relay: "#8bd1ff",
     labelBg: "rgba(16,12,28,0.82)",
     labelText: "#fff",
     unlinked: "rgba(255,255,255,0.25)",
@@ -188,7 +214,7 @@ function cycleTheme() {
     const perf = state.lastLocalAI.performance || {};
     renderHistoryChart(state.lastLocalAI.history || [], perf.baseline_tps);
   }
-  if (state.lastTopology) renderTopology(state.lastTopology);
+  if (state.activeTab === "constellation" && state.lastTopology) renderTopology(state.lastTopology);
 }
 
 let syncClipboardVisibility;
@@ -198,7 +224,15 @@ function switchTab(tabName) {
   if (tabName === "local-ai" && state.localAIHidden) tabName = "connections";
   // Leaving cancels an unresolved link. A subsequent hashchange requests a new one.
   if (state.activeTab === "connections" && tabName !== "connections") handledDeviceHash = location.hash;
-  if (tabName !== state.activeTab) document.querySelector(".deck-body").scrollTop = 0;
+  if (tabName !== state.activeTab) {
+    if (state.activeTab === "terminal") rememberTranscript();
+    document.querySelector(".deck-body").scrollTop = 0;
+    tabVisit++;
+    clearFeedback();
+    for (const path of requestErrors.keys()) {
+      if (!globalErrors.has(path) && path !== "/api/meta" && path !== "/api/fleet") setRequestError(path, "");
+    }
+  }
   state.activeTab = tabName;
   document.querySelectorAll("[data-tab]").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.tab === tabName);
@@ -210,12 +244,14 @@ function switchTab(tabName) {
   if (tabName === "connections") { fetchFleet(); fetchLocalAI(); fetchServices(); }
   if (tabName === "local-ai") fetchLocalAI();
   if (tabName === "constellation") {
+    // SVG text has no measurable bounds while the panel is hidden.
     if (state.lastTopology) renderTopology(state.lastTopology);
     fetchTopology();
   }
   if (tabName === "terminal") {
     syncTerminalMode();
     ensureTerminalWS();
+    if (!isDemoTerminalDisabled()) restoreTranscript();
   }
   if (tabName === "files") fetchFiles(state.currentPath);
   syncClipboardVisibility?.();
@@ -227,7 +263,7 @@ function switchTab(tabName) {
 /* ---------- CONNECTIONS HOME (Apple Liquid Glass Squircle Cards) ---------- */
 function dotClassFor(status) {
   if (status === "online") return "dot-green";
-  if (status === "idle" || status === "degraded") return "dot-amber";
+  if (status === "idle" || status === "degraded" || status === "stalled") return "dot-amber";
   return "dot-gray";
 }
 
@@ -628,7 +664,7 @@ function denyFleetAccess(status) {
   fleetRequest?.controller.abort();
   fleetRequest = null;
   setRequestError("/api/fleet", status === 503 ? "Access unavailable (503). Run nodehq init on the host to configure access."
-    : "Access denied (" + status + "). Check your Tailscale account and access settings.");
+    : "Access denied (" + status + "). Check your Tailscale account and access settings.", true);
   document.querySelector(".qr-sheet[open]")?.close();
   renderFleet({devices: [], notice: "Fleet data unavailable."});
   qs("side-tailnet-meta").textContent = "Disconnected";
@@ -781,7 +817,9 @@ function applyLocalAIVisibility(data) {
   document.querySelectorAll('[data-tab="local-ai"]').forEach((el) => { el.hidden = hide; });
   ["job-local-ai", "side-local-ai-block", "side-local-ai-savings", "side-open-local-ai", "side-local-ai-controls"].forEach((id) => { const el = qs(id); if (el) el.hidden = hide; });
   document.querySelectorAll(".job-k").forEach((el) => { if (el.closest("#job-local-ai")) el.textContent = label; });
-  document.querySelectorAll('.mob-nav-btn[data-tab="local-ai"] span').forEach((el) => { el.textContent = label; });
+  // The short tab caption stays legible even with a custom server name.
+  document.querySelector('.mob-nav-btn[data-tab="local-ai"]').setAttribute("aria-label",
+    label === "Local AI" ? label : "Local AI, " + label);
   if (hide && state.activeTab === "local-ai") switchTab("connections");
 }
 
@@ -938,9 +976,12 @@ function revertModelSelects() {
   }
 }
 
+let modelSwitchId = 0;
 async function handleModelSwitch(modelId) {
   if (state.readOnly) return;
   if (!state.demo && state.lastLocalAI?.models?.switch_supported !== true) return;
+  const feedback = beginFeedback();
+  const request = ++modelSwitchId;
   try {
     const res = await apiFetch(apiUrl("/api/local-ai/switch"), {
       method: "POST",
@@ -949,22 +990,25 @@ async function handleModelSwitch(modelId) {
     });
     if (res.ok) {
       const data = await res.json().catch(() => ({}));
+      if (request !== modelSwitchId) return;
+      feedback.show(data?.message || "Model switched");
       if (qs("side-model-label") && data?.active_model?.label) qs("side-model-label").textContent = data.active_model.label;
       fetchLocalAI({ refresh: true });
       return;
     }
     const err = await res.json().catch(() => ({}));
-    showDeckToast("Model switch failed: " + (err.detail || ("HTTP " + res.status)));
-    revertModelSelects();
+    feedback.show("Model switch failed: " + (err.detail || ("HTTP " + res.status)));
+    if (request === modelSwitchId) revertModelSelects();
   } catch (e) {
     console.error(e);
-    showDeckToast("Model switch failed. Check the connection and try again.");
-    revertModelSelects();
+    feedback.show("Model switch failed. Check the connection and try again.");
+    if (request === modelSwitchId) revertModelSelects();
   }
 }
 
 async function runSpeedTest() {
-  if (state.readOnly) return;
+  if (state.readOnly || qs("run-speedtest-btn").disabled) return;
+  const feedback = beginFeedback();
   const btns = [qs("run-speedtest-btn"), qs("side-speedtest-btn")].filter(Boolean);
   btns.forEach((b) => {
     b.disabled = true;
@@ -984,6 +1028,7 @@ async function runSpeedTest() {
     const d = await res.json().catch(() => ({}));
     if (!res.ok || !d.ok) {
       const msg = "Speed test failed: " + (d.detail || ("HTTP " + res.status));
+      feedback.show(msg);
       if (qs("speedtest-badge")) qs("speedtest-badge").textContent = "Failed";
       if (qs("speedtest-headline")) qs("speedtest-headline").textContent = "Throughput test failed";
       if (qs("speedtest-meta")) qs("speedtest-meta").textContent = msg;
@@ -997,6 +1042,7 @@ async function runSpeedTest() {
       qs("side-speed-result").textContent = summary;
       qs("side-speed-result").classList.remove("hidden");
     }
+    feedback.show(summary);
     if (qs("speedtest-headline")) {
       qs("speedtest-headline").textContent = summary;
       qs("speedtest-badge").textContent = "Complete";
@@ -1010,12 +1056,14 @@ async function runSpeedTest() {
     fetchLocalAI({ refresh: true });
   } catch (e) {
     const msg = "Speed test failed: " + (e?.message || "request error");
+    feedback.show(msg);
     if (qs("speedtest-badge")) qs("speedtest-badge").textContent = "Failed";
     if (qs("speedtest-headline")) qs("speedtest-headline").textContent = "Throughput test failed";
     if (qs("speedtest-meta")) qs("speedtest-meta").textContent = msg;
     if (qs("speedtest-bars")) qs("speedtest-bars").replaceChildren();
     if (qs("side-speed-result")) { qs("side-speed-result").textContent = msg; qs("side-speed-result").classList.remove("hidden"); }
   } finally {
+    if (!feedback.current()) qs("side-speed-result")?.classList.add("hidden");
     btns.forEach((b) => {
       b.disabled = false;
       if (b.dataset.origText) b.textContent = b.dataset.origText;
@@ -1055,7 +1103,7 @@ function constPillText(link) {
 }
 
 /* Lay the hub in the middle and arrange any number of peers without label overlap. */
-function layoutConstellation(nodes) {
+function layoutConstellation(nodes, stacked = false) {
   const hub = nodes.find((n) => n.is_hub) || nodes[0];
   const others = nodes.filter((n) => n !== hub);
   const n = others.length;
@@ -1068,8 +1116,41 @@ function layoutConstellation(nodes) {
   const hubR = CONST_MOBILE ? 30 : n > 8 ? 34 : 36;
   const peerR = CONST_MOBILE ? (n >= 7 ? 22 : 24) : n > 12 ? 22 : n > 8 ? 24 : 27;
 
+  if (stacked) {
+    // Two columns beside a shared trunk give extremely wide labels their own row.
+    height = Math.max(228, 114 + Math.ceil(n / 2) * 114);
+    if (hub) out.push(Object.assign({}, hub, { x: cx, y: 40, r: 32, hub: true }));
+    others.forEach((node, i) => {
+      out.push(Object.assign({}, node, {
+        x: Math.round(cx + (i % 2 ? 1 : -1) * (width / 4)),
+        y: 155 + 114 * Math.floor(i / 2),
+        r: 25,
+        hub: false,
+      }));
+    });
+    CONST_W = width;
+    CONST_H = height;
+    out.forEach((p) => {
+      p.labelAbove = false;
+      p.labelX = p.x;
+    });
+    return out;
+  }
+
   if (CONST_MOBILE) {
-    if (n === 5) {
+    if (n === 2) {
+      height = 460;
+      cy = 292;
+      if (hub) out.push(Object.assign({}, hub, { x: cx, y: cy, r: hubR, hub: true }));
+      others.forEach((d, i) => {
+        out.push(Object.assign({}, d, {
+          x: i ? 80 : width - 72,
+          y: i ? 124 : 112,
+          r: peerR,
+          hub: false,
+        }));
+      });
+    } else if (n === 5) {
       height = 610;
       cy = 286;
       const slots = [[76, -168], [112, 92], [0, 216], [-112, 92], [-76, -168]];
@@ -1262,12 +1343,20 @@ function constLinkClearSpan(a, b, endObstacles, margin) {
   return { tMin: Math.max(0.2, tCenter - 0.12), tMax: Math.min(0.8, tCenter + 0.12), tCenter };
 }
 
-function renderTopology(data) {
+function renderTopology(data, forceRows = false, previousFocus = null) {
   state.lastTopology = data;
+  if (state.activeTab && state.activeTab !== "constellation") return;
   const svg = qs("constellation-svg");
   // Phones get a tall, narrow coordinate space so labels render at readable size.
   CONST_MOBILE = window.innerWidth <= 640;
-  const placed = layoutConstellation(data.nodes || []);
+  const stacked = Boolean(forceRows);
+  const focusedId = previousFocus || (
+    typeof document !== "undefined" && typeof svg.contains === "function" && svg.contains(document.activeElement)
+      ? document.activeElement.dataset?.nodeId
+      : null
+  );
+  const placed = layoutConstellation(data.nodes || [], stacked);
+  if (svg.dataset) svg.dataset.layout = stacked ? "paired" : "radial";
   svg.setAttribute("viewBox", "0 0 " + CONST_W + " " + CONST_H);
   const empty = qs("constellation-empty");
   empty.hidden = placed.length > 0;
@@ -1283,6 +1372,12 @@ function renderTopology(data) {
     const a = nodeMap.get(link.from), b = nodeMap.get(link.to);
     const isDirect = link.transport === "DIRECT";
     const stroke = isDirect ? pal.direct : pal.relay;
+    if (stacked && a.hub) {
+      linesSvg += '<path d="M' + a.x + ' ' + (a.y + a.r + 40) + ' V' + b.y + ' H' + b.x +
+        '" fill="none" stroke="' + stroke + '" stroke-opacity="0.55" stroke-width="2" ' +
+        (isDirect ? "" : 'stroke-dasharray="6 4"') + "/>";
+      continue;
+    }
     // stop the line at each circle edge
     const dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy) || 1;
     const ux = dx / len, uy = dy / len;
@@ -1294,41 +1389,59 @@ function renderTopology(data) {
   const hub = placed.find((p) => p.hub), alien = nodeMap.get("gaming-pc");
   const alienLinked = alien && links.some((l) => l.to === alien.id || l.from === alien.id);
   if (hub && alien && alien !== hub && !alienLinked) {
-    const dx = alien.x - hub.x, dy = alien.y - hub.y, len = Math.hypot(dx, dy) || 1;
-    linesSvg += '<line x1="' + (hub.x + (dx / len) * (hub.r + 2)).toFixed(1) + '" y1="' + (hub.y + (dy / len) * (hub.r + 2)).toFixed(1) +
-      '" x2="' + (alien.x - (dx / len) * (alien.r + 2)).toFixed(1) + '" y2="' + (alien.y - (dy / len) * (alien.r + 2)).toFixed(1) +
-      '" stroke="' + pal.unlinked + '" stroke-dasharray="4 6" stroke-width="1.5"/>';
+    if (stacked) {
+      linesSvg += '<path d="M' + hub.x + ' ' + (hub.y + hub.r + 40) + ' V' + alien.y + ' H' + alien.x +
+        '" fill="none" stroke="' + pal.unlinked + '" stroke-dasharray="4 6" stroke-width="1.5"/>';
+    } else {
+      const dx = alien.x - hub.x, dy = alien.y - hub.y, len = Math.hypot(dx, dy) || 1;
+      linesSvg += '<line x1="' + (hub.x + (dx / len) * (hub.r + 2)).toFixed(1) + '" y1="' + (hub.y + (dy / len) * (hub.r + 2)).toFixed(1) +
+        '" x2="' + (alien.x - (dx / len) * (alien.r + 2)).toFixed(1) + '" y2="' + (alien.y - (dy / len) * (alien.r + 2)).toFixed(1) +
+        '" stroke="' + pal.unlinked + '" stroke-dasharray="4 6" stroke-width="1.5"/>';
+    }
   }
 
-  let defs = "<defs>";
-  let nodesSvg = "";
+  // Keep a 44px target around the hardware independently of the text bounds.
+  const tapRadius = typeof svg.getScreenCTM === "function" ? 22.5 / (svg.getScreenCTM()?.a || 1) : 22.5;
+  let clipDefs = "";
   const labelMeta = [];
-  placed.forEach((n, i) => {
-    const dotColor = n.status === "online" ? pal.online : n.status === "idle" ? pal.idle : pal.offline;
-    const r = n.r;
-    const clipId = "const-clip-" + i;
-    const inner = (r - 3) * 1.5; // square that fits inside the clipped circle with padding
-    const wide = /mini-pc/.test(constImageFor(n)); // wide hardware fills the circle instead of shrinking to a sliver
-    const box = wide ? (r - 2.5) * 2 : inner;
-    defs += '<clipPath id="' + clipId + '"><circle cx="' + n.x + '" cy="' + n.y + '" r="' + (r - 2.5) + '"/></clipPath>';
-    const titleY = n.labelAbove ? n.y - r - 22 : n.y + r + 17;
-    const subY = n.labelAbove ? n.y - r - 8 : n.y + r + 32;
-    const lx = n.labelX != null ? n.labelX : n.x;
-    labelMeta.push(
-      { nodeId: n.id, est: constEstimateTextBox(lx, titleY, n.label, 13, 700) },
-      { nodeId: n.id, est: constEstimateTextBox(lx, subY, n.sub, 10.5, 400) }
-    );
-    nodesSvg +=
-      '<g class="const-node" data-node-id="' + escapeHtml(n.id) + '">' +
-      '<circle class="const-node-disc" cx="' + n.x + '" cy="' + n.y + '" r="' + r + '" fill="#ffffff" stroke="' + dotColor + '" stroke-width="2.5"/>' +
-      '<image class="const-node-img" href="' + escapeHtml(constImageFor(n)) + '" x="' + (n.x - box / 2).toFixed(1) + '" y="' + (n.y - box / 2).toFixed(1) +
-      '" width="' + box.toFixed(1) + '" height="' + box.toFixed(1) + '" preserveAspectRatio="' + (wide ? "xMidYMid slice" : "xMidYMid meet") + '" clip-path="url(#' + clipId + ')"/>' +
-      '<circle class="const-node-dot" cx="' + (n.x + r * 0.7).toFixed(1) + '" cy="' + (n.y - r * 0.7).toFixed(1) + '" r="5" fill="' + dotColor + '" stroke="#ffffff" stroke-width="1.5"/>' +
-      '<text class="const-node-title" x="' + lx + '" y="' + titleY + '" text-anchor="middle" fill="' + pal.nodeText + '" font-size="13" font-weight="700">' + escapeHtml(n.label) + "</text>" +
-      '<text class="const-node-sub" x="' + lx + '" y="' + subY + '" text-anchor="middle" fill="' + pal.nodeSub + '" font-size="10.5">' + escapeHtml(n.sub) + "</text>" +
-      "</g>";
-  });
-  defs += "</defs>";
+  const buildNodesSvg = (clamps) => {
+    let out = "";
+    placed.forEach((n, i) => {
+      const dotColor = n.status === "online" ? pal.online : ["idle", "degraded", "stalled"].includes(n.status) ? pal.idle : pal.offline;
+      const r = n.r;
+      const clipId = "const-clip-" + i;
+      const inner = (r - 3) * 1.5; // square that fits inside the clipped circle with padding
+      const wide = /mini-pc/.test(constImageFor(n)); // wide hardware fills the circle instead of shrinking to a sliver
+      const box = wide ? (r - 2.5) * 2 : inner;
+      if (!clamps) {
+        clipDefs += '<clipPath id="' + clipId + '"><circle cx="' + n.x + '" cy="' + n.y + '" r="' + (r - 2.5) + '"/></clipPath>';
+      }
+      const titleY = n.labelAbove ? n.y - r - 22 : n.y + r + 17;
+      const subY = n.labelAbove ? n.y - r - 8 : n.y + r + 32;
+      const lx = n.labelX != null ? n.labelX : n.x;
+      if (!clamps) {
+        labelMeta.push(
+          { nodeId: n.id, nodeIdx: i, est: constEstimateTextBox(lx, titleY, n.label, 13, 700) },
+          { nodeId: n.id, nodeIdx: i, est: constEstimateTextBox(lx, subY, n.sub, 10.5, 400) }
+        );
+      }
+      const titleClamp = clamps?.[i * 2] ? ' textLength="' + clamps[i * 2] + '" lengthAdjust="spacingAndGlyphs"' : "";
+      const subClamp = clamps?.[i * 2 + 1] ? ' textLength="' + clamps[i * 2 + 1] + '" lengthAdjust="spacingAndGlyphs"' : "";
+      out +=
+        '<g class="const-node" role="button" tabindex="0" aria-label="' + escapeHtml([n.label, n.sub].filter(Boolean).join(" ")) +
+        '" data-node-id="' + escapeHtml(n.id) + '">' +
+        '<circle class="const-node-disc" cx="' + n.x + '" cy="' + n.y + '" r="' + r + '" fill="#ffffff" stroke="' + dotColor + '" stroke-width="2.5"/>' +
+        '<image class="const-node-img" href="' + escapeHtml(constImageFor(n)) + '" x="' + (n.x - box / 2).toFixed(1) + '" y="' + (n.y - box / 2).toFixed(1) +
+        '" width="' + box.toFixed(1) + '" height="' + box.toFixed(1) + '" preserveAspectRatio="' + (wide ? "xMidYMid slice" : "xMidYMid meet") + '" clip-path="url(#' + clipId + ')"/>' +
+        '<circle class="const-node-dot" cx="' + (n.x + r * 0.7).toFixed(1) + '" cy="' + (n.y - r * 0.7).toFixed(1) + '" r="5" fill="' + dotColor + '" stroke="#ffffff" stroke-width="1.5"/>' +
+        '<circle class="const-hit" cx="' + n.x + '" cy="' + n.y + '" r="' + Math.max(r, tapRadius).toFixed(1) + '" fill="transparent"/>' +
+        '<text class="const-node-title" x="' + lx + '" y="' + titleY + '" text-anchor="middle" fill="' + pal.nodeText + '" font-size="13" font-weight="700"' + titleClamp + ">" + escapeHtml(n.label) + "</text> " +
+        '<text class="const-node-sub" x="' + lx + '" y="' + subY + '" text-anchor="middle" fill="' + pal.nodeSub + '" font-size="10.5"' + subClamp + ">" + escapeHtml(n.sub) + "</text>" +
+        "</g>";
+    });
+    return out;
+  };
+  const nodesSvg = buildNodesSvg(null);
 
   // Render nodes plus hidden pill probe texts so getBBox() can measure both labels and pills when visible.
   let probeSvg = "";
@@ -1336,7 +1449,7 @@ function renderTopology(data) {
   pillTexts.forEach((text, i) => {
     probeSvg += '<text class="const-pill-probe" data-idx="' + i + '" x="-9999" y="-9999" font-size="10.5" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, ui-sans-serif, system-ui, sans-serif">' + escapeHtml(text) + "</text>";
   });
-  svg.innerHTML = defs + linesSvg + nodesSvg + probeSvg;
+  svg.innerHTML = "<defs>" + clipDefs + "</defs>" + linesSvg + nodesSvg + probeSvg;
 
   // Measure every circle and label (combining analytical fallback + live getBBox so hidden renders stay accurate).
   const obstacles = [];
@@ -1348,15 +1461,73 @@ function renderTopology(data) {
   };
   placed.forEach((n) => addNodeObstacle(n.id, { kind: "circle", x: n.x, y: n.y, r: n.r + 6 }));
   const textEls = svg.querySelectorAll(".const-node-title, .const-node-sub");
+  const measuredLabels = [];
+  const clamps = [];
+  let crowded = false;
   labelMeta.forEach((meta, i) => {
     let measured = null;
     try {
       const el = textEls[i];
       if (el && typeof el.getBBox === "function") measured = el.getBBox();
     } catch {}
-    const box = constMergeBoxes(meta.est, measured);
+    const node = placed[meta.nodeIdx];
+    const maxWidth = stacked && !node.hub ? CONST_W / 2 - 14 : CONST_W - 12;
+    let clampedBox = measured;
+    if (measured && measured.width > maxWidth) {
+      if (!stacked) {
+        crowded = true;
+      } else {
+        clamps[i] = maxWidth;
+        const cxLabel = node.labelX != null ? node.labelX : node.x;
+        clampedBox = { x: cxLabel - maxWidth / 2, y: measured.y, width: maxWidth, height: measured.height };
+      }
+    }
+    const box = stacked && clampedBox && clampedBox.width > 0
+      ? { x: clampedBox.x, y: clampedBox.y, w: clampedBox.width, h: clampedBox.height }
+      : constMergeBoxes(meta.est, clampedBox);
+    if (clampedBox && clampedBox.width > 0 && clampedBox.height > 0) {
+      measuredLabels.push({
+        nodeId: meta.nodeId,
+        rect: { x: clampedBox.x, y: clampedBox.y, w: clampedBox.width, h: clampedBox.height },
+      });
+    }
     if (box.w > 0 && box.h > 0) addNodeObstacle(meta.nodeId, { kind: "rect", x: box.x, y: box.y, w: box.w, h: box.h });
   });
+
+  // Switch to paired rows if live measured captions genuinely collide or overflow.
+  if (!stacked && !crowded && measuredLabels.length) {
+    for (let i = 0; i < measuredLabels.length && !crowded; i++) {
+      const a = measuredLabels[i];
+      if (a.rect.x < 1 || a.rect.x + a.rect.w > CONST_W - 1 || a.rect.y < 1 || a.rect.y + a.rect.h > CONST_H - 1) {
+        crowded = true;
+        break;
+      }
+      for (let j = i + 1; j < measuredLabels.length; j++) {
+        const b = measuredLabels[j];
+        if (a.nodeId !== b.nodeId && constRectsOverlap(a.rect, b.rect, 2)) {
+          crowded = true;
+          break;
+        }
+      }
+      for (const n of placed) {
+        if (n.id !== a.nodeId && constCircleHitsRect({ x: n.x, y: n.y, r: n.r }, a.rect, 1)) {
+          crowded = true;
+          break;
+        }
+      }
+    }
+  }
+  if (crowded && !stacked) return renderTopology(data, true, focusedId);
+
+  const cutoutsSvg = obstacles
+    .filter((o) => o.kind === "rect")
+    .map((o) => '<rect x="' + (o.x - 3).toFixed(1) + '" y="' + (o.y - 3).toFixed(1) + '" width="' + (o.w + 6).toFixed(1) + '" height="' + (o.h + 6).toFixed(1) + '" fill="black"/>')
+    .join("");
+  const maskSvg = '<mask id="const-clearance" maskUnits="userSpaceOnUse" x="0" y="0" width="' + CONST_W + '" height="' + CONST_H + '">' +
+    '<rect width="100%" height="100%" fill="white"/>' + cutoutsSvg + "</mask>";
+  const finalDefs = "<defs>" + clipDefs + maskSvg + "</defs>";
+  const finalNodesSvg = clamps.some(Boolean) ? buildNodesSvg(clamps) : nodesSvg;
+
   const measuredPillWidths = [];
   const probeEls = svg.querySelectorAll(".const-pill-probe");
   for (let i = 0; i < pillTexts.length; i++) {
@@ -1381,7 +1552,8 @@ function renderTopology(data) {
   const tShifts = [0, 0.04, -0.04, 0.08, -0.08, 0.12, -0.12, 0.16, -0.16, 0.22, -0.22, 0.28, -0.28];
   const perpOffs = [0, 14, -14, 22, -22, 30, -30, 40, -40, 52, -52, 66, -66, 82, -82];
 
-  links.forEach((link, linkIdx) => {
+  // The links list below always carries full latency details when paired fallback is active.
+  (stacked ? [] : links).forEach((link, linkIdx) => {
     const a = nodeMap.get(link.from), b = nodeMap.get(link.to);
     const isDirect = link.transport === "DIRECT";
     const stroke = isDirect ? pal.direct : pal.relay;
@@ -1458,25 +1630,31 @@ function renderTopology(data) {
     const displaced = Math.hypot(best.cxp - anchorX, best.cyp - anchorY) > 16;
     pillsSvg +=
       '<g class="const-pill" data-link-to="' + escapeHtml(link.to) + '">' +
-      (displaced ? '<line x1="' + anchorX.toFixed(1) + '" y1="' + anchorY.toFixed(1) + '" x2="' + best.cxp.toFixed(1) + '" y2="' + best.cyp.toFixed(1) + '" stroke="' + stroke + '" stroke-opacity="0.35" stroke-width="1"/>' : "") +
-      '<circle class="const-pulse" cx="' + anchorX.toFixed(1) + '" cy="' + anchorY.toFixed(1) + '" r="4" fill="' + stroke + '"/>' +
+      (displaced ? '<line mask="url(#const-clearance)" x1="' + anchorX.toFixed(1) + '" y1="' + anchorY.toFixed(1) + '" x2="' + best.cxp.toFixed(1) + '" y2="' + best.cyp.toFixed(1) + '" stroke="' + stroke + '" stroke-opacity="0.35" stroke-width="1"/>' : "") +
+      '<circle mask="url(#const-clearance)" class="const-pulse" cx="' + anchorX.toFixed(1) + '" cy="' + anchorY.toFixed(1) + '" r="4" fill="' + stroke + '"/>' +
       '<rect class="const-pill-bg" x="' + best.rc.x.toFixed(1) + '" y="' + best.rc.y.toFixed(1) + '" width="' + w + '" height="' + h + '" rx="10" fill="' + pal.labelBg + '" stroke="' + stroke + '" stroke-opacity="0.55"/>' +
       '<text class="const-pill-text" x="' + best.cxp.toFixed(1) + '" y="' + (best.cyp + 3.6).toFixed(1) + '" text-anchor="middle" fill="' + pal.labelText + '" font-size="10.5" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, ui-sans-serif, system-ui, sans-serif">' + escapeHtml(text) + "</text>" +
       "</g>";
   });
   // Pills above lines, below node discs so a node always wins visually.
-  svg.innerHTML = defs + linesSvg + pillsSvg + nodesSvg;
+  svg.innerHTML = finalDefs + '<g class="const-connectors" mask="url(#const-clearance)">' + linesSvg + "</g>" + pillsSvg + finalNodesSvg;
 
   svg.querySelectorAll(".const-node").forEach((g) => {
-    g.addEventListener("click", () => {
-      clearWolToast();
-      const n = nodeMap.get(g.dataset.nodeId);
-      if (n) {
-        qs("focus-node-title").textContent = n.label;
-        qs("focus-node-sub").textContent = n.sub + " · Status: " + statusLabel(n.status);
-      }
+    const select = () => {
+      if (typeof clearFeedback === "function") clearFeedback();
+      else if (typeof clearWolToast === "function") clearWolToast();
+      state.selectedNodeId = g.dataset.nodeId;
+      if (typeof renderNodeSelection === "function") renderNodeSelection();
+    };
+    g.addEventListener("click", select);
+    g.addEventListener("keydown", event => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      select();
     });
+    if (g.dataset.nodeId === focusedId && typeof g.focus === "function") g.focus({ preventScroll: true });
   });
+  if (typeof renderNodeSelection === "function") renderNodeSelection();
 
   qs("constellation-links-list").innerHTML = (data.links || [])
     .map((l) => {
@@ -1485,7 +1663,7 @@ function renderTopology(data) {
       const pts = vals.map((v, i) => ((i / Math.max(1, vals.length - 1)) * 94 + 3).toFixed(1) + "," + (20 - ((v - min) / span) * 16).toFixed(1)).join(" ");
       const target = nodeMap.get(l.to);
       return (
-        '<div class="list-row"><div class="card-head-row">' +
+        '<div class="list-row" data-link-to="' + escapeHtml(l.to) + '"><div class="card-head-row">' +
         '<span><strong>' + escapeHtml(target ? target.label : l.to) + '</strong> <span class="glass-badge ' + (l.transport === "DIRECT" ? "badge-mint" : "badge-amber") + '">' + escapeHtml(l.transport === "DERP" ? "Relay" + (l.relay ? " " + l.relay : "") : l.transport) + "</span></span>" +
         '<span class="mono">' + escapeHtml(pingText(l)) + "</span></div>" +
         '<svg width="100" height="22" viewBox="0 0 100 22"><polyline fill="none" stroke="' + chartPalette().line + '" stroke-width="1.8" points="' + pts + '"/></svg></div>'
@@ -1494,17 +1672,15 @@ function renderTopology(data) {
     .join("");
 }
 
+let topologyRequest = 0;
 async function fetchTopology() {
+  const request = ++topologyRequest;
   try {
     const res = await apiFetch(apiUrl("/api/fleet/topology"));
-    if (res.ok) renderTopology(await res.json());
+    if (!res.ok) return;
+    const data = await res.json();
+    if (request === topologyRequest) renderTopology(data);
   } catch (e) { console.error(e); }
-}
-
-let wolToastTimer = null;
-function clearWolToast() {
-  const toast = qs("wol-toast");
-  if (toast) { toast.classList.add("hidden"); toast.textContent = ""; }
 }
 
 async function triggerWoL(deviceId = "windows-pc") {
@@ -1512,6 +1688,7 @@ async function triggerWoL(deviceId = "windows-pc") {
     showDeckToast("Read-only demo");
     return;
   }
+  const feedback = beginFeedback();
   try {
     const res = await apiFetch(apiUrl("/api/fleet/wol"), {
       method: "POST",
@@ -1520,17 +1697,9 @@ async function triggerWoL(deviceId = "windows-pc") {
     });
     const d = await res.json().catch(() => ({}));
     const msg = res.ok ? (d.message || "Wake packet sent") : (d.detail || "WoL failed");
-    const toast = qs("wol-toast");
-    if (toast) {
-      toast.textContent = msg;
-      toast.classList.remove("hidden");
-      clearTimeout(wolToastTimer);
-      wolToastTimer = setTimeout(() => toast.classList.add("hidden"), 5000);
-    }
-    if (state.activeTab !== "constellation") showDeckToast(msg);
-  } catch (e) {
-    console.error(e);
-    showDeckToast("Wake-on-LAN failed. Check the connection and try again.");
+    feedback.show(msg, state.activeTab === "constellation" ? "wol-toast" : "deck-toast");
+  } catch {
+    feedback.show("Wake-on-LAN failed. Check the connection and try again.");
   }
 }
 
@@ -1588,6 +1757,7 @@ function renderServices(data) {
         if (btn.disabled || pendingServiceActions.has(key)) return;
         pendingServiceActions.add(key);
         btn.disabled = true;
+        const feedback = beginFeedback();
         try {
           const r = await apiFetch(apiUrl("/api/services/" + encodeURIComponent(btn.dataset.svc) + "/action"), {
             method: "POST",
@@ -1596,16 +1766,10 @@ function renderServices(data) {
           });
           const resJson = await r.json().catch(() => ({}));
           const msg = r.ok ? (resJson.message || "Action complete") : (resJson.detail || ("Action failed (HTTP " + r.status + ")"));
-          const t = qs("service-toast");
-          if (t) {
-            t.textContent = msg;
-            t.classList.remove("hidden");
-          }
-          if (!r.ok) showDeckToast(msg);
+          feedback.show(msg, "service-toast");
           fetchServices();
-        } catch (e) {
-          console.error(e);
-          showDeckToast("Service action failed. Check the connection and try again.");
+        } catch {
+          feedback.show("Service action failed. Check the connection and try again.", "service-toast");
         } finally {
           pendingServiceActions.delete(key);
           syncServiceButtons();
@@ -1635,20 +1799,43 @@ function renderSessions(sessions) {
   });
 }
 
+// Preserve intent separately from geometry. Hidden panels report zero sizes,
+// and after line wrapping the old bottom cannot be inferred from scrollHeight.
+let followingOutput = true;
+let readingOffset = 0;
+let restoredOffset = 0;
+function rememberTranscript() {
+  const out = qs("term-output");
+  // Chromium can deliver the previous scroll event after wrapping has
+  // changed, before ResizeObserver has restored the new scroll range.
+  if (!out.clientHeight || out.scrollTop === restoredOffset) return;
+  readingOffset = restoredOffset = out.scrollTop;
+  followingOutput = readingOffset + out.clientHeight >= out.scrollHeight - 1;
+}
+
+function restoreTranscript() {
+  const out = qs("term-output");
+  if (!out.clientHeight) return;
+  out.scrollTop = followingOutput ? out.scrollHeight : readingOffset;
+  restoredOffset = out.scrollTop;
+}
+
 function appendTermLines(lines) {
+  rememberTranscript();
   const out = qs("term-output");
   for (const line of lines) {
     const div = document.createElement("div");
     div.textContent = line;
     out.appendChild(div);
   }
-  out.scrollTop = out.scrollHeight;
+  restoreTranscript();
 }
 
 function renderTmuxPane(lines) {
+  rememberTranscript();
   const out = qs("term-output");
   out.textContent = lines.join("\n");
-  out.scrollTop = out.scrollHeight;
+  restoreTranscript();
 }
 
 function updateTerminalKeys(attached) {
@@ -1661,6 +1848,9 @@ function updateTerminalKeys(attached) {
 
 async function sendTmuxKey(key) {
   if (!state.liveTmux || state.ws?.readyState !== WebSocket.OPEN) return;
+  const session = state.activeSession;
+  const socket = state.ws;
+  const feedback = beginFeedback();
   try {
     const res = await apiFetch(apiUrl("/api/terminal/key"), {
       method: "POST",
@@ -1669,9 +1859,9 @@ async function sendTmuxKey(key) {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "Key delivery failed");
-    appendTermLines(["Sent " + key]);
+    if (session === state.activeSession && (feedback.current() || socket === state.ws)) appendTermLines(["Sent " + key]);
   } catch (error) {
-    appendTermLines([error.message]);
+    if (session === state.activeSession && (feedback.current() || socket === state.ws)) appendTermLines([error.message]);
   }
 }
 
@@ -1753,10 +1943,12 @@ function ensureTerminalWS() {
     if (state.ws !== ws) return;
     const msg = JSON.parse(evt.data);
     if (msg.type === "attached") {
+      followingOutput = true;
       state.activeSession = msg.session;
       state.liveTmux = !state.demo && msg.mode === "tmux";
       updateTerminalKeys(true);
-      qs("term-active-label").textContent = msg.host + " · " + msg.session;
+      const label = qs("term-active-label");
+      label.textContent = msg.host + " · " + msg.session;
       qs("term-cwd").textContent = msg.cwd || "—";
       qs("term-mode-badge").textContent = (msg.mode || "sandbox").toUpperCase();
       if (state.liveTmux) renderTmuxPane(msg.lines || []);
@@ -1772,7 +1964,8 @@ function ensureTerminalWS() {
     } else if (msg.type === "error") {
       appendTermLines([msg.detail || "Terminal error"]);
     } else if (msg.type === "clear") {
-      qs("term-output").innerHTML = "";
+      followingOutput = true;
+      qs("term-output").replaceChildren();
     }
   });
 }
@@ -1839,14 +2032,19 @@ async function handleNodeHQUpload() {
   }
 }
 
+let fileListRequest = 0;
 async function fetchFiles(relPath = "") {
+  if (state.activeTab !== "files") return;
+  const request = ++fileListRequest;
   const res = await apiFetch(apiUrl("/api/files/list?path=" + encodeURIComponent(relPath)));
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
+    if (request !== fileListRequest) return;
     qs("files-list") && (qs("files-list").innerHTML = '<span class="side-k">' + escapeHtml(err.detail || ("Could not list this folder (HTTP " + res.status + ")")) + '</span>');
     return;
   }
   const data = await res.json();
+  if (request !== fileListRequest) return;
   state.currentPath = data.path;
   qs("files-breadcrumbs").innerHTML = (data.breadcrumbs || [])
     .map((b, i) => (i > 0 ? '<span class="side-k">/</span>' : "") + '<button type="button" class="crumb-btn" data-path="' + escapeHtml(b.path) + '">' + escapeHtml(b.label) + "</button>")
@@ -1872,19 +2070,30 @@ function previewUnavailable(detail) {
   dl.removeAttribute("href");
 }
 
+let previewRequest = 0;
 async function fetchPreview(relPath) {
   state.selectedFile = relPath;
+  const feedback = beginFeedback();
+  const request = ++previewRequest;
+  const visit = tabVisit;
+  const current = () => request === previewRequest && visit === tabVisit && state.selectedFile === relPath;
   let d;
   try {
     const res = await apiFetch(apiUrl("/api/files/preview?path=" + encodeURIComponent(relPath)));
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
-      return previewUnavailable(err.detail || ("HTTP " + res.status));
+      if (!current()) return;
+      const message = err.detail || ("HTTP " + res.status);
+      feedback.show(message);
+      return previewUnavailable(message);
     }
     d = await res.json();
   } catch {
+    if (!current()) return;
+    feedback.show("Preview unavailable. Check the connection and try again.");
     return previewUnavailable("Check the connection and try again.");
   }
+  if (!current()) return;
   qs("preview-title").textContent = d.name;
   qs("preview-meta").textContent = d.path + " · " + fmtBytes(d.size);
   const dl = qs("preview-download");
@@ -1894,20 +2103,35 @@ async function fetchPreview(relPath) {
 }
 
 /* ---------- SCREEN VIEW & TOUCH TRACKPAD ---------- */
+function discardScreenFrame() {
+  const img = qs("screen-snapshot-img");
+  if (img.dataset.blobUrl) URL.revokeObjectURL(img.dataset.blobUrl);
+  delete img.dataset.blobUrl;
+  img.removeAttribute("src");
+  img.classList.add("hidden");
+}
+
+function showScreenStatus(title, message) {
+  discardScreenFrame();
+  const card = qs("screen-unavailable");
+  card.querySelector("strong").textContent = title;
+  card.querySelector("span").textContent = message;
+  card.classList.remove("hidden");
+}
+
 function setScreenEnabled(enabled) {
   state.screenEnabled = enabled;
-  const card = qs("screen-unavailable");
-  card.querySelector("strong").textContent = enabled ? "Live Screen Sharing not connected yet" : "Live screen control is disabled";
-  card.querySelector("span").textContent = enabled
-    ? "Grant macOS Screen Recording permission to NodeHQ on this Mac, then press Refresh."
-    : "Set NODEHQ_ENABLE_SCREEN_CONTROL=1 on the host and restart NodeHQ to enable snapshots and pointer input.";
-  if (!enabled) {
-    const img = qs("screen-snapshot-img");
-    if (img.dataset.blobUrl) URL.revokeObjectURL(img.dataset.blobUrl);
-    delete img.dataset.blobUrl;
-    img.removeAttribute("src");
-    img.classList.add("hidden");
-    card.classList.remove("hidden");
+  if (enabled) {
+    showScreenStatus("Loading screen…", "");
+  } else {
+    if (screenRefreshTimer !== null) {
+      clearTimeout(screenRefreshTimer);
+      screenRefreshTimer = null;
+    }
+    screenRefreshPending = false;
+    screenRateRetries = 0;
+    showScreenStatus("Live screen control is disabled",
+      "Set NODEHQ_ENABLE_SCREEN_CONTROL=1 on the host and restart NodeHQ to enable snapshots and pointer input.");
   }
   qs("trackpad-feedback").textContent = enabled ? "Ready" : "Disabled";
   qs("trackpad-surface").setAttribute("aria-disabled", String(!enabled));
@@ -1928,10 +2152,11 @@ let screenRefreshPending = false;
 let screenRateRetries = 0;
 
 function deferScreenRefresh() {
-  if (!state.screenEnabled) return;
+  if (!state.screenEnabled || state.activeTab !== "screen") return;
   screenRefreshPending = true;
   if (screenRefreshTimer !== null) return;
-  const remaining = SCREEN_CAPTURE_INTERVAL_MS - (performance.now() - lastScreenRequest);
+  const minGap = state.demo ? 0 : SCREEN_CAPTURE_INTERVAL_MS;
+  const remaining = minGap - (performance.now() - lastScreenRequest);
   screenRefreshTimer = setTimeout(() => {
     screenRefreshTimer = null;
     // An in-flight request schedules the pending refresh again when it finishes.
@@ -1942,8 +2167,9 @@ function deferScreenRefresh() {
 }
 
 async function refreshScreenFrame() {
-  if (!state.screenEnabled) return;
-  if (state.fetchingScreen || performance.now() - lastScreenRequest < SCREEN_CAPTURE_INTERVAL_MS) {
+  if (!state.screenEnabled || state.activeTab !== "screen") return;
+  const minGap = state.demo ? 0 : SCREEN_CAPTURE_INTERVAL_MS;
+  if (state.fetchingScreen || performance.now() - lastScreenRequest < minGap) {
     deferScreenRefresh();
     return;
   }
@@ -1956,43 +2182,74 @@ async function refreshScreenFrame() {
   lastScreenRequest = performance.now();
   const img = qs("screen-snapshot-img");
   const card = qs("screen-unavailable");
+  const setStatus = (title, message) => {
+    if (img.dataset?.blobUrl) URL.revokeObjectURL(img.dataset.blobUrl);
+    if (img.dataset) delete img.dataset.blobUrl;
+    img.removeAttribute("src");
+    img.classList.add("hidden");
+    if (card) {
+      if (typeof card.querySelector === "function") {
+        const strong = card.querySelector("strong");
+        const span = card.querySelector("span");
+        if (strong) strong.textContent = title;
+        if (span) span.textContent = message;
+      }
+      card.classList.remove("hidden");
+    }
+  };
+  let pendingUrl;
   try {
     const res = await apiFetch("/api/screen/snapshot?demo=" + (state.demo ? "1" : "0") + "&t=" + Date.now());
+    lastScreenRequest = performance.now();
+    if (!state.screenEnabled) return;
     if (res.status === 429) {
-      // Another viewer captured a frame. Keep this one and retry once.
-      lastScreenRequest = performance.now();
-      if (screenRateRetries < 1) {
-        screenRateRetries += 1;
-        screenRefreshPending = true;
+      const hasFrame = !img.classList.contains("hidden") && Boolean(img.getAttribute("src")) &&
+        (typeof Image !== "function" || (img.complete && img.naturalWidth > 0 && img.currentSrc === img.dataset.blobUrl));
+      if (hasFrame) {
+        // Another viewer captured a frame. Keep this one and retry once.
+        if (screenRateRetries < 1) {
+          screenRateRetries += 1;
+          screenRefreshPending = true;
+        } else {
+          screenRefreshPending = false;
+        }
+        if (screenRefreshTimer !== null) {
+          clearTimeout(screenRefreshTimer);
+          screenRefreshTimer = null;
+        }
       } else {
-        screenRefreshPending = false;
-      }
-      if (screenRefreshTimer !== null) {
-        clearTimeout(screenRefreshTimer);
-        screenRefreshTimer = null;
+        setStatus("Screen capture busy", "Try Refresh again in a moment.");
       }
       return;
     }
     screenRateRetries = 0;
     const type = res.headers.get("content-type") || "";
-    if (!res.ok || !type.startsWith("image/")) {
-      img.removeAttribute("src");
-      img.classList.add("hidden");
-      if (card) card.classList.remove("hidden");
+    if (!res.ok) {
+      setStatus("Screen capture failed", "Check the connection and press Refresh.");
       return;
     }
-    const blob = await res.blob();
+    if (!type.startsWith("image/")) {
+      setStatus("Live Screen Sharing not connected yet",
+        "Grant macOS Screen Recording permission to NodeHQ on this Mac, then press Refresh.");
+      return;
+    }
+    pendingUrl = URL.createObjectURL(await res.blob());
+    if (typeof Image === "function") {
+      const frame = new Image();
+      frame.src = pendingUrl;
+      await frame.decode();
+    }
     if (!state.screenEnabled) return;
-    if (img.dataset.blobUrl) URL.revokeObjectURL(img.dataset.blobUrl);
-    const url = URL.createObjectURL(blob);
-    img.dataset.blobUrl = url;
-    img.src = url;
+    if (img.dataset?.blobUrl) URL.revokeObjectURL(img.dataset.blobUrl);
+    if (img.dataset) img.dataset.blobUrl = pendingUrl;
+    img.src = pendingUrl;
+    pendingUrl = null;
     img.classList.remove("hidden");
     if (card) card.classList.add("hidden");
-  } catch (e) {
-    img.classList.add("hidden");
-    if (card) card.classList.remove("hidden");
+  } catch {
+    if (state.screenEnabled) setStatus("Screen capture failed", "Check the connection and press Refresh.");
   } finally {
+    if (pendingUrl) URL.revokeObjectURL(pendingUrl);
     state.fetchingScreen = false;
     if (screenRefreshPending) deferScreenRefresh();
   }
@@ -2030,6 +2287,7 @@ async function sendTrackpadEvent(payload) {
   }
   if (!state.screenEnabled) return;
   const feedback = qs("trackpad-feedback");
+  const action = beginFeedback();
   try {
     const response = await apiFetch(apiUrl("/api/screen/input"), {
       method: "POST",
@@ -2038,19 +2296,23 @@ async function sendTrackpadEvent(payload) {
     });
     if (!state.screenEnabled) return;
     const result = await response.json();
+    if (!action.current() || !state.screenEnabled) return;
     if (!response.ok || result.applied !== true) {
       feedback.textContent = result.detail || result.message || result.error || "Pointer input was not applied.";
+      action.show(feedback.textContent);
       return;
     }
     feedback.textContent = result.message || payload.type;
     scheduleTrackpadScreenRefresh();
   } catch (error) {
+    if (!action.current()) return;
     feedback.textContent = "Pointer input failed. " + error.message;
+    action.show(feedback.textContent);
   }
 }
 
 /* ---------- ⌘K COMMAND PALETTE & MOBILE BOTTOM ACTION SHEET ---------- */
-const cmdState = { open: false, selectedIdx: 0, filtered: [], deviceId: null };
+const cmdState = { selectedIdx: 0, filtered: [], deviceId: null };
 
 function fleetDevices() {
   return (lastFleet && lastFleet.devices) || [];
@@ -2060,14 +2322,40 @@ function findFleetDevice(id) {
   return fleetDevices().find((d) => d.id === id) || null;
 }
 
-let deckToastTimer = null;
-function showDeckToast(msg) {
-  const toast = qs("deck-toast");
-  if (!toast) return;
-  toast.textContent = msg;
-  toast.classList.remove("hidden");
-  clearTimeout(deckToastTimer);
-  deckToastTimer = setTimeout(() => toast.classList.add("hidden"), 2600);
+// One notification slot. Starting an action, navigating or opening a
+// sheet retires both the visible result and any in-flight result it replaced.
+let feedbackId = 0;
+let feedbackTimer;
+function clearFeedback() {
+  feedbackId++;
+  clearTimeout(feedbackTimer);
+  for (const toast of document.querySelectorAll(".deck-toast")) toast.classList.add("hidden");
+  qs("wol-toast").textContent = "";
+  qs("service-toast").textContent = "";
+  qs("deck-toast").replaceChildren(qs("service-toast"));
+}
+
+function beginFeedback() {
+  clearFeedback();
+  const id = feedbackId;
+  const current = () => id === feedbackId;
+  return {
+    current,
+    show(message, target = "deck-toast") {
+      if (!current()) return;
+      const text = qs(target);
+      if (target === "deck-toast") text.prepend(message);
+      else text.textContent = message;
+      const toast = text.closest(".deck-toast");
+      toast.classList.remove("hidden");
+      clearTimeout(feedbackTimer);
+      feedbackTimer = setTimeout(() => toast.classList.add("hidden"), target === "wol-toast" ? 5000 : 2600);
+    },
+  };
+}
+
+function showDeckToast(message) {
+  beginFeedback().show(message);
 }
 
 function deviceAddress(d) {
@@ -2090,17 +2378,19 @@ async function copySSH(d) {
     !["unknown", "localhost", "127.0.0.1", "::1"].includes(value.toLowerCase()));
   if (!host) { showDeckToast("No SSH address available for " + d.name); return; }
   const command = "ssh " + host;
+  const feedback = beginFeedback();
   try {
     await navigator.clipboard.writeText(command);
-    showDeckToast("Copied " + command);
+    feedback.show("Copied " + command);
   } catch {
-    showDeckToast("Clipboard unavailable. Command: " + command);
+    feedback.show("Clipboard unavailable. Command: " + command);
   }
 }
 
 async function copyDeviceAddress(d) {
   const addr = deviceAddress(d);
   if (!addr) { showDeckToast("No address available for " + d.name); return; }
+  const feedback = beginFeedback();
   try {
     if (navigator.clipboard && window.isSecureContext) await navigator.clipboard.writeText(addr);
     else {
@@ -2110,9 +2400,9 @@ async function copyDeviceAddress(d) {
       document.body.appendChild(ta); ta.select();
       document.execCommand("copy"); ta.remove();
     }
-    showDeckToast("Copied " + d.name + " address: " + addr);
+    feedback.show("Copied " + d.name + " address: " + addr);
   } catch (e) {
-    showDeckToast(d.name + " address: " + addr);
+    feedback.show(d.name + " address: " + addr);
   }
 }
 
@@ -2125,29 +2415,31 @@ function toggleStar(id) {
   return idx < 0;
 }
 
+function renderNodeSelection() {
+  const id = state.selectedNodeId;
+  const nodes = state.lastTopology?.nodes || [];
+  const node = nodes.find(n => n.id === id);
+  if (!node && state.lastTopology) state.selectedNodeId = null;
+  const title = node?.label || "Select a node";
+  const description = node?.sub || "";
+  const status = node?.status === "not_joined" ? statusLabel(node.status) : node?.status_label || statusLabel(node?.status);
+  const detail = node ? description + " · Status: " + status : "Select a node to inspect its route and actions.";
+  // A background poll should not keep announcing the same selection.
+  if (qs("focus-node-title").textContent !== title) qs("focus-node-title").textContent = title;
+  if (qs("focus-node-sub").textContent !== detail) qs("focus-node-sub").textContent = detail;
+  qs("constellation-svg").querySelectorAll(".const-node").forEach(group => {
+    const selected = group.dataset.nodeId === node?.id;
+    group.classList.toggle("const-node-focus", selected);
+    group.setAttribute("aria-pressed", String(selected));
+  });
+}
+
 function focusConstellationNode(deviceId) {
+  // A cached map may predate this device. Resolve the intent against the
+  // next topology, unless the user makes another selection first.
+  state.lastTopology = null;
+  state.selectedNodeId = deviceId;
   switchTab("constellation");
-  const apply = () => {
-    const topo = state.lastTopology;
-    const dev = findFleetDevice(deviceId);
-    const n = topo && (topo.nodes || []).find((x) => x.id === deviceId || (dev && x.label === dev.name));
-    const d = findFleetDevice(deviceId);
-    if (n) {
-      qs("focus-node-title").textContent = n.label;
-      qs("focus-node-sub").textContent = n.sub + " · Status: " + statusLabel(n.status);
-    } else if (d) {
-      qs("focus-node-title").textContent = d.name;
-      const label = d.status === "not_joined" ? statusLabel(d.status) : d.status_label || statusLabel(d.status);
-      qs("focus-node-sub").textContent = (d.role || d.os || "") + " · Status: " + label;
-    }
-    document.querySelectorAll("#constellation-svg .const-node").forEach((g) => {
-      g.classList.toggle("const-node-focus", Boolean(n) && g.dataset.nodeId === n.id);
-    });
-    return Boolean(n) || Boolean(qs("focus-node-title"));
-  };
-  apply();
-  setTimeout(apply, 400);
-  setTimeout(apply, 1200);
 }
 
 const DEVICE_TAB_INFO = {
@@ -2220,7 +2512,7 @@ function setDeviceMenuHeader(d) {
     for (const id of ["cmd-device-name", "cmd-device-sub", "cmd-device-meta"]) qs(id).textContent = "";
     qs("cmd-sheet").classList.remove("device-scoped");
     if (title) title.textContent = "NodeHQ Quick Actions";
-    qs("cmd-filter-input").placeholder = "Search devices, views, or actions...";
+    qs("cmd-filter-input").placeholder = "Search quick actions";
     return;
   }
   const status = d.status_label || d.status || "";
@@ -2233,7 +2525,7 @@ function setDeviceMenuHeader(d) {
   head.classList.remove("hidden");
   qs("cmd-sheet").classList.add("device-scoped");
   if (title) title.textContent = d.name + " options";
-  qs("cmd-filter-input").placeholder = "Search " + d.name + " actions...";
+  qs("cmd-filter-input").placeholder = "Search device actions";
 }
 
 function openDeviceMenu(deviceId) {
@@ -2241,17 +2533,29 @@ function openDeviceMenu(deviceId) {
   if (d && retainedOnly(d)) return;
   if (!d) { openCmdPalette(); return; }
   cmdState.deviceId = d.id;
-  cmdState.open = true;
+  showCmdPalette(d);
+}
+
+function showCmdPalette(device) {
+  clearFeedback();
+  setDeviceMenuHeader(device);
   cmdState.selectedIdx = 0;
-  qs("cmd-filter-input").value = "";
-  setDeviceMenuHeader(d);
+  const input = qs("cmd-filter-input");
+  input.value = "";
   renderCmdList();
-  qs("cmd-modal").classList.remove("hidden");
-  focusCmdInput();
+  // Avoid opening the software keyboard when a touch user opens a sheet.
+  const touch = matchMedia("(pointer: coarse)").matches;
+  input.autofocus = !touch;
+  qs("cmd-close-btn").autofocus = touch;
+  const modal = qs("cmd-modal");
+  if (!modal.open) modal.showModal();
+  // Replacing an open device list can remove the focused button.
+  (touch ? qs("cmd-close-btn") : input).focus();
+  qs("cmd-list").scrollTop = 0;
 }
 
 function refreshOpenMenu() {
-  if (!cmdState.open) return;
+  if (!qs("cmd-modal").open) return;
   const id = cmdState.deviceId;
   if (id) {
     const device = findFleetDevice(id);
@@ -2268,15 +2572,11 @@ function refreshOpenMenu() {
   // Keep the same action selected. If it disappeared, select nothing so
   // Enter cannot run a different action, such as Wake.
   const index = previous ? cmdState.filtered.findIndex(a => a.title === previous.title && a.category === previous.category) : -1;
-  cmdState.selectedIdx = index;
-  qs("cmd-list").querySelectorAll(".cmd-item").forEach((b) => b.classList.toggle("selected", Number(b.dataset.cmdIdx) === index));
-  if (focused) qs("cmd-filter-input").focus();
-}
-
-function focusCmdInput() {
-  // On touch screens, focusing pops the keyboard and can zoom/shift the sheet.
-  if (window.matchMedia && window.matchMedia("(pointer: coarse)").matches) return;
-  qs("cmd-filter-input").focus();
+  selectCmd(index);
+  if (focused) {
+    const touch = matchMedia("(pointer: coarse)").matches;
+    (touch ? qs("cmd-close-btn") : qs("cmd-filter-input")).focus();
+  }
 }
 
 function getQuickActions() {
@@ -2308,30 +2608,96 @@ function renderCmdList() {
   const all = scoped ? getDeviceActions(scoped) : getQuickActions();
   cmdState.filtered = q ? all.filter((a) => (a.title + " " + a.sub + " " + a.category).toLowerCase().includes(q)) : all;
   if (cmdState.selectedIdx >= cmdState.filtered.length) cmdState.selectedIdx = Math.max(0, cmdState.filtered.length - 1);
+  qs("cmd-list").scrollTop = 0;
   qs("cmd-list").innerHTML = cmdState.filtered
-    .map((a, idx) => '<button type="button" class="cmd-item ' + (idx === cmdState.selectedIdx ? "selected" : "") + '" data-cmd-idx="' + idx + '"><div class="cmd-item-main"><span class="cmd-item-title">' + escapeHtml(a.title) + '</span><span class="cmd-item-sub">' + escapeHtml(a.sub) + '</span></div><span class="cmd-item-cat mono">' + escapeHtml(a.category) + "</span></button>")
+    .map((a, idx) => '<button type="button" class="cmd-item" data-cmd-idx="' + idx + '"><div class="cmd-item-main"><span class="cmd-item-title">' + escapeHtml(a.title) + '</span><span class="cmd-item-sub">' + escapeHtml(a.sub) + '</span></div><span class="cmd-item-cat mono">' + escapeHtml(a.category) + "</span></button>")
     .join("") || '<p class="cmd-empty" role="status">No matching actions</p>';
-  qs("cmd-list").querySelectorAll(".cmd-item").forEach((b) => b.addEventListener("click", () => executeCmd(Number(b.dataset.cmdIdx))));
+  qs("cmd-list").querySelectorAll(".cmd-item").forEach((button, idx) => {
+    button.addEventListener("focus", () => selectCmd(idx));
+    button.addEventListener("click", event => {
+      // Native Space clicks arrive on keyup, potentially after another scroll.
+      if (!event.detail && !commandVisible(button)) selectCmd(idx);
+      else executeCmd(idx);
+    });
+  });
+  selectCmd(cmdState.selectedIdx);
+}
+
+function selectCmd(idx) {
+  const buttons = qs("cmd-list").querySelectorAll(".cmd-item");
+  const selected = buttons[idx];
+  cmdState.selectedIdx = idx;
+  buttons.forEach(button => button.classList.toggle("selected", button === selected));
+  qs("cmd-selection").textContent = selected
+    ? cmdState.filtered[idx].title + ", " + (idx + 1) + " of " + buttons.length : "";
+  selected?.scrollIntoView({ block: "nearest" });
 }
 
 function openCmdPalette() {
   cmdState.deviceId = null;
-  setDeviceMenuHeader(null);
-  cmdState.open = true;
-  cmdState.selectedIdx = 0;
-  qs("cmd-filter-input").value = "";
-  renderCmdList();
-  qs("cmd-modal").classList.remove("hidden");
-  focusCmdInput();
+  showCmdPalette(null);
 }
 
 function closeCmdPalette() {
-  cmdState.open = false;
+  const modal = qs("cmd-modal");
+  if (modal.open) modal.close();
   cmdState.filtered = [];
   cmdState.deviceId = null;
   qs("cmd-list").innerHTML = "";
   setDeviceMenuHeader(null);
-  qs("cmd-modal").classList.add("hidden");
+}
+
+function handleCmdKey(e) {
+  if (e.isComposing) return;
+  const input = qs("cmd-filter-input");
+  const buttons = qs("cmd-list").querySelectorAll(".cmd-item");
+  if (e.key === "Tab") {
+    // Wrap at both edges, including when filtering leaves no actions.
+    const last = buttons[buttons.length - 1] || qs("cmd-close-btn");
+    if ((e.shiftKey && e.target === input) || (!e.shiftKey && e.target === last)) {
+      e.preventDefault();
+      (e.shiftKey ? last : input).focus();
+    }
+  } else if ((e.key === "Enter" && e.target === input) ||
+      (["Enter", " "].includes(e.key) && e.target.matches(".cmd-item"))) {
+    const idx = cmdState.selectedIdx;
+    const selected = buttons[idx];
+    if (e.repeat || !selected || (e.target !== input && e.target !== selected)) {
+      e.preventDefault();
+      return;
+    }
+    if (!commandVisible(selected)) {
+      e.preventDefault();
+      selectCmd(idx); // Reveal a manually scrolled-away action before accepting it.
+    } else if (e.target === input) {
+      e.preventDefault();
+      // Wake must be deliberately activated on its own button.
+      if (cmdState.filtered[idx].category === "WoL") selected.focus();
+      else executeCmd(idx);
+    }
+  } else if (buttons.length && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+    e.preventDefault();
+    const delta = e.key === "ArrowDown" ? 1 : -1;
+    const idx = (cmdState.selectedIdx + delta + buttons.length) % buttons.length;
+    if (e.target === input) selectCmd(idx);
+    else buttons[idx].focus();
+  }
+}
+
+function commandVisible(button) {
+  const row = button.getBoundingClientRect();
+  const list = qs("cmd-list").getBoundingClientRect();
+  if (typeof button.checkVisibility === "function") {
+    if (!button.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;
+  } else {
+    // Older WebKit has no checkVisibility. Never accept an invisible command.
+    for (let el = button; el; el = el.parentElement) {
+      const style = getComputedStyle(el);
+      if (style.visibility !== "visible" || style.opacity === "0" || style.contentVisibility === "hidden") return false;
+    }
+  }
+  return row.width > 0 && row.height > 0 && row.top >= Math.max(list.top, 0) - 1 &&
+    row.bottom <= Math.min(list.bottom, innerHeight) + 1;
 }
 
 function executeCmd(idx) {
@@ -2442,8 +2808,13 @@ async function init() {
       if (t) t.focus();
     }
   });
-  closeCmdPalette();
-  window.addEventListener("pageshow", () => { if (!cmdState.open) closeCmdPalette(); });
+  qs("cmd-modal").addEventListener("keydown", handleCmdKey);
+  qs("cmd-modal").addEventListener("cancel", () => {
+    cmdState.filtered = [];
+    cmdState.deviceId = null;
+    qs("cmd-list").innerHTML = "";
+    setDeviceMenuHeader(null);
+  });
   let constResizeTimer = null;
   window.addEventListener("resize", () => {
     clearTimeout(constResizeTimer);
@@ -2453,20 +2824,16 @@ async function init() {
   });
   qs("cmd-close-btn").addEventListener("click", closeCmdPalette);
   qs("cmd-modal").addEventListener("click", (e) => { if (e.target === qs("cmd-modal")) closeCmdPalette(); });
+  qs("cmd-filter-input").addEventListener("focus", () => selectCmd(cmdState.selectedIdx));
   qs("cmd-filter-input").addEventListener("input", () => { cmdState.selectedIdx = 0; renderCmdList(); });
   document.addEventListener("keydown", (e) => {
     if (qs("clipboard-editor")?.open) return;
     if (document.querySelector(".qr-sheet[open]")) return;
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
-      cmdState.open && !cmdState.deviceId ? closeCmdPalette() : openCmdPalette();
+      qs("cmd-modal").open && !cmdState.deviceId ? closeCmdPalette() : openCmdPalette();
       return;
     }
-    if (!cmdState.open) return;
-    if (e.key === "Escape") { e.preventDefault(); closeCmdPalette(); }
-    else if (e.key === "ArrowDown" && cmdState.filtered.length) { e.preventDefault(); cmdState.selectedIdx = (cmdState.selectedIdx + 1) % cmdState.filtered.length; renderCmdList(); }
-    else if (e.key === "ArrowUp" && cmdState.filtered.length) { e.preventDefault(); cmdState.selectedIdx = (cmdState.selectedIdx - 1 + cmdState.filtered.length) % cmdState.filtered.length; renderCmdList(); }
-    else if (e.key === "Enter") { e.preventDefault(); executeCmd(cmdState.selectedIdx); }
   });
 
   // Terminal & Modifier Bar
@@ -2539,13 +2906,17 @@ async function init() {
   qs("nodehq-upload-btn").addEventListener("click", async (event) => {
     const button = event.currentTarget;
     button.disabled = true;
+    const feedback = beginFeedback();
     try { await handleNodeHQUpload(); }
     catch (error) {
       qs("upload-status-badge").textContent = "Failed";
       qs("upload-feedback").textContent = error.message || "Upload interrupted";
-    } finally { button.disabled = false; }
+    } finally {
+      button.disabled = false;
+      feedback.show(qs("upload-feedback").textContent);
+    }
   });
-  syncClipboardVisibility = initClipboard({ state, apiFetch, apiUrl, showDeckToast });
+  syncClipboardVisibility = initClipboard({ state, apiFetch, apiUrl, showDeckToast, beginFeedback });
   syncTransfersMode = initTransfers({ state, apiUrl, onDelivered: () => fetchFiles(state.currentPath) });
   syncTransfersMode();
 
@@ -2576,6 +2947,26 @@ async function init() {
   setInterval(() => {
     if (state.screenEnabled && state.screenAuto && state.activeTab === "screen") refreshScreenFrame();
   }, 3000);
+  const deck = document.querySelector(".deck-body");
+  const output = qs("term-output");
+  output.addEventListener("scroll", rememberTranscript);
+  const regions = [deck, qs("term-cwd"), output, qs("term-active-label"), qs("connection-message")];
+  const updateTabStops = () => {
+    for (const region of regions) {
+      if (getComputedStyle(region).overflowY === "auto" && region.scrollHeight > region.clientHeight) {
+        region.tabIndex = 0;
+      } else region.removeAttribute("tabindex");
+    }
+  };
+  const sizes = new ResizeObserver(() => {
+    rememberTranscript();
+    restoreTranscript();
+    updateTabStops();
+  });
+  sizes.observe(deck.querySelector("main"));
+  regions.forEach(region => sizes.observe(region));
+  // Appending a line can create overflow without resizing the transcript.
+  new MutationObserver(updateTabStops).observe(output, { childList: true });
   document.body.classList.add("dashboard-ready");
   switchTab("connections");
   if (history.state?.tab && qs("panel-" + history.state.tab)) switchTab(history.state.tab);
