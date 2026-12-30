@@ -134,7 +134,9 @@ def test_opt_in_warning_and_bad_port(capsys):
 
 
 @pytest.mark.parametrize("prefix", [[], ["serve"], ["pair"]])
-def test_examples_and_errors(prefix, capsys, token):
+def test_examples_and_errors(prefix, capsys):
+    # A random positional value can start with -h and request help.
+    token = "synthetic-private-argument"
     with pytest.raises(SystemExit) as result:
         cli.main([*prefix, "--help"])
     assert result.value.code == 0 and "Examples" in capsys.readouterr().out
@@ -142,6 +144,15 @@ def test_examples_and_errors(prefix, capsys, token):
         cli.main([*prefix, "--unknown", token])
     error = capsys.readouterr().err
     assert "Example" in error and token not in error
+
+
+def test_unknown_argument_with_help_prefix_is_redacted(capsys):
+    value = "-h" + "x" * 41
+    with pytest.raises(SystemExit) as result:
+        cli.main(["serve", f"--unknown={value}"])
+    output = capsys.readouterr()
+    assert result.value.code == 2 and "Example" in output.err
+    assert value not in output.err + output.out
 
 
 def test_pair_private_idempotent_and_env_override(tmp_path, capsys, monkeypatch, token):
