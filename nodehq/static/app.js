@@ -1,4 +1,5 @@
 import { initClipboard } from "./clipboard.js";
+import { deviceTimesHTML, refreshDeviceTimes, syncDeviceClock } from "./device-times.js";
 import { liveDeviceSlug, showDeviceQR } from "./qr.js";
 import { initTransfers } from "./transfers.js";
 import { Sha256 } from "./sha256.js";
@@ -101,6 +102,7 @@ function apiUrl(path) {
 }
 
 function updateClocks() {
+  refreshDeviceTimes();
   const s = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
   if (qs("top-clock")) qs("top-clock").textContent = s;
 }
@@ -127,8 +129,8 @@ function syncDemoUI() {
 function chartPalette() {
   if (document.body.classList.contains("theme-glacier")) {
     return {
-      line: "#0066D6",
-      fill: "#007AFF",
+      line: "var(--chart-line)",
+      fill: "var(--chart-fill)",
       dotStroke: "#ffffff",
       grid: "rgba(11,27,51,0.12)",
       axis: "#334155",
@@ -187,7 +189,7 @@ function cycleTheme() {
   state.themeIdx = (state.themeIdx + 1) % state.themes.length;
   document.body.classList.add(state.themes[state.themeIdx]);
   if (state.lastLocalAI) {
-    renderMintSpark(qs("side-spark-gen"), state.lastLocalAI.history || []);
+    renderSparkline(qs("side-spark-gen"), state.lastLocalAI.history || []);
     const perf = state.lastLocalAI.performance || {};
     renderHistoryChart(state.lastLocalAI.history || [], perf.baseline_tps);
   }
@@ -313,6 +315,7 @@ function libraryCard(d, starred) {
     '<div class="hw-card-bottom">' +
     '<h2 class="hw-name">' + escapeHtml(d.name) + "</h2>" +
     '<div class="hw-spec">' + escapeHtml(d.role || d.os) + "</div>" +
+    deviceTimesHTML(d) +
     '<div class="hw-footer"><span>' + escapeHtml(d.footer || d.ip) + "</span>" + wakeBtn + "</div>" +
     "</div>" +
     '<div class="card-sparklines"></div>' +
@@ -349,6 +352,7 @@ function liveCard(d, starred) {
     '<div><h2 class="hw-name">' + escapeHtml(d.name) + "</h2>" +
     '<div class="hw-spec">' + escapeHtml(d.role || d.os) + "</div></div>" +
     "</div>" +
+    deviceTimesHTML(d) +
     (d.helper
       ? '<div class="hw-metrics helper-baseline" aria-hidden="true">' + baseline + '</div>' +
         '<div class="hw-metrics helper-panel">' + helperStats(d.helper) + network + (d.latency_ms == null ? "" : ping) + '</div>'
@@ -366,7 +370,7 @@ function compactRow(d, starred) {
     '<article class="glass-card hw-row" data-device-id="' + escapeHtml(d.id) + '">' +
     '<span class="status-dot ' + dotCls + '"></span>' +
     '<strong class="hw-name">' + escapeHtml(d.name) + "</strong>" +
-    '<span class="hw-spec">' + escapeHtml(d.role || d.os) + "</span>" +
+    '<span class="hw-spec">' + escapeHtml(d.role || d.os) + deviceTimesHTML(d) + "</span>" +
     '<span class="hw-row-metric mono">' + escapeHtml(m.ping) + "</span>" +
     '<span class="hw-top-actions">' + qrButton(d) + starButton(d, starred) + "</span>" +
     actionButtons(d) +
@@ -554,6 +558,17 @@ function renderFleet(data, started) {
       renderFleet(lastFleet);
     });
   }
+  if (cmdState.open) {
+    const device = findFleetDevice(cmdState.deviceId);
+    if (cmdState.deviceId && !device) return closeCmdPalette();
+    if (device) setDeviceMenuHeader(device);
+    renderCmdList({ preserveSelection: true });
+  }
+}
+
+function pollLiveFleet() {
+  if (!fleetRequest && state.demo === false && !state.readOnly && !document.hidden &&
+      state.activeTab === "connections" && !document.querySelector(".qr-sheet[open]")) fetchFleet();
 }
 
 let fleetRequest;
@@ -618,6 +633,7 @@ async function loadFleet(request) {
     if (fleet.helpers_pending || fleet.discovery_pending) retryFleet();
     else retryDelay = 0;
     setRequestError("/api/fleet", "");
+    syncDeviceClock(fleet.updated_at);
     renderFleet(fleet, started);
     return;
   }
@@ -684,7 +700,7 @@ function formatMetric(value, decimals = 1, unit = "") {
   return Number.isFinite(value) ? value.toFixed(decimals) + unit : "—";
 }
 
-function renderMintSpark(svgEl, points, width = 180, height = 28) {
+function renderSparkline(svgEl, points, width = 180, height = 28) {
   if (!svgEl) return;
   const vals = points.map(p => p.gen_tps ?? p).filter(Number.isFinite);
   if (vals.length < 2) { svgEl.replaceChildren(); return; }
@@ -748,10 +764,10 @@ function renderHistoryChart(history, baselineTps) {
   const lastX = toX(pts.length - 1).toFixed(1), lastY = toY(pts[pts.length - 1].gen_tps).toFixed(1);
 
   svg.innerHTML =
-    '<defs><linearGradient id="mintGrad" x1="0" y1="0" x2="0" y2="1">' +
+    '<defs><linearGradient id="historyGradient" x1="0" y1="0" x2="0" y2="1">' +
     '<stop offset="0%" stop-color="' + chartPalette().fill + '" stop-opacity="0.30"/><stop offset="100%" stop-color="' + chartPalette().fill + '" stop-opacity="0.01"/>' +
     "</linearGradient></defs>" + grid + baseLine +
-    '<polygon points="' + areaCoords + '" fill="url(#mintGrad)"/>' +
+    '<polygon points="' + areaCoords + '" fill="url(#historyGradient)"/>' +
     '<polyline fill="none" stroke="' + chartPalette().line + '" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" points="' + lineCoords.join(" ") + '"/>' +
     '<circle cx="' + lastX + '" cy="' + lastY + '" r="4.5" fill="' + chartPalette().line + '" stroke="' + chartPalette().dotStroke + '" stroke-width="2"/>';
 }
@@ -850,7 +866,7 @@ function renderLocalAI(data) {
     qs("side-saved-usd").textContent = tok.cloud_saved_usd_24h == null ? "—" : "$" + formatMetric(tok.cloud_saved_usd_24h, 2);
     qs("side-tokens-24h").textContent = tok.total_tokens_24h?.toLocaleString() ?? "—";
     qs("side-savings-badge").textContent = isDemo ? "DEMO" : "LIVE";
-    renderMintSpark(qs("side-spark-gen"), data.history || []);
+    renderSparkline(qs("side-spark-gen"), data.history || []);
   }
 
   populateModelSelects(data.models, data.reachable === false ? "" : model.name);
@@ -899,7 +915,7 @@ function renderLocalAI(data) {
       const pct = s.n_ctx > 0 ? Math.min(100, (s.tokens_used / s.n_ctx) * 100) : 0;
       return (
         '<div class="list-row"><div class="card-head-row"><strong class="mono">Slot ' + escapeHtml(s.id) +
-        '</strong><span class="glass-badge ' + (s.state === "generating" ? "badge-mint" : "") + '">' + escapeHtml(s.state) + "</span></div>" +
+        '</strong><span class="glass-badge ' + (s.state === "generating" ? "badge-active" : "") + '">' + escapeHtml(s.state) + "</span></div>" +
         '<div class="side-k">' + escapeHtml(s.task) + " · " + formatMetric(s.gen_tps, 1, " tok/s") + "</div>" +
         '<div class="thin-bar"><div class="thin-bar-fill" style="width:' + pct.toFixed(1) + '%"></div></div></div>'
       );
@@ -1567,7 +1583,7 @@ function renderServices(data) {
   if (qs("blender-project-title")) {
     qs("blender-project-title").textContent = b.project || "Blender Render";
     qs("blender-status-badge").textContent = (b.status || "—").toUpperCase();
-    qs("blender-status-badge").classList.toggle("badge-mint", b.status === "rendering");
+    qs("blender-status-badge").classList.toggle("badge-active", b.status === "rendering");
     qs("blender-frames").textContent = frames || "—";
     qs("blender-pct").textContent = frames ? Number(b.percent || 0).toFixed(1) + "%" : "—";
     qs("blender-eta").textContent = b.eta_human || "—";
@@ -1582,7 +1598,7 @@ function renderServices(data) {
           .join("");
         return (
           '<article class="glass-card"><div class="card-head-row"><h2 class="card-h2">' + escapeHtml(s.name) +
-          '</h2><span class="glass-badge ' + (["running", "rendering", "healthy"].includes(s.status) ? "badge-mint" : "") + '">' + escapeHtml(s.status) + "</span></div>" +
+          '</h2><span class="glass-badge ' + (["running", "rendering", "healthy"].includes(s.status) ? "badge-active" : "") + '">' + escapeHtml(s.status) + "</span></div>" +
           '<p class="side-k mono">' + escapeHtml(s.metric) + '</p><div class="chip-row">' + btns + "</div></article>"
         );
       })
@@ -1741,14 +1757,14 @@ function ensureTerminalWS() {
   ws.addEventListener("open", () => {
     if (state.ws !== ws) return;
     qs("term-ws-badge").textContent = "Connected";
-    qs("term-ws-badge").classList.add("badge-mint");
+    qs("term-ws-badge").classList.add("badge-active");
     for (const data of pendingTerminal) ws.send(data);
     pendingTerminal = [];
   });
   ws.addEventListener("close", (event) => {
     if (state.ws !== ws) return;
     qs("term-ws-badge").textContent = "Disconnected";
-    qs("term-ws-badge").classList.remove("badge-mint");
+    qs("term-ws-badge").classList.remove("badge-active");
     updateTerminalKeys(false);
     qs("term-active-label").textContent = event.reason || "Session disconnected";
     if (pendingTerminal.length) appendTermLines(["Connection closed before queued input could be sent."]);
@@ -2179,29 +2195,35 @@ function deviceTabs(d) {
   return kind === "lan" ? [] : ["files"];
 }
 
+function wakeAction(d) {
+  const target = d.wol_id || d.id;
+  return {
+    id: "wake:" + target,
+    title: "Wake " + d.name + " (Wake-on-LAN)",
+    sub: "Send allowlisted magic packet to " + d.name,
+    category: "WoL",
+    run: () => { switchTab("constellation"); triggerWoL(target); },
+  };
+}
+
 function getDeviceActions(d) {
   const items = [];
-  if (d.wol_eligible && !state.readOnly) {
-    items.push({
-      title: "Wake " + d.name + " (Wake-on-LAN)",
-      sub: "Send allowlisted magic packet to " + d.name,
-      category: "WoL",
-      run: () => { switchTab("constellation"); triggerWoL(d.wol_id || d.id); },
-    });
-  }
+  if (d.wol_eligible && !state.readOnly) items.push(wakeAction(d));
   items.push({
+    id: "map",
     title: "View on Tailnet Constellation",
     sub: "Open the map and focus " + d.name,
     category: "Map",
     run: () => focusConstellationNode(d.id),
   });
-  if (canCopySSH(d) && !matchMedia("(max-width: 640px)").matches) items.push({ title: "Copy SSH", sub: "Copy a command for this peer", category: "Copy", run: () => copySSH(d) });
+  if (canCopySSH(d) && !matchMedia("(max-width: 640px)").matches) items.push({ id: "copy-ssh", title: "Copy SSH", sub: "Copy a command for this peer", category: "Copy", run: () => copySSH(d) });
   deviceTabs(d).forEach((tab) => {
     const info = DEVICE_TAB_INFO[tab];
-    if (info) items.push({ title: info.title, sub: info.sub, category: "Open", run: () => switchTab(tab) });
+    if (info) items.push({ id: "open:" + tab, title: info.title, sub: info.sub, category: "Open", run: () => switchTab(tab) });
   });
   const addr = deviceAddress(d);
   items.push({
+    id: "copy-address",
     title: "Copy Address",
     sub: addr ? "Copy " + addr + " to the clipboard" : "No address available",
     category: "Copy",
@@ -2209,6 +2231,7 @@ function getDeviceActions(d) {
   });
   const starred = readStars().includes(d.id);
   items.push({
+    id: starred ? "unstar" : "star",
     title: (starred ? "Unstar " : "Star ") + d.name,
     sub: starred ? "Remove from starred devices" : "Pin to the top of Connections",
     category: "Star",
@@ -2233,6 +2256,7 @@ function setDeviceMenuHeader(d) {
   const status = d.status_label || d.status || "";
   const sub = [d.role || d.os, status].filter(Boolean).join(" · ");
   qs("cmd-device-name").textContent = d.name;
+  qs("cmd-device-times").innerHTML = deviceTimesHTML(d, true);
   qs("cmd-device-sub").innerHTML = '<span class="status-dot ' + dotClassFor(d.status) + '"></span><span>' + escapeHtml(sub) + "</span>";
   const addr = deviceAddress(d);
   const conn = d.status === "not_joined" ? "Not on Tailscale" : (d.status_label || d.status || "");
@@ -2309,15 +2333,19 @@ function getQuickActions() {
   return state.localAIHidden ? actions.filter((a) => !/Local AI/.test(a.title)) : actions;
 }
 
-function renderCmdList() {
+function renderCmdList({ preserveSelection = false } = {}) {
+  const selectedId = cmdState.filtered[cmdState.selectedIdx]?.id;
   const q = (qs("cmd-filter-input").value || "").trim().toLowerCase();
   const scoped = cmdState.deviceId ? findFleetDevice(cmdState.deviceId) : null;
   const all = scoped ? getDeviceActions(scoped) : getQuickActions();
   cmdState.filtered = q ? all.filter((a) => (a.title + " " + a.sub + " " + a.category).toLowerCase().includes(q)) : all;
-  if (cmdState.selectedIdx >= cmdState.filtered.length) cmdState.selectedIdx = Math.max(0, cmdState.filtered.length - 1);
-  qs("cmd-list").innerHTML = cmdState.filtered
+  // A removed action leaves no selection. Enter must stay inert until the user selects again.
+  if (preserveSelection) cmdState.selectedIdx = cmdState.filtered.findIndex(a => a.id === selectedId);
+  const html = cmdState.filtered
     .map((a, idx) => '<button type="button" class="cmd-item ' + (idx === cmdState.selectedIdx ? "selected" : "") + '" data-cmd-idx="' + idx + '"><div class="cmd-item-main"><span class="cmd-item-title">' + escapeHtml(a.title) + '</span><span class="cmd-item-sub">' + escapeHtml(a.sub) + '</span></div><span class="cmd-item-cat mono">' + escapeHtml(a.category) + "</span></button>")
     .join("") || '<p class="cmd-empty" role="status">No matching actions</p>';
+  if (qs("cmd-list").innerHTML === html) return;
+  qs("cmd-list").innerHTML = html;
   qs("cmd-list").querySelectorAll(".cmd-item").forEach((b) => b.addEventListener("click", () => executeCmd(Number(b.dataset.cmdIdx))));
 }
 
@@ -2402,6 +2430,8 @@ async function init() {
   syncDemoUI();
   updateClocks();
   setInterval(updateClocks, 15000);
+  setInterval(pollLiveFleet, 30000);
+  document.addEventListener("visibilitychange", pollLiveFleet);
 
   document.querySelectorAll("[data-tab]").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
   qs("fleet-grid").addEventListener("click", openDeviceQR);
@@ -2474,7 +2504,7 @@ async function init() {
     if (!cmdState.open) return;
     if (e.key === "Escape") { e.preventDefault(); closeCmdPalette(); }
     else if (e.key === "ArrowDown" && cmdState.filtered.length) { e.preventDefault(); cmdState.selectedIdx = (cmdState.selectedIdx + 1) % cmdState.filtered.length; renderCmdList(); }
-    else if (e.key === "ArrowUp" && cmdState.filtered.length) { e.preventDefault(); cmdState.selectedIdx = (cmdState.selectedIdx - 1 + cmdState.filtered.length) % cmdState.filtered.length; renderCmdList(); }
+    else if (e.key === "ArrowUp" && cmdState.filtered.length) { e.preventDefault(); cmdState.selectedIdx = (Math.max(0, cmdState.selectedIdx) - 1 + cmdState.filtered.length) % cmdState.filtered.length; renderCmdList(); }
     else if (e.key === "Enter") { e.preventDefault(); executeCmd(cmdState.selectedIdx); }
   });
 

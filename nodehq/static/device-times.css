@@ -1,0 +1,53 @@
+.device-last-seen, .device-offline, .device-key-warning, .device-key-schedule, .device-time-absolute {
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  margin-top: 4px;
+  font: 600 13px/1.35 var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: normal;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  color: var(--text-soft);
+}
+
+.theme-glacier :is(.device-last-seen, .device-offline) {
+  color: #104a85;
+}
+
+.device-key-warning {
+  border-radius: 9px;
+  padding: 3px 7px;
+  color: #00499e;
+  background: #edf7ff;
+  border: 1px solid #a0c9ee;
+}
+
+.device-time-absolute {
+  margin-top: 2px;
+  font-weight: 400;
+}
+
+.cmd-device-head .device-key-warning {
+  margin-top: 8px;
+  padding: 6px 10px;
+}
+
+@media (min-width: 641px) {
+  .hw-card .device-offline { display: none; }
+}
+
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  body #fleet-grid .glass-card, body #cmd-sheet {
+    background: var(--sheet-bg);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  .device-last-seen, .device-offline, .device-key-warning {
+    background: white;
+    color: #0f284b;
+    border-radius: 6px;
+    padding: 3px 7px;
+  }
+  .device-key-warning { border-color: currentColor; }
+}

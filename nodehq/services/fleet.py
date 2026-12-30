@@ -5,12 +5,14 @@ import math
 import os
 import re
 import time
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from nodehq.devices import DeviceSnapshot, device_inventory, load_wol_allowlist, local_devices as _local_config
 from nodehq.helper.updates import tailscale_info
 from nodehq.services.metrics_history import demo_usage, valid_id
-from nodehq.services.tailscale import read_status
+from nodehq.services.tailscale import read_fleet_status as read_status
+from nodehq.services.device_times import device_times, tailscale_time, warning_days
 from nodehq.services.telemetry import demo_hardware
 from nodehq.services.windows_telemetry import get_windows_telemetry
 
@@ -172,7 +174,7 @@ def _apply_live_wol(devices: list[dict[str, Any]], allowlist: tuple[tuple[str, s
         d["wol_id"] = match
 
 
-def _lan_placeholder(lan: dict[str, Any], demo: bool = False) -> dict[str, Any]:
+def _lan_placeholder(lan: dict[str, Any], now: datetime, demo: bool = False) -> dict[str, Any]:
     return {
         "id": lan["id"],
         "history_available": valid_id(lan["id"]),
@@ -183,6 +185,7 @@ def _lan_placeholder(lan: dict[str, Any], demo: bool = False) -> dict[str, Any]:
         "os": lan["os"],
         "status": "not_joined",
         "status_label": "Not joined",
+        **device_times(now),
         "footer": "Ready to link on Tailscale",
         "image": _icon_path(lan["icon"]),
         "latency_ms": None,
@@ -215,6 +218,7 @@ DEMO_LAN_DEVICE = {
 
 def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") -> dict[str, Any]:
     t = now if now is not None else time.time()
+    snapshot = datetime.fromtimestamp(t, UTC)
     wave = math.sin(t / 7.0)
     wave2 = math.cos(t / 11.0)
     win_tel = get_windows_telemetry(demo=True)
@@ -230,12 +234,12 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
         "mode": "demo",
         "hardware": hardware,
         "tailnet": "example.tailnet.ts.net",
-        "updated_at": round(t, 2),
+        "updated_at": snapshot.timestamp(),
         "summary": {
             "total": 6,
-            "online": 4,
+            "online": 3,
             "idle": 1,
-            "offline": 0,
+            "offline": 1,
             "not_joined": 1,
         },
         "devices": [
@@ -248,6 +252,7 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
                 "os": "macOS (arm64)",
                 "status": "online",
                 "status_label": "This Host",
+                **device_times(snapshot),
                 "footer": f"100.64.10.10 · This host · Local AI {gen_tps} tok/s",
                 "image": "/static/devices/mini-pc.png",
                 "latency_ms": round(1.2 + 0.3 * abs(wave), 1),
@@ -269,6 +274,7 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
                 "os": win_tel["os_version"] or "Windows 11 Pro",
                 "status": win_tel["status"],
                 "status_label": "Direct",
+                **device_times(snapshot, expiry=snapshot + timedelta(days=4)),
                 "footer": f"100.64.10.13 · Direct · {ram_free} GB RAM free",
                 "image": "/static/devices/mini-pc.png",
                 "latency_ms": round(2.6 + 0.5 * abs(wave2), 1),
@@ -300,11 +306,12 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
                 "ip": "100.64.10.14",
                 "role": "Tailnet Peer",
                 "os": "iOS",
-                "status": "online",
-                "status_label": "Direct",
-                "footer": f"100.64.10.14 · Direct · {round(18.2 + 2.4 * abs(wave), 1)} ms",
+                "status": "offline",
+                "status_label": "Offline",
+                **device_times(snapshot, seen=snapshot - timedelta(minutes=14)),
+                "footer": "100.64.10.14",
                 "image": "/static/devices/iphone.png",
-                "latency_ms": round(18.2 + 2.4 * abs(wave), 1),
+                "latency_ms": None,
                 "cpu_pct": None,
                 "ram_used_gb": None,
                 "ram_total_gb": None,
@@ -323,6 +330,7 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
                 "os": "iPadOS (arm64)",
                 "status": "idle",
                 "status_label": "Local",
+                **device_times(snapshot),
                 "footer": "Low-Power 60fps UI",
                 "image": "/static/devices/ipad.png",
                 "latency_ms": round(24.5 + 1.8 * abs(wave2), 1),
@@ -345,6 +353,7 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
                 "os": "Linux (x86_64)",
                 "status": "online",
                 "status_label": "Direct",
+                **device_times(snapshot),
                 "footer": "Build server · Ready",
                 "image": "/static/devices/mini-pc.png",
                 "latency_ms": round(14.1 + 1.2 * abs(wave), 1),
@@ -358,7 +367,7 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
                 "wol_eligible": False,
                 "tier_demo": "other",
             },
-            _lan_placeholder(DEMO_LAN_DEVICE, demo=True),
+            _lan_placeholder(DEMO_LAN_DEVICE, snapshot, demo=True),
         ],
     }
 
@@ -399,11 +408,13 @@ def parse_tailscale_status(
     return _parse_status(raw_json, device_inventory(), now, wol_allowlist)
 
 
-def _parse_status(raw_json: dict[str, Any], snapshot: DeviceSnapshot | None, now: float | None,
+def _parse_status(raw_json: dict[str, Any], inventory: DeviceSnapshot | None, now: float | None,
                   wol_allowlist: tuple[tuple[str, str], ...] | None) -> dict[str, Any]:
     t = now if now is not None else time.time()
+    snapshot = datetime.fromtimestamp(t, UTC)
+    warn_days = warning_days()
     devices: list[dict[str, Any]] = []
-    config = snapshot.config if snapshot else {}
+    config = inventory.config if inventory else {}
     aliases = _aliases(config)
     icons = _icons(config)
     lan_devices = _lan_devices(config)
@@ -416,8 +427,8 @@ def _parse_status(raw_json: dict[str, Any], snapshot: DeviceSnapshot | None, now
         host = node.get("HostName") or dns_name.split(".")[0] or "unknown"
         os_name = node.get("OS") or "unknown"
         online = bool(node.get("Online", is_self))
-        active = bool(node.get("Active", online))
-        status = "online" if online else ("idle" if active else "offline")
+        # Active describes recent traffic, even for a peer that went offline.
+        status = "online" if online else "offline"
         transport, relay = peer_transport(node)
 
         hostnames = {str(host).lower(), dns_name.lower(), dns_name.split(".")[0].lower()}
@@ -428,7 +439,7 @@ def _parse_status(raw_json: dict[str, Any], snapshot: DeviceSnapshot | None, now
         keys = host, dns_name, dns_name.split(".")[0]
         display_name = _lookup(aliases, *keys) or (lan["name"] if lan else _default_peer_name(host, os_name, dns_name))
         role = lan["subtitle"] if lan else ("Local Tailscale Host" if is_self else "Tailnet Peer")
-        status_label = "This host" if is_self else status.title()
+        status_label = "This host" if is_self and status != "offline" else status.title()
         if not is_self and online and transport != "UNKNOWN":
             status_label = f"DERP {relay}" if relay else "Direct"
         actions = ["local-ai", "terminal", "files", "screen"] if is_self else ["copy-ssh"]
@@ -445,6 +456,11 @@ def _parse_status(raw_json: dict[str, Any], snapshot: DeviceSnapshot | None, now
             "tailscale": tailscale_info(node, raw_json if is_self else None),
             "status": status,
             "status_label": status_label,
+            **device_times(
+                snapshot, expiry=tailscale_time(node.get("KeyExpiry")),
+                expired=node.get("Expired") is True,
+                seen=tailscale_time(node.get("LastSeen")), warn_days=warn_days,
+            ),
             "footer": f"{ip} · {status_label}",
             "image": image,
             "latency_ms": None,
@@ -481,7 +497,7 @@ def _parse_status(raw_json: dict[str, Any], snapshot: DeviceSnapshot | None, now
 
     for lan in lan_devices:
         if lan["id"] not in linked_lan:
-            devices.append(_lan_placeholder(lan, demo=False))
+            devices.append(_lan_placeholder(lan, snapshot))
 
     _apply_live_wol(devices, wol_allowlist, config)
     assign_tiers(devices, primary=_primary_markers(config))
@@ -497,10 +513,10 @@ def _parse_status(raw_json: dict[str, Any], snapshot: DeviceSnapshot | None, now
 
     return {
         "mode": "live",
-        **({"helpers_pending": True} if snapshot is None else {}),
+        **({"helpers_pending": True} if inventory is None else {}),
         "tailnet": magic_suffix or "local-tailnet",
         "notice": "" if peers else "No peers found. Check that your other devices have joined this tailnet.",
-        "updated_at": round(t, 2),
+        "updated_at": snapshot.timestamp(),
         "summary": summary,
         "devices": devices,
     }
@@ -518,11 +534,16 @@ def get_fleet_status(
     status = read_status()
     snapshot = device_inventory()
     if status is not None:
-        return _parse_status(status, snapshot, None, wol_allowlist), snapshot
+        data = _parse_status(status, snapshot, None, wol_allowlist)
+        if status.get("BackendState") == "NeedsLogin":
+            data.update(tailnet="unavailable", fleet_unavailable=True,
+                        notice="This host’s key expired. Sign in to Tailscale on the host to reconnect.")
+        return data, snapshot
 
     # Live mode never falls back to simulated demo devices.
     config = snapshot.config if snapshot else {}
-    devices = [_lan_placeholder(lan) for lan in _lan_devices(config)]
+    now = datetime.now(UTC)
+    devices = [_lan_placeholder(lan, now) for lan in _lan_devices(config)]
     _apply_live_wol(devices, wol_allowlist, config)
     return {
         "mode": "live",

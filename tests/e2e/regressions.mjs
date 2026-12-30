@@ -364,6 +364,26 @@ export async function verifyReadOnly(browser, url) {
     assert.deepEqual(badResponses, [], `HTTP error responses in read-only demo (${label}): ${badResponses.join("; ")}`);
     await context.close();
   }
+  const page = await browser.newPage();
+  await page.clock.install();
+  await page.goto(url);
+  await visibleText(page, "#mode-label", "Read-only demo");
+  const badge = page.locator("#fleet-grid .device-key-warning");
+  await badge.click();
+  await page.clock.fastForward(3 * 3600000);
+  assert.equal(await page.textContent("#fleet-grid .device-last-seen"), "Last seen 3h ago");
+  await page.clock.fastForward(4 * 86400000);
+  assert.equal(await page.textContent("#fleet-grid .device-last-seen"), "Last seen 4d ago");
+  assert.equal(await badge.textContent(), "Key expired");
+  assert.equal(await page.textContent("#cmd-device-times .device-key-warning"), "Key expired — re-authenticate on device");
+  await page.click("#cmd-close-btn");
+  await page.click("#tab-btn-files");
+  for (const id of ["quick-upload-btn", "nodehq-upload-btn", "clipboard-push-btn", "clipboard-pull-btn",
+    "run-speedtest-btn", "side-speedtest-btn", "wol-device-btn", "clipboard-paste", "transfer-pick-btn"]) {
+    assert.ok(await page.isDisabled("#" + id), id);
+    assert.match(await page.getAttribute("#" + id, "title") || "", /read-only demo/i, id);
+  }
+  await page.close();
   console.log("Hosted read-only controls and clean demo tabs passed.");
 }
 
@@ -495,10 +515,212 @@ async function verifyPreview(page, completed) {
   completed.add(verifyPreview);
 }
 
+async function verifyLiveKeyWindow(browser, url, days, screenshot, checkWidth) {
+  const mobile = days === 0;
+  const page = await browser.newPage({
+    viewport: mobile ? {width: 390, height: 844} : {width: 1440, height: 900},
+    hasTouch: mobile, isMobile: mobile, timezoneId: "America/Denver",
+    extraHTTPHeaders: {"Tailscale-User-Login": "operator@example.test"},
+  });
+  const start = Date.parse("2026-06-01T12:00:00Z");
+  const iso = seconds => new Date(start + seconds * 1000).toISOString();
+  // The browser is three minutes fast. Only the server can decide when
+  // the warning window opens, and its clock advances between snapshots.
+  await page.clock.install({time: new Date(start + 180000)});
+  let elapsed = 0;
+  await page.route("**/api/fleet?demo=0", route => route.fulfill({json: {
+    mode: "live", updated_at: start / 1000 + elapsed,
+    devices: [
+      {id: "lab", name: "Lab", status: elapsed >= 60 ? "online" : "offline",
+        last_seen: iso(-890), key_expiry: iso(elapsed >= 60 ? 90 * 86400 : 30 + days * 86400),
+        key_expiry_warning: elapsed === 30, key_expired: days === 0 && elapsed === 30},
+      {id: "soon", name: "Soon", status: "online", key_expiry: iso(120), key_expiry_warning: days > 0},
+      {id: "expired", name: "Expired", status: "online", key_expiry: null,
+        key_expired: true, key_expiry_warning: true},
+    ],
+  }}));
+  await page.goto(url);
+  const lab = '[data-device-id="lab"]';
+  await visibleText(page, lab + " .device-last-seen", "Last seen 14m ago");
+  if (days > 0) {
+    assert.equal(await page.textContent('[data-device-id="soon"] .device-key-warning'), "Key expires in under an hour");
+  }
+  const warning = lab + " .device-key-warning";
+  const detail = "#cmd-device-times .device-key-warning";
+  assert.equal(await page.locator(warning).count(), 0);
+  if (mobile) await page.tap(lab + " .hw-name");
+  else await page.locator(lab + " [data-menu-device]").press("Enter");
+  await page.waitForSelector("#cmd-device-times .device-key-schedule");
+  assert.equal(await page.locator(detail).count(), 0);
+  await page.fill("#cmd-filter-input", "copy");
+  await page.clock.fastForward(15000);
+  assert.equal(await page.textContent("#cmd-device-times .device-last-seen"), "Last seen 15m ago");
+  elapsed = 30;
+  await page.clock.fastForward(15000);
+  const expected = days ? "Key expires in 7 days" : "Key expired";
+  await visibleText(page, warning, expected);
+  await visibleText(page, detail, days ? expected : "Key expired — re-authenticate on device");
+  assert.equal(await page.inputValue("#cmd-filter-input"), "copy");
+  assert.equal(await page.locator("#cmd-device-times .device-time-absolute").count(), 2);
+  await checkWidth(page, "key warning window " + days);
+  await screenshot(page, "live-key-window-" + days + ".png");
+  // The peer comes back online with a renewed key while details are open.
+  elapsed = 60;
+  await page.clock.fastForward(30000);
+  await page.waitForSelector("#cmd-device-times .device-key-schedule");
+  assert.equal(await page.locator(warning).count(), 0);
+  assert.equal(await page.locator(detail).count(), 0);
+  assert.equal(await page.locator(".device-last-seen").count(), 0);
+  await page.click("#cmd-close-btn");
+  await page.click('[data-device-id="expired"] .device-key-warning');
+  await page.clock.fastForward(15000);
+  assert.equal(await page.textContent(detail), "Key expired — re-authenticate on device");
+  assert.equal(await page.locator("#cmd-device-times .device-time-absolute").count(), 0);
+  if (!mobile) {
+    await page.click("#cmd-close-btn");
+    const qr = page.locator(lab + " .hw-qr");
+    await qr.press("Enter");
+    await page.waitForSelector(".qr-sheet[open]");
+    await page.clock.fastForward(30000);
+    await page.keyboard.press("Escape");
+    await page.waitForSelector(".qr-sheet", {state: "hidden"});
+    assert.ok(await qr.evaluate(el => document.activeElement === el));
+  }
+  await page.close();
+}
+
+async function verifyFleetRefresh(browser, url) {
+  const page = await browser.newPage({
+    viewport: {width: 1440, height: 900},
+    extraHTTPHeaders: {"Tailscale-User-Login": "operator@example.test"},
+  });
+  await page.clock.install();
+  const fleet = "**/api/fleet?demo=0";
+  const device = {id: "lab", name: "Lab", status: "online", ip: "192.0.2.1"};
+  let snapshots = 0;
+  await page.route(fleet, route => route.fulfill({json: {
+    mode: "live", updated_at: 1780315200 + snapshots,
+    devices: [{...device, name: "Lab " + ++snapshots}],
+  }}));
+  let wakes = 0;
+  await page.route("**/api/fleet/wol?*", route => {
+    wakes++;
+    return route.fulfill({json: {ok: true}});
+  });
+  await page.goto(url);
+  await visibleText(page, ".hw-name", "Lab 1");
+  const poll = async () => {
+    const next = snapshots + 1;
+    await page.clock.fastForward(30000);
+    await visibleText(page, ".hw-name", "Lab " + next);
+  };
+
+  // A new wake action takes the old first slot. Keep the map selected.
+  await page.locator('[data-menu-device="lab"]').press("Enter");
+  const selected = page.locator("#cmd-list .selected .cmd-item-title");
+  assert.equal(await selected.textContent(), "View on Tailnet Constellation");
+  device.wol_eligible = true;
+  device.wol_id = "desk";
+  await poll();
+  assert.match(await page.locator("#cmd-list .cmd-item-title").first().textContent(), /^Wake Lab/);
+  assert.equal(await selected.textContent(), "View on Tailnet Constellation");
+  await page.keyboard.press("ArrowDown");
+  assert.equal(await selected.textContent(), "Copy SSH");
+  delete device.ip;
+  await poll();
+  assert.equal(await selected.count(), 0);
+  await page.keyboard.press("Enter");
+  assert.ok(await page.isVisible("#cmd-modal"));
+  await page.keyboard.press("ArrowDown");
+  assert.match(await selected.textContent(), /^Wake Lab/);
+  device.wol_id = "other";
+  await poll();
+  assert.equal(await selected.count(), 0);
+  await page.keyboard.press("Enter");
+  assert.ok(await page.isVisible("#cmd-modal"));
+  assert.equal(wakes, 0);
+  await page.keyboard.press("Escape");
+
+  // Quick Actions must also drop a revoked wake target, even with a filter active.
+  await page.click("#cmd-open-btn");
+  await page.fill("#cmd-filter-input", "wake");
+  assert.match(await selected.textContent(), /^Wake Lab/);
+  device.wol_eligible = false;
+  await poll();
+  assert.equal(await page.locator("#cmd-list .cmd-item").count(), 0);
+  device.wol_eligible = true;
+  await poll();
+  assert.equal(await selected.count(), 0);
+  await page.keyboard.press("Enter");
+  assert.ok(await page.isVisible("#cmd-modal"));
+  assert.equal(wakes, 0);
+  await page.keyboard.press("Escape");
+
+  // Only an abort can settle the next fleet request.
+  const stallNextFleet = () => page.evaluate(() => {
+    const original = window.fetch;
+    window.fetch = (url, options) => {
+      if (!String(url).startsWith("/api/fleet?")) return original(url, options);
+      window.fetch = original;
+      return new Promise((resolve, reject) => {
+        options?.signal?.addEventListener("abort", () => reject(options.signal.reason), {once: true});
+      });
+    };
+  });
+  await stallNextFleet();
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await page.clock.fastForward(11000);
+  await visibleText(page, "#connection-error", "Connection failed");
+  const next = snapshots + 1;
+  await page.click("#refresh-btn");
+  await visibleText(page, ".hw-name", "Lab " + next);
+  assert.ok(await page.isHidden("#connection-error"));
+  await poll();
+
+  // Fail an already pending poll while the native dialog owns focus.
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  await page.route(fleet, async route => {
+    await pending;
+    await route.fulfill({status: 503, json: {detail: "Fleet offline"}});
+  }, {times: 1});
+  const started = page.waitForRequest(fleet);
+  await page.clock.fastForward(30000);
+  await started;
+  const trigger = await page.locator(".hw-qr").elementHandle();
+  try {
+    await trigger.press("Enter");
+    await page.waitForSelector(".qr-sheet[open]");
+  } finally { release(); }
+  await visibleText(page, "#connection-error", "Fleet offline");
+  await page.keyboard.press("Escape");
+  await page.waitForSelector(".qr-sheet", {state: "hidden"});
+  assert.ok(await trigger.evaluate(el => el.isConnected && document.activeElement === el));
+  await poll();
+  assert.ok(await page.isHidden("#connection-error"));
+
+  // A manual refresh can time out after the user opens the QR dialog.
+  await stallNextFleet();
+  await page.click("#refresh-btn");
+  const manualTrigger = await page.locator(".hw-qr").elementHandle();
+  await manualTrigger.press("Enter");
+  await page.waitForSelector(".qr-sheet[open]");
+  await page.clock.fastForward(11000);
+  await visibleText(page, "#connection-error", "Connection failed");
+  await page.keyboard.press("Escape");
+  await page.waitForSelector(".qr-sheet", {state: "hidden"});
+  assert.ok(await manualTrigger.evaluate(el => el.isConnected && document.activeElement === el));
+  await poll();
+  assert.ok(await page.isHidden("#connection-error"));
+  await page.close();
+}
+
 export async function verifyLive(browser, url, screenshot, checkWidth) {
   const completed = new Set();
   const setup = await fetch(url);
   assert.ok(setup.ok && (await setup.text()).includes("serve --bg --https=" + new URL(url).port));
+  for (const days of [7, 0]) await verifyLiveKeyWindow(browser, url, days, screenshot, checkWidth);
+  await verifyFleetRefresh(browser, url);
   for (const width of [1440, 390]) {
     const mobile = width === 390;
     const page = await browser.newPage({

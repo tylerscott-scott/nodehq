@@ -82,6 +82,70 @@ async function assertNoHorizontalOverflow(page, label) {
   );
 }
 
+async function verifyDeviceTimes(page, openDetails = false) {
+  const grid = page.locator("#fleet-grid");
+  const warning = grid.locator('[data-device-id="windows-pc"] .device-key-warning');
+  const seen = grid.locator('[data-device-id="iphone"] .device-last-seen');
+  assert.equal(await grid.locator(".device-key-warning").count(), 1);
+  assert.equal(await grid.locator(".device-last-seen").count(), 1);
+  assert.equal(await warning.innerText(), "Key expires in 4 days");
+  assert.match(await seen.innerText(), /^Last seen \d+m ago$/);
+  for (const label of [warning, seen]) {
+    assert.ok(await label.isVisible());
+    assert.ok(await label.evaluate(el => el.title === new Date(el.dateTime).toLocaleString()
+      && el.scrollWidth <= el.clientWidth + 1));
+    if (!openDetails) continue;
+    await label.click();
+    const detail = page.locator("#cmd-device-times time");
+    await detail.waitFor();
+    assert.equal(await detail.getAttribute("title"), await label.getAttribute("title"));
+    assert.equal(await detail.innerText(), await label.innerText());
+    const absolute = page.locator("#cmd-device-times .device-time-absolute");
+    assert.ok(await absolute.isVisible());
+    assert.equal(await absolute.textContent(), await label.getAttribute("title"));
+    assert.ok(await absolute.evaluate(el => el.scrollWidth <= el.clientWidth + 1 &&
+      el.getBoundingClientRect().bottom <= document.getElementById("cmd-device-head").getBoundingClientRect().bottom));
+    const kind = label === warning ? "expiry" : "last-seen";
+    await screenshot(page, `device-${kind}-${page.viewportSize().width}.png`);
+    await page.click("#cmd-close-btn");
+  }
+}
+
+function themeColors(theme) {
+  return theme === "glacier"
+    ? {info: "rgb(11, 79, 168)", online: "rgb(0, 102, 214)", line: "rgb(0, 102, 214)", fill: "rgb(0, 122, 255)"}
+    : {info: "rgb(120, 199, 255)", online: "rgb(64, 156, 255)", line: "rgb(169, 216, 255)", fill: "rgb(169, 216, 255)"};
+}
+
+async function verifyPalette(page, theme) {
+  const colors = themeColors(theme);
+  const actual = await page.evaluate(() => {
+    const style = selector => getComputedStyle(document.querySelector(selector));
+    // Probe the real transfer selectors without uploading files or changing the queue.
+    const state = document.createElement("span");
+    state.className = "tx-state";
+    document.querySelector("#transfers-card").append(state);
+    const transfers = ["failed", "expired"].map(value => {
+      state.dataset.state = value;
+      return getComputedStyle(state).color;
+    });
+    state.remove();
+    return {
+      mode: style("#mode-dot").backgroundColor,
+      online: style('[data-device-id="workstation"] .status-dot').backgroundColor,
+      spark: style("#side-spark-gen polyline").stroke,
+      line: style("#local-ai-chart polyline").stroke,
+      fill: style("#local-ai-chart stop").stopColor,
+      send: style("#clipboard-push-btn").backgroundColor,
+      transfers,
+    };
+  });
+  assert.deepEqual(actual, {
+    mode: colors.info, online: colors.online, spark: colors.line, line: colors.line,
+    fill: colors.fill, send: "rgb(0, 102, 214)", transfers: [colors.info, colors.info],
+  }, theme + " dashboard palette");
+}
+
 async function verifyQR(page, theme) {
   const errors = [];
   const collect = message => { if (message.type() === "error") errors.push(message.text()); };
@@ -303,6 +367,7 @@ async function verifyDemo(BASE_URL) {
   await screenshot(page, "v2-connections-home-1440x900.png");
   await screenshot(page, "v21-library-1440x900.png");
   await verifyUpdates(page);
+  await verifyDeviceTimes(page, true);
   await verifyQR(page, "glacier");
   assert.equal(await page.getAttribute("#fleet-grid", "data-view"), "library");
   assert.ok(await page.locator("#jobs-strip").isVisible());
@@ -322,8 +387,17 @@ async function verifyDemo(BASE_URL) {
   await verifyCardSparklines(page);
   await screenshot(page, "v21-live-1440x900.png");
   await verifyHistory(page, screenshot);
+  await verifyDeviceTimes(page);
   for (const theme of ["glacier", "slate", "dusk"]) {
     await page.waitForSelector("body.theme-" + theme);
+    await verifyPalette(page, theme);
+    const wallpaper = page.locator(".wallpaper-layer");
+    if (theme === "slate") {
+      assert.match(await wallpaper.evaluate(el => getComputedStyle(el).backgroundImage), /rgba\(10, 132, 255,/);
+    }
+    if (theme === "dusk") {
+      assert.match(await wallpaper.evaluate(el => getComputedStyle(el).backgroundBlendMode), /luminosity/);
+    }
     if (theme !== "glacier") await verifyQR(page, theme);
     await screenshot(page, "desktop-metrics-" + theme + ".png");
     await page.click("#theme-cycle-btn");
@@ -332,6 +406,7 @@ async function verifyDemo(BASE_URL) {
   await page.waitForSelector(".hw-row");
   await assertNoHorizontalOverflow(page, "compact-1440x900");
   await screenshot(page, "v21-compact-1440x900.png");
+  await verifyDeviceTimes(page);
   await page.click("#other-nodes-toggle");
   for (const width of [768, 1150, 1440]) {
     await page.setViewportSize({ width, height: 900 });
@@ -504,7 +579,7 @@ async function verifyDemo(BASE_URL) {
   } }));
   await page.click("#tab-btn-services");
   await page.waitForFunction(() => document.querySelector("#services-grid").textContent.includes("unreachable"));
-  assert.equal(await page.locator("#services-grid .badge-mint").count(), 0);
+  assert.equal(await page.locator("#services-grid .badge-active").count(), 0);
   await page.route("**/api/files/list?*", route => route.fulfill({ status: 500, json: { detail: "Directory unavailable" } }));
   await page.click("#tab-btn-files");
   await page.waitForFunction(() => document.querySelector("#connection-message").textContent.includes("Directory unavailable"));
@@ -629,6 +704,7 @@ async function verifyDemo(BASE_URL) {
   await screenshot(mPage, "v2-connections-home-390x844.png");
   await screenshot(mPage, "v21-library-390x844.png");
   await verifyUpdates(mPage);
+  await verifyDeviceTimes(mPage, true);
   assert.ok(await mPage.locator("#demo-toggle").isVisible());
   assert.ok(await mPage.locator("#refresh-btn").isVisible());
   for (const theme of ["glacier", "slate", "dusk"]) {
@@ -650,10 +726,12 @@ async function verifyDemo(BASE_URL) {
   await verifyCardSparklines(mPage);
   await screenshot(mPage, "v21-live-390x844.png");
   await verifyHistory(mPage, screenshot);
+  await verifyDeviceTimes(mPage);
   await mPage.click('.view-switch-btn[data-view="compact"]');
   await mPage.waitForSelector(".hw-row");
   await assertNoHorizontalOverflow(mPage, "compact-390x844");
   await screenshot(mPage, "v21-compact-390x844.png");
+  await verifyDeviceTimes(mPage);
   await mPage.click('.view-switch-btn[data-view="library"]');
 
   // Mobile Constellation
@@ -662,6 +740,21 @@ async function verifyDemo(BASE_URL) {
   await verifyConstellationLayout(mPage, "demo-390x844");
   await assertNoHorizontalOverflow(mPage, "constellation-390x844");
   await screenshot(mPage, "v2-fleet-constellation-390x844.png");
+  const idle = mPage.locator('[data-node-id="ipad"] .const-node-dot');
+  const relay = mPage.locator('#constellation-svg line[stroke-dasharray="6 4"]');
+  const online = mPage.locator('[data-node-id="workstation"] .const-node-dot');
+  const direct = mPage.locator("#constellation-svg > line:not([stroke-dasharray])");
+  for (const theme of ["glacier", "slate", "dusk"]) {
+    await mPage.waitForSelector("body.theme-" + theme);
+    const colors = themeColors(theme);
+    const secondary = theme === "glacier" ? "rgb(2, 132, 199)" : colors.info;
+    assert.equal(await idle.evaluate(el => getComputedStyle(el).fill), secondary);
+    assert.equal(await relay.evaluate(el => getComputedStyle(el).stroke), secondary);
+    assert.equal(await online.evaluate(el => getComputedStyle(el).fill), colors.online);
+    assert.deepEqual(await direct.evaluateAll(lines => lines.map(el => getComputedStyle(el).stroke)),
+      [colors.line, colors.line]);
+    await mPage.click("#mob-theme-btn");
+  }
 
   // Mobile Quick-Action bottom sheet
   await mPage.click("#mob-bottom-search-btn");

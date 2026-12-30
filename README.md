@@ -128,6 +128,7 @@ The launcher reads environment variables and fills missing values from `.env`. V
 | `NODEHQ_DB_PATH` | `data/nodehq.db` | SQLite store for rolling token counts. |
 | `NODEHQ_AUDIT_LOG` | `audit.jsonl` alongside the token database (normally `data/audit.jsonl`) | Private JSON-lines audit file for screen and live terminal activity. Events include actor, peer and result. |
 | `NODEHQ_ALIASES`, `NODEHQ_DEVICES_FILE` | empty, `devices.local.json` | JSON hostname-to-label overrides and the local device configuration. |
+| `NODEHQ_KEY_EXPIRY_WARN_DAYS` | `7` | Warn this many days before a live Tailscale key expires. Use a whole number. Zero shows only expired keys. Invalid or negative values fall back to 7. |
 | `NODEHQ_ENABLE_DOCS` | `0` | Enable authenticated `/docs`, `/redoc` and `/openapi.json`. Interactive docs load their UI assets from jsDelivr under a route-specific CSP. |
 | `NODEHQ_ENABLE_SCREEN_CONTROL` | `0` | Enable macOS snapshots and pointer input. |
 | `FILE_BROWSER_ROOT` | `data/shared` | Dedicated folder for browsing, downloads and checksummed uploads. |
@@ -146,6 +147,18 @@ The launcher reads environment variables and fills missing values from `.env`. V
 Drag and drop files onto the Transfers drop zone, or choose files there. Uploads are chunked and can be paused and resumed. NodeHQ verifies the completed file with SHA-256 before publishing it.
 
 Uploads accept up to **256 MiB per file** and up to 4 MiB per chunk. Each share has a 1 GiB staging quota, including space reserved for assembly and chunk overhead. A concurrent upload may leave insufficient space for a new one. NodeHQ checks the full-file SHA-256 before publishing and keeps existing files when names collide.
+
+### Tailscale key expiry and last seen
+
+Connections shows a warning on the host or a peer when its key has expired or falls within the warning window, including the exact cutoff. Open the device for details. If the key has expired, sign back in to Tailscale on that device. NodeHQ only reads the status and cannot renew keys.
+
+If Tailscale requires sign-in and confirms the host key expired, Connections shows the host as offline and hides cached peers until the host reconnects.
+
+Live Connections refreshes every 30 seconds while visible, including any open device details. A request times out after 10 seconds so you can refresh again. Countdown and **Last seen** labels use the server's clock. Open a device to see exact dates and times in your local time zone.
+
+Offline cards show **Last seen** even if the device recently exchanged traffic. If Tailscale supplies no usable time, the card shows **Offline**. In Demo, Workstation PC starts with four days left and the iPhone was last seen 14 minutes ago. Live settings do not affect these examples.
+
+Each device in `GET /api/fleet` includes `key_expiry` and `last_seen` as UTC ISO timestamps, `key_expires_in_days` as signed fractional days, and the booleans `key_expired` and `key_expiry_warning`. Missing, zero or invalid timestamps become `null`. If Tailscale reports `Expired: true`, NodeHQ shows **Key expired** even without a date. A conflicting future expiry and its countdown become `null`. Otherwise an unknown or disabled expiry produces no warning.
 
 ### Devices and Wake-on-LAN
 

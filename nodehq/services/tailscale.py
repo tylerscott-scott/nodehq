@@ -1,9 +1,13 @@
-"""Locate the host CLI and read a running tailnet's status."""
+"""Locate the host CLI and read Tailscale status."""
 
 import json
 import os
 import shutil
 import subprocess
+from collections.abc import Iterator
+from datetime import UTC, datetime
+
+from nodehq.services.device_times import tailscale_time
 
 MAC_APP_CLI = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
 # Standard install locations that are often missing from a minimal service PATH
@@ -53,19 +57,40 @@ def _read_status_with(cli: str) -> dict | None:
         status = json.loads(result.stdout)
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
-    if (not isinstance(status, dict) or status.get("BackendState") != "Running"
-            or not isinstance(status.get("Self"), dict)):
+    if not isinstance(status, dict) or not isinstance(status.get("Self"), dict):
         return None
     return status
 
 
-def read_status() -> dict | None:
+def _status_candidates() -> Iterator[dict]:
     primary = tailscale_cli()
     status = _read_status_with(primary)
     if status is not None:
-        return status
+        yield status
     # A Homebrew CLI on PATH can talk to a different (unstarted) daemon than the
     # running Mac App Store app. Try the app binary before reporting offline.
     if primary != MAC_APP_CLI and _executable(MAC_APP_CLI):
-        return _read_status_with(MAC_APP_CLI)
-    return None
+        status = _read_status_with(MAC_APP_CLI)
+        if status is not None:
+            yield status
+
+
+def read_status() -> dict | None:
+    """Setup, identity and connectivity checks require a running daemon."""
+    return next((s for s in _status_candidates() if s.get("BackendState") == "Running"), None)
+
+
+def read_fleet_status() -> dict | None:
+    """Prefer any running daemon over an expired host awaiting sign-in."""
+    fallback = None
+    for status in _status_candidates():
+        if status.get("BackendState") == "Running":
+            return status
+        if status.get("BackendState") != "NeedsLogin" or fallback is not None:
+            continue
+        host = status["Self"]
+        expiry = tailscale_time(host.get("KeyExpiry"))
+        if host.get("Expired") is True or (expiry is not None and expiry <= datetime.now(UTC)):
+            # The last network map can still contain online peers after expiry.
+            fallback = {"BackendState": "NeedsLogin", "Self": {**host, "Online": False, "Expired": True}}
+    return fallback
