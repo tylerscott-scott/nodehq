@@ -77,9 +77,9 @@ def test_tmux_create_failure_and_attach_existing_session(monkeypatch):
     terminal = TerminalManager("tmux", allowlist_configured=True)
     def fake_run(argv, **kwargs):
         if argv[1] == "list-sessions":
-            return subprocess.CompletedProcess(argv, 0, stdout="build|2|0\n")
-        if argv[1] == "capture-pane":
-            return subprocess.CompletedProcess(argv, 0, stdout="existing output\n  \n\n")
+            return subprocess.CompletedProcess(argv, 0, stdout="build|2|0|$1|42-90-100|%3|100\n")
+        if argv[1] == "if-shell" and "capture-pane" in argv[-1]:
+            return subprocess.CompletedProcess(argv, 0, stdout="nodehq-ok\nexisting output\n  \n\n")
         assert argv[1] == "new-session"
         return subprocess.CompletedProcess(argv, 1)
     monkeypatch.setattr(subprocess, "run", fake_run)

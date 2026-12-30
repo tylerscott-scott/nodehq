@@ -1,0 +1,132 @@
+/* Quiet surfaces behind the job strip and session controls. */
+#jobs-strip {
+  border-radius: 24px;
+  background: rgba(248, 251, 255, .94);
+  color: #07162e;
+}
+#jobs-strip .job-chip {
+  color: inherit;
+  min-width: 0;
+  gap: 4px;
+  border-radius: 16px;
+  overflow-wrap: anywhere;
+}
+#jobs-strip .job-k { color: #355477; font-size: 13px; }
+#jobs-strip strong { font-size: 13px; white-space: normal; }
+#jobs-strip .job-chip:hover { background: #fff; }
+
+.job-progress {
+  display: inline-block;
+  max-width: 100%;
+  width: fit-content;
+  padding: 4px 9px;
+  font: 600 13px/1.35 -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+  text-align: start;
+  text-wrap: balance;
+  border-radius: 18px;
+  color: #00469d;
+  background: rgba(224, 240, 255, .96);
+  border: 1px solid #b6d8fb;
+  box-shadow: inset 0 1px 0 #fff;
+}
+.job-progress[data-state="stalled"] {
+  color: #07162e;
+  background: #fff;
+  border-color: #0057c2;
+  font-weight: 700;
+}
+#panel-services .card-head-row, #slot-list .card-head-row { flex-wrap: wrap; gap: 8px; }
+#panel-services .card-head-row > * { min-width: 0; overflow-wrap: anywhere; }
+
+body.theme-glacier #panel-terminal .term-output { background: #f8fbff; color: #07162e; }
+@media (min-width: 1121px) {
+  #panel-terminal .terminal-layout { grid-template-columns: 344px minmax(0, 1fr); }
+}
+#term-session-list .session-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+}
+#term-session-list .session-btn {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 6px;
+  padding: 10px;
+  color: #07162e;
+  background: #f8fbff;
+  border-color: #c4d7ee;
+  font: 600 14px/1.3 -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+}
+#term-session-list .session-btn.active { border-color: #0066d6; background: #ebf5ff; }
+.session-name { overflow-wrap: anywhere; }
+.session-windows { color: #355477; font-size: 13px; }
+.session-btn .job-progress { grid-column: 1 / -1; }
+.session-stop, .stop-actions button {
+  padding: 8px 14px;
+  min-height: 44px;
+  border-radius: 24px;
+  border: 1px solid #c8d9ee;
+  background: rgba(255, 255, 255, .96);
+  color: #0057c2;
+  font: 600 14px/1.3 -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: transform 200ms ease-out;
+}
+.session-stop:disabled { color: #526279; cursor: default; background: #eff3f8; }
+.session-stop:enabled:active, .stop-actions button:enabled:active { transform: scale(.96); }
+:is(#stop-sheet, #term-session-list, #jobs-strip) button:focus-visible {
+  outline: 3px solid #0066d6;
+  outline-offset: 2px;
+}
+
+#stop-sheet {
+  color-scheme: light;
+  margin: auto;
+  width: min(380px, calc(100% - 32px));
+  padding: 24px;
+  background: rgba(249, 252, 255, .97);
+  color: #07162e;
+  border: 1px solid white;
+  border-radius: 28px;
+  box-shadow: 0 16px 48px rgba(7, 36, 84, .2);
+  -webkit-backdrop-filter: blur(24px);
+  backdrop-filter: blur(24px);
+}
+#stop-sheet::backdrop { background: rgba(10, 32, 62, .36); }
+#stop-title { margin: 0; font-size: 21px; overflow-wrap: anywhere; }
+#stop-description { margin: 8px 0 20px; color: #344d6b; font-size: 15px; line-height: 1.45; }
+.stop-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+.stop-actions button { flex: 1 0 auto; }
+#stop-confirm { border-color: transparent; color: white; background: #0057c2; }
+#stop-sheet[aria-busy] button { cursor: wait; }
+
+@media (max-width: 640px) {
+  #jobs-strip .job-chip { flex-wrap: wrap; justify-content: flex-start; gap: 6px 10px; }
+  #jobs-strip .job-progress { margin-left: auto; }
+  #stop-sheet { margin-bottom: max(16px, env(safe-area-inset-bottom)); }
+}
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  #panel-services .glass-card, #panel-services .sub-box,
+  #panel-local-ai .glass-card, #panel-local-ai .list-row,
+  #panel-local-ai .sub-box, #panel-local-ai .chart-wrap, #local-ai-chart,
+  #panel-terminal .glass-card, #panel-terminal .term-output {
+    background: var(--sheet-bg);
+    box-shadow: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  #jobs-strip, #stop-sheet, .job-progress, .job-progress[data-state], .session-stop, .stop-actions button {
+    background: #fff;
+    border-color: currentColor;
+    box-shadow: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .session-stop, .stop-actions button { transition: none; }
+  .session-stop:enabled:active, .stop-actions button:enabled:active { transform: none; }
+}

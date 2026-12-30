@@ -19,6 +19,7 @@ fi
 node --check nodehq/static/app.js
 node --check nodehq/static/card-sparklines.js
 node --check nodehq/static/device-times.js
+node --check nodehq/static/job-controls.js
 node --check nodehq/static/clipboard.js
 node --check nodehq/static/helper-stats.js
 node --check nodehq/static/history-charts.js

@@ -7,6 +7,7 @@ import { once } from "node:events";
 import path from "node:path";
 import { verifyUpdateBadges, verifyLocalHardware, verifyConstellationLayout, verifyHelperCards, verifyLive, verifyReadOnly, verifyFeedback, verifyIdle } from "./regressions.mjs";
 
+import { verifyJobControls } from "./job-controls.mjs";
 import { verifyHistory, verifyHistoryRefresh } from "./history.mjs";
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const PROOF_DIR = path.resolve(process.env.NODEHQ_PROOF_DIR || path.join(ROOT, "proof"));
@@ -339,6 +340,7 @@ async function verifyCardSparklines(page) {
 
 async function verifyDemo(BASE_URL) {
   await verifyLocalHardware(browser, BASE_URL);
+  await verifyJobControls(browser, BASE_URL, screenshot, assertNoHorizontalOverflow);
   // 1. Desktop 1440x900 @ 2x
   const desktopCtx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2, permissions: ["clipboard-read", "clipboard-write"] });
   const page = await desktopCtx.newPage();
@@ -622,10 +624,13 @@ async function verifyDemo(BASE_URL) {
   await page.route("**/api/meta", route => route.fulfill({ json: {
     demo_mode: false, terminal_mode: "tmux", local_ai_configured: false, screen_control_enabled: false
   } }));
+  const sessions = [{ name: "example", session_id: "$4", generation: "42-90-100", mode: "tmux", can_stop: true, windows: 1 }];
+  await page.route("**/api/terminal/sessions?*", route => route.fulfill({ json: { sessions } }));
   await page.routeWebSocket("**/ws/terminal?*", ws => {
-    ws.send(JSON.stringify({ type: "attached", session: "example", mode: "tmux", host: "localhost" }));
+    ws.send(JSON.stringify({ type: "attached", session: "example", session_id: "$4", generation: "42-90-100", pane_id: "%3", sessions,
+      mode: "tmux", host: "localhost" }));
     for (const lines of [["immediate"], ["immediate", "late-output-marker"]]) {
-      ws.send(JSON.stringify({ type: "snapshot", session: "example", lines }));
+      ws.send(JSON.stringify({ type: "snapshot", session: "example", pane_id: "%3", lines }));
     }
   });
   const sentKeys = [];
@@ -664,6 +669,7 @@ async function verifyDemo(BASE_URL) {
   await page.click("#tab-btn-screen");
   await page.waitForFunction(() => document.querySelector("#connection-message").textContent.includes("Forbidden identity"));
   await page.click("#tab-btn-terminal");
+  await page.click('.session-btn[data-session="example"]');
   await page.waitForFunction(() => document.querySelector("#term-mode-badge").textContent === "TMUX");
   await page.waitForFunction(() => document.querySelector("#term-output").textContent.includes("late-output-marker"));
   assert.equal(await page.textContent("#term-output"), "immediate\nlate-output-marker");
