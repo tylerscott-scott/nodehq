@@ -156,7 +156,7 @@ function readings(info) {
 }
 
 let current;
-export async function showUpdates(device, apiUrl) {
+export async function showUpdates(device, apiUrl, commandVisible) {
   current?.abort();
   current = null;
   const panel = document.getElementById("updates-panel");
@@ -164,6 +164,17 @@ export async function showUpdates(device, apiUrl) {
   panel.hidden = !device;
   body.replaceChildren();
   if (!device) return;
+
+  function renderDetail(content) {
+    // Late readings can shrink the list after keyboard navigation. Leave
+    // manually scrolled-away actions hidden until the next deliberate selection.
+    const row = document.activeElement?.matches("#cmd-filter-input, .cmd-item")
+      ? document.querySelector("#cmd-list .selected") : null;
+    const keepVisible = row && commandVisible(row);
+    if (content) body.replaceChildren(content);
+    else body.textContent = "Update information unavailable.";
+    if (keepVisible) row.scrollIntoView({block: "nearest"});
+  }
 
   const started = startStatsRequest();
   const target = targets.get(device.id);
@@ -187,9 +198,9 @@ export async function showUpdates(device, apiUrl) {
     if (latest !== initial && latest.order > started.order && (latest.helper.series !== sample.series
         || latest.helper.state !== "live" || sample.state !== "live")) throw new Error();
     if (!applyBadge(target, sample, info.update_count, started)) throw new Error();
-    body.replaceChildren(readings(info));
+    renderDetail(readings(info));
   } catch {
-    if (current === request) body.textContent = "Update information unavailable.";
+    if (current === request) renderDetail();
   } finally {
     clearTimeout(deadline);
   }

@@ -2439,7 +2439,7 @@ function getDeviceActions(d) {
 }
 
 function setDeviceMenuHeader(d) {
-  showUpdates(d, apiUrl);
+  showUpdates(d, apiUrl, commandVisible);
   const head = qs("cmd-device-head");
   const title = qs("cmd-dialog-title");
   if (!head) return;
@@ -2588,12 +2588,15 @@ function handleCmdKey(e) {
   if (e.isComposing) return;
   const input = qs("cmd-filter-input");
   const buttons = qs("cmd-list").querySelectorAll(".cmd-item");
+  const updates = qs("updates-panel");
+  if (e.target === updates && e.key !== "Tab") return; // Native scrolling keys.
   if (e.key === "Tab") {
-    // Wrap at both edges, including when filtering leaves no actions.
+    // Include the readings in the tab loop only when they need scrolling.
+    const first = updates.scrollHeight > updates.clientHeight ? updates : input;
     const last = buttons[buttons.length - 1] || qs("cmd-close-btn");
-    if ((e.shiftKey && e.target === input) || (!e.shiftKey && e.target === last)) {
+    if ((e.shiftKey && (e.target === first || e.target === updates)) || (!e.shiftKey && e.target === last)) {
       e.preventDefault();
-      (e.shiftKey ? last : input).focus();
+      (e.shiftKey ? last : first).focus();
     }
   } else if ((e.key === "Enter" && e.target === input) ||
       (["Enter", " "].includes(e.key) && e.target.matches(".cmd-item"))) {

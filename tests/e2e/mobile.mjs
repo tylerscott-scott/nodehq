@@ -397,11 +397,18 @@ async function checkKeyboard(page, trigger) {
   if (device) {
     assert.equal(await page.textContent(".cmd-item.selected .cmd-item-title"), "Wake Alienware PC (Wake-on-LAN)");
   }
+  const wrap = async key => {
+    await page.keyboard.press(key);
+    if (await page.locator("#updates-panel:focus").count()) {
+      assert.ok(device);
+      await page.keyboard.press(key);
+    }
+  };
   await input.focus();
-  await page.keyboard.press("Shift+Tab");
+  await wrap("Shift+Tab");
   assert.ok(await page.locator(".cmd-item:last-child:focus").count());
   await assertSelection(page.locator(".cmd-item:focus"));
-  await page.keyboard.press("Tab");
+  await wrap("Tab");
   assert.ok(await input.evaluate(el => el === document.activeElement));
   await assertSelection(page.locator(".cmd-item:last-child"));
   // Start a new search at the first row and retain the original arrow-wrap checks.

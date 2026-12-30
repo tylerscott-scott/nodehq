@@ -358,6 +358,7 @@ Reviewers must check whether the cited assertions would catch the reported failu
 | BUG-288 | 2026-12-30 | Pairing recovery appeared to depend on a second suspension check. | Applying a valid configuration already clears suspension. Restore every target generation directly and keep the same series for unchanged devices. | #35 | `tests/test_remote_helper.py::test_apply_restores_pair_generations_after_suspension` |
 | BUG-289 | 2026-12-30 | Windows diagnostics could launch a program from an overridden system root. | An inherited variable selected the executable. Ask Windows for the system directory and reject missing or redirected binaries. | #35 | `tests/test_hardware_health_and_apple_silicon.py::test_windows_diagnostics_trust_system_directory_only` |
 | BUG-290 | 2026-12-30 | A Docker upgrade could start with an empty device list. | The new volume omitted the old file mount. Support a read-only first-start import and preserve any existing volume file. | #35 | `tests/test_docker_upgrade.py::test_compose_legacy_import`, `tests/test_docker_upgrade.py::test_invalid_legacy_file_blocks_start`, `tests/test_docker_upgrade.py::test_stdin_import_is_atomic` |
+| BUG-291 | 2026-12-30 | A keyboard-selected device action could disappear on a small phone. | A late updates response shrank the action list after Shift+Tab. Make overflowing readings keyboard-scrollable and keep a previously visible selection in view. | #35 | `tests/e2e/verify.mjs::verifyLateDeviceUpdates` |
 
 ## Open bugs
 

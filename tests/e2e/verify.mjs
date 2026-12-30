@@ -234,6 +234,36 @@ async function verifyQR(page, theme) {
   assert.deepEqual(errors, []);
 }
 
+async function verifyLateDeviceUpdates(page) {
+  await page.setViewportSize({width: 320, height: 568});
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  await page.route("**/api/fleet/workstation/updates*", async route => {
+    await pending;
+    await route.continue();
+  }, {times: 1});
+  await page.click('[data-menu-device="workstation"]');
+  await page.locator("#cmd-filter-input").press("Shift+Tab");
+  const last = page.locator("#cmd-list .cmd-item:last-child:focus");
+  await last.waitFor();
+  release();
+  await page.locator("#updates-panel dl").waitFor();
+  assert.ok(await last.evaluate(row => {
+    const box = row.getBoundingClientRect();
+    const list = row.parentElement.getBoundingClientRect();
+    return box.top >= list.top - 1 && box.bottom <= Math.min(innerHeight, list.bottom) + 1;
+  }), "Late update readings clipped the focused action");
+  await page.keyboard.press("Tab");
+  const panel = page.locator("#updates-panel:focus");
+  await panel.waitFor({timeout: 3000});
+  await page.keyboard.press("End");
+  await page.waitForFunction(() => document.querySelector("#updates-panel").scrollTop > 0);
+  await page.keyboard.press("Tab");
+  assert.ok(await page.locator("#cmd-filter-input:focus").count());
+  await page.click("#cmd-close-btn");
+  await page.setViewportSize({width: 1440, height: 900});
+}
+
 async function verifyDeviceOptions(page) {
   for (const [width, height] of [[844, 390], [390, 844]]) {
     await page.setViewportSize({width, height});
@@ -836,6 +866,7 @@ async function verifyReleaseThemes(browser, url) {
   await page.click("#tab-btn-connections");
   await page.click('[data-device-id="workstation"] .hw-star');
   await page.click('.view-switch-btn[data-view="live"]');
+  await verifyLateDeviceUpdates(page);
   const cdp = await page.context().newCDPSession(page);
   for (const theme of ["glacier", "slate", "dusk"]) {
     const light = theme === "glacier";

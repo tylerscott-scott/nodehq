@@ -10,6 +10,10 @@
 .device-scoped .cmd-list { min-height: 7rem; }
 .device-scoped .cmd-item { flex-shrink: 0; }
 
+@media (max-width: 640px) and (max-height: 700px) {
+  .device-scoped #updates-panel { max-height: 30dvh; overflow-y: auto; }
+}
+
 /* Keep both headings in view while the readings and actions scroll separately. */
 @media (min-width: 641px) and (max-height: 620px) {
   #cmd-sheet.device-scoped {
@@ -37,6 +41,7 @@
   font-variant-numeric: tabular-nums;
   line-height: 1.4;
 }
+#updates-panel:focus-visible { outline-offset: -4px; }
 #updates-title {
   margin: 0 0 0.25rem;
   font-size: 1.0625rem;
