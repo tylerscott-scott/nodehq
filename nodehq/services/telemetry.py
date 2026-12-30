@@ -153,6 +153,7 @@ def collect_host_telemetry() -> dict[str, Any]:
 
         return {
             "source": "live",
+            **metrics.collect_network(),
             "host": f"macOS · {arch}",
             "unified_mem_used_gb": used_gb,
             "unified_mem_total_gb": total_gb,
@@ -189,6 +190,7 @@ def collect_host_telemetry() -> dict[str, Any]:
 
     return {
         "source": "live",
+        **metrics.collect_network(),
         "host": host_label,
         "unified_mem_used_gb": used_gb,
         "unified_mem_total_gb": total_gb,

@@ -14,7 +14,7 @@ from collections.abc import Iterator
 from contextlib import ExitStack, asynccontextmanager, contextmanager, suppress
 from urllib.parse import quote
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Annotated, Any, BinaryIO
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
@@ -34,7 +34,7 @@ from nodehq.services.clipboard import ClipNotFound, Kind
 from nodehq.services.files import list_directory, open_asset, open_shared_file, preview_file
 from nodehq.services.fleet import get_fleet_status
 from nodehq.services.local_ai import LocalAITelemetryService
-from nodehq.services.metrics_history import MetricsHistory, WINDOWS, valid_id
+from nodehq.services.metrics_history import MAX_SPARK_POINTS, MetricsHistory, WINDOWS, valid_id
 from nodehq.services.remote_helper import HelperStats
 from nodehq.services.screen import capture_live_screen, get_screen_info, render_demo_snapshot_png
 from nodehq.services.telemetry import collect_host_stats
@@ -43,7 +43,7 @@ from nodehq.services.transfers import TransferError, TransferStore
 from nodehq.services.token_store import TokenUsageStore
 from nodehq.services.v2_hub import ScreenRateLimitError, SpeedtestBusyError, SpeedtestUnavailableError, NodeHQV2Manager
 from nodehq.services.v2_services import NodeHQError, UnknownDeviceError
-from nodehq.services.windows_telemetry import get_windows_telemetry
+from nodehq.services.windows_telemetry import DEFAULT_HOSTNAME, get_windows_telemetry
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 CLIPBOARD_SWEEP_SECONDS = 60
@@ -402,7 +402,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     discovery_retry = asyncio.Lock()
 
     @app.get("/api/fleet")
-    async def api_fleet(demo: bool | None = Query(default=None)) -> dict[str, Any]:
+    async def api_fleet(
+        demo: Annotated[bool | None, Query()] = None,
+        points: Annotated[int, Query(ge=1, le=MAX_SPARK_POINTS)] = 24,
+    ) -> dict[str, Any]:
         nonlocal last_fleet_start
         started = time.monotonic_ns()
         simulated = _is_demo(demo)
@@ -413,12 +416,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 fleet, snapshot = await helpers.config_call(
                     get_fleet_status,
                     demo=simulated,
-                    windows_hostname=app.state.settings.windows_agent_hostname,
+                    windows_hostname=DEFAULT_HOSTNAME if simulated else app.state.settings.windows_agent_hostname,
                     wol_allowlist=cfg.wol_allowlist,
                 )
         except TimeoutError:
             raise HTTPException(status_code=503, detail="Fleet data unavailable") from None
         if simulated:
+            history.attach_sparklines(fleet["devices"], points, demo=True)
             return fleet
         # A delayed status lookup must not restore an older fleet after a
         # newer request has suspended or replaced its associations.
@@ -445,6 +449,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             host_id = next((device["id"] for device in fleet["devices"]
                             if device.get("is_self") and device.get("history_available", True)), None)
             history.set_host_id(host_id, resume=not helpers.suspended)
+            if not helpers.suspended:
+                history.attach_sparklines(fleet["devices"], points, demo=False)
         return fleet
 
     async def retry_discovery() -> None:
@@ -496,7 +502,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         simulated = _is_demo(demo)
         snapshot = get_windows_telemetry(
             demo=simulated,
-            hostname=app.state.settings.windows_agent_hostname,
+            hostname=DEFAULT_HOSTNAME if simulated else app.state.settings.windows_agent_hostname,
         )
         if not simulated:
             history.record_host(snapshot)

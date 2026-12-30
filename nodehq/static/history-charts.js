@@ -6,12 +6,12 @@ const clock = new Intl.DateTimeFormat([], {hour: "2-digit", minute: "2-digit"});
 const precise = new Intl.DateTimeFormat([], {hour: "2-digit", minute: "2-digit", second: "2-digit"});
 const percent = new Intl.NumberFormat([], {maximumFractionDigits: 2});
 
-function paths(samples, maxGap) {
+export function paths(samples, maxGap) {
   let line = "", area = "", start;
   for (let i = 0; i < samples.length; i++) {
     const {x, y, ts} = samples[i];
-    const first = !i || ts - samples[i - 1].ts > maxGap;
-    const last = i === samples.length - 1 || samples[i + 1].ts - ts > maxGap;
+    const first = !i || samples[i].breakBefore || ts - samples[i - 1].ts > maxGap;
+    const last = i === samples.length - 1 || samples[i + 1].breakBefore || samples[i + 1].ts - ts > maxGap;
     if (first) start = x;
     const vertex = (first ? "M" : "L") + x + " " + y;
     // Round caps turn a single measurement into a dot, without inventing a trend.

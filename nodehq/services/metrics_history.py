@@ -1,4 +1,4 @@
-"""Process-local history of percentage readings. No credentials or raw snapshots."""
+"""Process-local history of percentages and byte rates. No credentials or raw snapshots."""
 
 from __future__ import annotations
 
@@ -11,12 +11,17 @@ from threading import Lock
 import time
 from typing import Any, NamedTuple
 
-from nodehq.helper.metrics import valid_value
+from nodehq.helper.metrics import rate, valid_value
 
 WINDOWS = {"15m": 900, "1h": 3600, "6h": 21600}
 HOST_INTERVAL = 5
 MAX_POINTS = WINDOWS["6h"] // HOST_INTERVAL
 MAX_DEVICES = 128
+MAX_SPARK_POINTS = 60
+SPARK_MAX_AGE = 30
+SPARK_FIELDS = ("cpu_percent", "memory_percent", "net_rx_bps", "net_tx_bps")
+DEMO_PROFILES = {"workstation": (0, 34, 50), "windows-pc": (17, 22, 40),
+                 "mini-pc": (34, 15, 26), "iphone": (51, 18, 46), "ipad": (68, 13, 38)}
 DEVICE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 
 
@@ -30,6 +35,8 @@ class Point(NamedTuple):
     memory_percent: float | None
     disk_percent: float | None
     gpu_percent: float | None
+    net_rx_bps: float | None = None
+    net_tx_bps: float | None = None
 
 
 def _percent(value: Any) -> float | None:
@@ -42,28 +49,43 @@ def _capacity(value: Any) -> float | None:
     return None
 
 
-def counter_point(sample: dict[str, Any]) -> Point:
+def counter_point(sample: dict[str, Any], *, now: float | None = None) -> Point:
     """Map the shared native counter format used by the host and paired helpers."""
-    return Point(min(time.time(), sample["timestamp"]), _percent(sample.get("cpu_pct")),
+    limit = time.time() if now is None else now
+    return Point(min(limit, sample["timestamp"]), _percent(sample.get("cpu_pct")),
                  _capacity(sample.get("ram")), _capacity(sample.get("disk")),
-                 _percent(sample.get("gpu_pct")))
+                 _percent(sample.get("gpu_pct")), rate(sample.get("net_rx_bps")),
+                 rate(sample.get("net_tx_bps")))
+
+
+def demo_usage(device_id: str, minute: int = 0) -> tuple[float, float]:
+    phase, cpu, memory = DEMO_PROFILES[device_id]
+    t = minute + phase
+    load = _load(t)
+    return round(cpu + min(10, cpu / 2) * load, 1), round(memory + 4 * sin(t / 18) + load, 1)
+
+
+def _load(t: int) -> float:
+    return sin(t / 7) + 0.45 * sin(t / 2.3) + 0.25 * sin(t / 1.4)
 
 
 def _demo(device_id: str, seconds: int, end: int) -> list[Point]:
     # Fixed phase and one-minute spacing keep overlapping windows identical.
-    if device_id not in {"workstation", "windows-pc"}:
+    if device_id not in DEMO_PROFILES:
         return []
+    phase = DEMO_PROFILES[device_id][0]
     peer = device_id == "windows-pc"
     points = []
     for minute in range(-seconds // 60, 1):
-        t = minute + (17 if peer else 0)
-        load = sin(t / 7) + 0.45 * sin(t / 2.3) + 0.25 * sin(t / 1.4)
+        t = minute + phase
+        load = _load(t)
         points.append(Point(
             end + minute * 60,
-            round((22 if peer else 34) + 10 * load, 1),
-            round((40 if peer else 50) + 4 * sin(t / 18) + load, 1),
+            *demo_usage(device_id, minute),
             round((58.2 if peer else 63.4) + minute / 300 + 0.15 * sin(t / 13), 2),
             round((34 if peer else 76) + 9 * load + 3 * sin(t / 4), 1),
+            round(1_200_000 + 540_000 * sin(t / 4) + 240_000 * load, 1),
+            round(340_000 + 160_000 * sin(t / 3) + 70_000 * sin(t / 1.7), 1),
         ))
     return points
 
@@ -89,6 +111,9 @@ class _Series:
 
     def __init__(self, host: bool) -> None:
         self.points: list[Point] = []
+        # Track the newest entirely unavailable measurement so sparklines do
+        # not present an older reading as current after counters fail.
+        self.latest_unavailable: float = 0.0
         # Only host buckets combine sources. Track each metric independently
         # so a late partial result cannot overwrite a newer value.
         self._times: dict[float, list[float]] | None = {} if host else None
@@ -156,8 +181,9 @@ class MetricsHistory:
     def record(self, device_id: str | None, point: Point) -> None:
         if device_id is not None and not valid_id(device_id):
             return
-        if not 0 < point.ts < 2**53 or all(value is None for value in point[1:]):
+        if not 0 < point.ts < 2**53:
             return
+        unavailable = all(value is None for value in point[1:])
         with self._lock:
             if self._suspended:
                 return
@@ -169,8 +195,12 @@ class MetricsHistory:
                 if len(self._rings) >= self._max_devices:
                     self._rings.popitem(last=False)
                 self._rings[key] = _Series(host=key == self._host_id)
-            self._rings[key].add(point, self._max_points)
+            series = self._rings[key]
             self._rings.move_to_end(key)
+            if unavailable:
+                series.latest_unavailable = max(series.latest_unavailable, point.ts)
+                return
+            series.add(point, self._max_points)
 
     def record_host(self, hardware: dict[str, Any]) -> None:
         """Accept both Local AI hardware and the Windows host telemetry schema."""
@@ -180,7 +210,47 @@ class MetricsHistory:
             _percent(hardware.get("unified_mem_pct", hardware.get("memory_percent"))),
             _percent(hardware.get("disk_percent")),
             _percent(hardware.get("gpu_load_pct", hardware.get("gpu_percent"))),
+            rate(hardware.get("net_rx_bps")),
+            rate(hardware.get("net_tx_bps")),
         ))
+
+    def attach_sparklines(self, devices: list[dict[str, Any]], points: int, *, demo: bool) -> None:
+        """Project only the current fleet's short tails, without polling or scanning full rings."""
+        if not 1 <= points <= MAX_SPARK_POINTS:
+            raise ValueError("Invalid sparkline length")
+        end = self.demo_end if demo else time.time()
+        for device in devices:
+            device.pop("sparklines", None)
+            device.pop("sparklines_fresh_ms", None)
+            device_id = device["id"]
+            if device.get("status") in ("offline", "not_joined") or not valid_id(device_id):
+                continue
+            if demo:
+                tail = _demo(device_id, (points - 1) * 60, self.demo_end)
+                failed_at = 0.0
+            else:
+                helper = device.get("helper")
+                available = device.get("history_available", True) and (
+                    helper.get("state") == "live" if helper else device.get("is_self")
+                )
+                if not available:
+                    continue
+                with self._lock:
+                    series_obj = None if self._suspended else self._rings.get(device_id)
+                    tail = list(series_obj.points[-points:]) if series_obj else []
+                    failed_at = series_obj.latest_unavailable if series_obj else 0.0
+                tail = [p for p in tail if end - WINDOWS["15m"] <= p.ts <= end]
+            if not tail or end - tail[-1].ts >= SPARK_MAX_AGE or failed_at > tail[-1].ts:
+                continue
+            series: dict[str, list[float | None]] = {"ts": [p.ts for p in tail]}
+            for key in SPARK_FIELDS:
+                values = [getattr(p, key) for p in tail]
+                if any(value is not None for value in values):
+                    series[key] = values
+            if len(series) > 1:
+                device["sparklines"] = series
+                if not demo:
+                    device["sparklines_fresh_ms"] = int((SPARK_MAX_AGE - max(0.0, end - tail[-1].ts)) * 1000)
 
     def read(self, device_id: str, window: str = "1h", *, demo: bool = False,
              now: float | None = None) -> dict[str, Any]:

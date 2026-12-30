@@ -176,3 +176,36 @@ def test_release_version_is_consistent(settings) -> None:
     assert tuple(map(int, __version__.split("."))) >= (1, 2, 0)
     client = _hosted_client(settings)
     assert client.get("/api/meta", headers={"Host": "nodehq.example"}).json()["version"] == __version__
+@pytest.mark.parametrize("mode", ["hosted", "server", "query"])
+def test_demo_windows_telemetry_never_exposes_configured_hostname(settings, mode: str) -> None:
+    secret_host = "Private-Family-Desktop"
+    cfg = replace(
+        settings,
+        demo_mode=mode != "query",
+        hosted_demo=mode == "hosted",
+        allow_no_auth=False,
+        api_token="" if mode == "hosted" else settings.api_token,
+        host="0.0.0.0" if mode == "hosted" else settings.host,
+        tailscale_allowed_users=(),
+        screen_control_enabled=False,
+        terminal_mode="sandbox",
+        windows_agent_hostname=secret_host,
+    )
+    base_url = "https://nodehq.example" if mode == "hosted" else "http://localhost"
+    headers = (
+        {"Host": "nodehq.example", "X-Forwarded-Proto": "https", "Origin": "https://nodehq.example"}
+        if mode == "hosted"
+        else {"X-API-Token": cfg.api_token}
+    )
+    params = {"demo": 1} if mode == "query" else {}
+    with TestClient(create_app(cfg), base_url=base_url, headers=headers) as client:
+        win = client.get("/api/telemetry/windows", params=params)
+        assert win.status_code == 200
+        data = win.json()
+        assert data["mode"] == "demo"
+        assert data["hostname"] == "Windows-PC"
+        assert data["source_host"] == "Windows-PC"
+        assert secret_host not in win.text
+        fleet = client.get("/api/fleet", params=params)
+        assert fleet.status_code == 200
+        assert secret_host not in fleet.text

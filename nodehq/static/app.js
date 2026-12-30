@@ -312,6 +312,7 @@ function libraryCard(d, starred) {
     '<div class="hw-spec">' + escapeHtml(d.role || d.os) + "</div>" +
     '<div class="hw-footer"><span>' + escapeHtml(d.footer || d.ip) + "</span>" + wakeBtn + "</div>" +
     "</div>" +
+    '<div class="card-sparklines"></div>' +
     "</article>"
   );
 }
@@ -349,6 +350,7 @@ function liveCard(d, starred) {
       ? '<div class="hw-metrics helper-baseline" aria-hidden="true">' + baseline + '</div>' +
         '<div class="hw-metrics helper-panel">' + helperStats(d.helper) + network + (d.latency_ms == null ? "" : ping) + '</div>'
       : '<div class="hw-metrics">' + baseline + '</div>') +
+    '<div class="card-sparklines"></div>' +
     (retainedOnly(d) ? "" : actionButtons(d, true)) +
     "</article>"
   );

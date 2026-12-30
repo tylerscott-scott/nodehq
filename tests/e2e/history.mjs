@@ -74,7 +74,7 @@ export async function verifyHistoryRefresh(browser, url) {
     await page.click('.view-switch-btn[data-view="live"]');
     const host = page.locator('.hw-live[data-device-id="lab"]');
     assert.equal(await host.locator(".helper-stats").count(), 0);
-    await host.locator('[data-counter="cpu"]').getByText("24%", {exact: true}).waitFor();
+    await host.locator(".spark-cpu b").getByText("24%", {exact: true}).waitFor();
     await page.clock.install();
     await host.locator("[data-history]").click();
     const plot = page.locator('[data-metric="cpu"] .history-plot');

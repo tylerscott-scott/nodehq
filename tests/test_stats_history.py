@@ -458,7 +458,7 @@ def test_helper_poll_records_once_and_removal_forgets_history(client, tmp_path, 
     assert token not in response.text and "127.0.0.1" not in response.text
     assert response.json()["points"] == [{
         "ts": sample["timestamp"], "cpu_percent": 12.5, "memory_percent": 25,
-        "disk_percent": 66.67, "gpu_percent": 0,
+        "disk_percent": 66.67, "gpu_percent": 0, "net_rx_bps": None, "net_tx_bps": None,
     }]
     read.assert_awaited_once()
     path.write_text("{}")
@@ -686,7 +686,8 @@ def test_simulated_history_is_repeatable_isolated_and_read_only(settings, monkey
             assert len(points) == minutes + 1
             assert points[-1]["ts"] - points[0]["ts"] == minutes * 60
             assert points[-1] == hour["points"][-1]
-            assert all(0 <= value <= 100 for p in points for k, value in p.items() if k != "ts")
+            assert all(0 <= value <= 100 for p in points for k, value in p.items() if k.endswith("_percent"))
+            assert all(p[key] >= 0 for p in points for key in ("net_rx_bps", "net_tx_bps"))
             assert all(abs(a["cpu_percent"] - b["cpu_percent"]) < 8 for a, b in zip(points, points[1:]))
         if mode == "query":
             assert client.get(url).json()["points"] == []
