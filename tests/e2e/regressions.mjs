@@ -356,17 +356,61 @@ export async function verifyIdle(page, tab = name => page.click("#tab-btn-" + na
 }
 
 export async function verifyReadOnly(browser, url) {
-  const page = await browser.newPage();
-  await page.goto(url);
-  await visibleText(page, "#mode-label", "Read-only demo");
-  await page.click("#tab-btn-files");
-  for (const id of ["quick-upload-btn", "nodehq-upload-btn", "clipboard-push-btn", "clipboard-pull-btn",
-    "run-speedtest-btn", "side-speedtest-btn", "wol-device-btn", "clipboard-paste", "transfer-pick-btn"]) {
-    assert.ok(await page.isDisabled("#" + id), id);
-    assert.match(await page.getAttribute("#" + id, "title") || "", /read-only demo/i, id);
+  for (const [label, viewport, mobile] of [
+    ["1440x900", {width: 1440, height: 900}, false],
+    ["390x844", {width: 390, height: 844}, true],
+  ]) {
+    const context = await browser.newContext({
+      viewport,
+      deviceScaleFactor: 2,
+      hasTouch: mobile,
+      isMobile: mobile,
+    });
+    const page = await context.newPage();
+    const consoleErrors = [];
+    const pageErrors = [];
+    const failedRequests = [];
+    const badResponses = [];
+    const webSockets = [];
+    page.on("console", msg => { if (msg.type() === "error") consoleErrors.push(msg.text()); });
+    page.on("pageerror", err => pageErrors.push(String(err)));
+    page.on("requestfailed", req => failedRequests.push(req.url() + " " + (req.failure()?.errorText || "")));
+    page.on("response", res => { if (res.status() >= 400) badResponses.push(res.status() + " " + res.url()); });
+    page.on("websocket", ws => webSockets.push(ws.url()));
+
+    await page.goto(url, {waitUntil: "networkidle"});
+    await visibleText(page, "#mode-label", "Read-only demo");
+    const tabSel = name => mobile ? `.mobile-bottom-nav [data-tab="${name}"]` : `#tab-btn-${name}`;
+
+    for (const tab of ["connections", "local-ai", "constellation", "terminal", "files", "screen", "services"]) {
+      await page.click(tabSel(tab));
+      await page.waitForSelector(`#panel-${tab}.active`);
+      if (tab === "terminal") {
+        await visibleText(page, "#term-demo-notice", /Terminal is turned off in the read-only demo/);
+        assert.ok(await page.locator("#term-live-layout").isHidden(), `Live terminal layout should be hidden (${label})`);
+        assert.ok(await page.locator("#term-input").isHidden(), `Terminal input should be hidden (${label})`);
+        const href = await page.getAttribute("#term-demo-install-link", "href");
+        assert.equal(href, "https://github.com/tylerscott-scott/nodehq#quick-start-30-seconds");
+        const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1);
+        assert.equal(overflow, false, `Horizontal overflow on read-only terminal (${label})`);
+      }
+      if (tab === "files" && !mobile) {
+        for (const id of ["quick-upload-btn", "nodehq-upload-btn", "clipboard-push-btn", "clipboard-pull-btn",
+          "run-speedtest-btn", "side-speedtest-btn", "wol-device-btn", "clipboard-paste", "transfer-pick-btn"]) {
+          assert.ok(await page.isDisabled("#" + id), id);
+          assert.match(await page.getAttribute("#" + id, "title") || "", /read-only demo/i, id);
+        }
+      }
+    }
+
+    assert.deepEqual(webSockets, [], `Unexpected WebSockets in read-only demo (${label}): ${webSockets.join(", ")}`);
+    assert.deepEqual(consoleErrors, [], `Console errors in read-only demo (${label}): ${consoleErrors.join("; ")}`);
+    assert.deepEqual(pageErrors, [], `Page errors in read-only demo (${label}): ${pageErrors.join("; ")}`);
+    assert.deepEqual(failedRequests, [], `Failed requests in read-only demo (${label}): ${failedRequests.join("; ")}`);
+    assert.deepEqual(badResponses, [], `HTTP error responses in read-only demo (${label}): ${badResponses.join("; ")}`);
+    await context.close();
   }
-  await page.close();
-  console.log("Hosted read-only controls passed.");
+  console.log("Hosted read-only controls and clean demo tabs passed.");
 }
 
 async function verifyClipboard(page, completed) {
@@ -839,6 +883,15 @@ export async function verifyLive(browser, url, screenshot, checkWidth) {
     await page.waitForSelector("#constellation-svg .const-node");
     await verifyConstellationLayout(page, "live-" + width);
     await tab("terminal");
+    assert.ok(await page.locator("#term-demo-notice").isHidden(), "Demo notice must stay hidden in live mode");
+    assert.ok(await page.locator("#term-live-layout").isVisible(), "Live terminal must be visible in live mode");
+    if (mobile) {
+      await page.waitForSelector("#term-mod-bar .mod-btn");
+      const input = await page.locator("#term-input").boundingBox();
+      const nav = await page.locator(".mobile-bottom-nav").boundingBox();
+      assert.ok(input.height >= 44 && input.y >= 0 && input.y + input.height <= nav.y,
+        "Live terminal input must be fully visible above the navigation on entry");
+    }
     await verifyLiveCommand(page);
     await tab("screen");
     await visibleText(page, "#screen-unavailable", /disabled/);
@@ -1074,19 +1127,23 @@ export async function verifyLiveRecovery(page, BASE_URL, touch = false) {
   const socket = await socketPromise;
   assert.equal(new URL(socket.url()).searchParams.get("demo"), "0");
   await page.waitForFunction(() => document.querySelector("#term-ws-badge").textContent === "Connected");
-  // Chromium on macOS sometimes discards the old target before reporting its close.
-  // The new document must still attach a different socket in the requested mode.
+  assert.ok(await page.locator("#term-demo-notice").isHidden());
+  // Switching from Live to Demo must close the live socket and show the read-only notice without opening a demo socket.
   const leaving = Promise.race([
     socket.waitForEvent("close"),
     page.waitForRequest(req => req.isNavigationRequest() && new URL(req.url()).searchParams.get("demo") === "1"),
   ]);
-  const replacement = page.waitForEvent("websocket", ws => new URL(ws.url()).searchParams.get("demo") === "1");
+  const postToggleSockets = [];
+  const trackToggleSocket = ws => postToggleSockets.push(ws.url());
+  page.on("websocket", trackToggleSocket);
   await page.click("#demo-toggle");
   await leaving;
-  assert.notEqual(await replacement, socket);
-  await page.waitForFunction(() => document.querySelector("#term-ws-badge").textContent === "Connected");
   await page.waitForFunction(() => document.querySelector("#mode-label").textContent === "Demo");
-  assert.ok(await page.locator("#panel-terminal").isVisible());
+  await page.waitForSelector("#panel-terminal.active");
+  await page.waitForSelector("#term-demo-notice:visible");
+  assert.ok(await page.locator("#term-live-layout").isHidden());
+  assert.deepEqual(postToggleSockets, []);
+  page.off("websocket", trackToggleSocket);
 
   // The transport is stubbed here so live toolbar checks never touch a host terminal.
   await page.unroute("**/api/meta");
@@ -1304,6 +1361,13 @@ export async function verifyMobileLandscape(browser, BASE_URL) {
         if (insets.right && right.right > vw - insets.right + 1) out.push("topbar enters right notch");
         const body = document.querySelector(".deck-body");
         const panel = document.querySelector(`#panel-${tab}.active`);
+        if (tab === "terminal") {
+          const cta = document.getElementById("term-demo-install-link");
+          const cr = cta?.getBoundingClientRect();
+          if (!cr || cr.height < 43.5 || cr.top < 0 || cr.bottom > Math.min(body.getBoundingClientRect().bottom, nb.top) + 1) {
+            out.push(`terminal demo CTA clipped or below nav (${cr?.top?.toFixed(0)}..${cr?.bottom?.toFixed(0)} vs nav ${nb.top.toFixed(0)})`);
+          }
+        }
         const prev = body.scrollTop;
         body.scrollTop = body.scrollHeight;
         if (panel.getBoundingClientRect().bottom > Math.min(body.getBoundingClientRect().bottom, nb.top) + 2) {

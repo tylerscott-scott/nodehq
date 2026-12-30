@@ -289,15 +289,22 @@ async function verifyDemo(BASE_URL) {
   await page.keyboard.press("Escape");
   await page.waitForSelector("#cmd-modal", { state: "hidden" });
 
-  // Submit in the same browser task that creates the socket so it is still connecting.
+  // Demo mode must never open a terminal WebSocket or show a fake shell.
+  const demoTermSockets = [];
+  const trackDemoSocket = ws => demoTermSockets.push(ws.url());
+  page.on("websocket", trackDemoSocket);
+  await page.click("#tab-btn-terminal");
+  await page.waitForSelector("#panel-terminal.active");
+  await page.waitForSelector("#term-demo-notice:visible");
+  assert.ok(await page.locator("#term-live-layout").isHidden());
+  assert.equal(await page.getAttribute("#term-demo-install-link", "href"),
+    "https://github.com/tylerscott-scott/nodehq#quick-start-30-seconds");
   await page.evaluate(() => {
-    document.querySelector("#tab-btn-terminal").click();
     document.querySelector("#term-input").value = "help";
     document.querySelector("#term-input-form").requestSubmit();
   });
-  await page.waitForFunction(() => document.querySelector("#term-output").textContent.includes("$ help"));
-  assert.equal(await page.textContent("#term-cwd"), "/demo/models");
-  assert.equal(await page.textContent("#term-active-label"), "mac-studio.tailnet.ts.net · local-ai");
+  assert.deepEqual(demoTermSockets, []);
+  page.off("websocket", trackDemoSocket);
 
   await verifyLiveRecovery(page, BASE_URL);
 
@@ -367,17 +374,23 @@ async function verifyDemo(BASE_URL) {
   await mPage.keyboard.press("Escape");
   await mPage.waitForSelector("#cmd-modal", { state: "hidden" });
 
-  // Mobile Action Sheet -> jump to Terminal with floating modifier bar
+  // Mobile Action Sheet -> jump to Terminal read-only notice (no WebSocket in demo mode)
+  const mobileDemoSockets = [];
+  const trackMobileSocket = ws => mobileDemoSockets.push(ws.url());
+  mPage.on("websocket", trackMobileSocket);
   await mPage.click("#mob-bottom-search-btn");
   await mPage.waitForSelector("#cmd-modal:not(.hidden)");
   await mPage.fill("#cmd-filter-input", "terminal");
   await mPage.keyboard.press("Enter");
   await mPage.waitForSelector("#panel-terminal.active");
-  await mPage.waitForSelector("#term-mod-bar .mod-btn");
-  const input = await mPage.locator("#term-input").boundingBox();
+  await mPage.waitForSelector("#term-demo-notice:visible");
+  assert.ok(await mPage.locator("#term-live-layout").isHidden());
+  const cta = await mPage.locator("#term-demo-install-link").boundingBox();
   const nav = await mPage.locator(".mobile-bottom-nav").boundingBox();
-  assert.ok(input.height >= 44 && input.y >= 0 && input.y + input.height <= nav.y,
-    "Terminal input must be fully visible above the navigation on entry");
+  assert.ok(cta.height >= 44 && cta.y >= 0 && cta.y + cta.height <= nav.y,
+    "Terminal demo CTA must be fully visible above the navigation on entry");
+  assert.deepEqual(mobileDemoSockets, []);
+  mPage.off("websocket", trackMobileSocket);
   await assertNoHorizontalOverflow(mPage, "terminal-390x844");
   await screenshot(mPage, "v2-terminal-modbar-390x844.png");
 

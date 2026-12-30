@@ -1194,19 +1194,23 @@ async function checkDelayedFeedback(page) {
 
 async function verifyRecovery(page, sockets, tab, origin) {
   await tab("terminal", '#term-ws-badge:text-is("Connected")');
+  assert.ok(await page.locator("#term-demo-notice").isHidden());
+  assert.ok(await page.locator("#term-live-layout").isVisible());
   const live = sockets.at(-1);
   assert.equal(new URL(live.url()).searchParams.get("demo"), "0");
-  const replacement = page.waitForEvent("websocket", ws => new URL(ws.url()).searchParams.get("demo") === "1");
+  const socketsBeforeDemo = sockets.length;
   await Promise.all([live.waitForEvent("close"), page.tap("#demo-toggle")]);
-  const demo = await replacement;
-  assert.notEqual(demo, live);
   await page.waitForSelector('#mode-label:text-is("Demo")');
-  await page.waitForSelector('#term-ws-badge:text-is("Connected")');
+  await page.waitForSelector("#term-demo-notice:visible");
+  assert.ok(await page.locator("#term-live-layout").isHidden());
+  assert.equal(sockets.length, socketsBeforeDemo, "Switching to Demo must not open a terminal WebSocket");
   const restored = page.waitForEvent("websocket", ws => new URL(ws.url()).searchParams.get("demo") === "0");
-  await Promise.all([demo.waitForEvent("close"), page.tap("#demo-toggle")]);
-  assert.notEqual(await restored, demo);
+  await page.tap("#demo-toggle");
+  assert.notEqual(await restored, live);
   await page.waitForSelector('#mode-label:text-is("Live")');
   await page.waitForSelector('#term-ws-badge:text-is("Connected")');
+  assert.ok(await page.locator("#term-demo-notice").isHidden());
+  assert.ok(await page.locator("#term-live-layout").isVisible());
 
   await page.route("**/api/meta", mockFailure(401, "Missing identity"), { times: 1 });
   await page.goto(origin);
@@ -1329,8 +1333,10 @@ async function verifyRecovery(page, sockets, tab, origin) {
 }
 
 async function checkMapFocusRedraw(page, node) {
-  await node.focus();
-  assert.ok(await node.evaluate(el => el === document.activeElement));
+  assert.ok(await node.evaluate(el => {
+    el.focus();
+    return el === document.activeElement;
+  }), "Map node must accept keyboard focus");
   const marker = await node.elementHandle();
   await page.evaluate(() => window.dispatchEvent(new Event("resize")));
   await page.waitForFunction(el => !el.isConnected, marker);
