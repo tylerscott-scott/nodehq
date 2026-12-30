@@ -480,6 +480,7 @@ async function verifyClipboard(page, completed) {
 
 async function verifyTransfers(page, completed) {
   const file = name => ({name, mimeType: "text/plain", buffer: Buffer.from("sample text")});
+  assert.ok(await page.locator("#transfer-dropzone").evaluate(el => el.tabIndex < 0));
   assert.equal(await page.locator('#transfer-dropzone[role=button]').count(), 0);
   assert.equal(await page.getAttribute("#transfer-list", "aria-live"), null);
   await page.evaluate(() => Object.defineProperty(crypto, "subtle", {configurable: true, value: undefined}));
@@ -1262,6 +1263,11 @@ export async function verifyConstellationLayout(page, label) {
       txt: box(g.querySelector(".const-pill-text")),
     }));
     const found = [];
+    for (const node of svg.querySelectorAll(".const-node")) {
+      if (node.textContent.trim() !== node.getAttribute("aria-label")) {
+        found.push(ctxLabel + ": map button text does not match accessible name for " + node.dataset.nodeId);
+      }
+    }
     for (const p of pills) {
       if (p.bg.x < 0 || p.bg.y < 0 || p.bg.x + p.bg.w > vb.width || p.bg.y + p.bg.h > vb.height) {
         found.push(`${ctxLabel}: pill ${p.to} (${p.text}) clipped outside viewBox`);
@@ -1318,6 +1324,7 @@ export async function verifyConstellationLayout(page, label) {
 
 export async function verifyMobileLandscape(browser, BASE_URL) {
   const configs = [
+    { name: "568x320", width: 568, height: 320, insets: { top: 0, bottom: 0, left: 0, right: 0 } },
     { name: "844x390", width: 844, height: 390, insets: { top: 0, bottom: 21, left: 59, right: 59 } },
     { name: "430x932", width: 430, height: 932, insets: { top: 59, bottom: 34, left: 0, right: 0 } },
   ];
@@ -1341,7 +1348,14 @@ export async function verifyMobileLandscape(browser, BASE_URL) {
     for (const tab of ["connections", "local-ai", "constellation", "terminal", "files", "screen", "services"]) {
       await page.click(`.mobile-bottom-nav [data-tab="${tab}"]`);
       await page.waitForSelector(`#panel-${tab}.active`);
-      if (tab === "constellation") await verifyConstellationLayout(page, `demo-${cfg.name}`);
+      if (tab === "constellation") {
+        await verifyConstellationLayout(page, `demo-${cfg.name}`);
+        await page.tap("#wol-device-btn");
+        await page.waitForSelector("#wol-toast:visible");
+        const toast = await page.locator("#wol-toast").boundingBox();
+        const nav = await page.locator(".mobile-bottom-nav").boundingBox();
+        assert.ok(toast.y >= 0 && toast.y + toast.height <= nav.y, "Wake notice covered by navigation");
+      }
       await assertNoHorizontalOverflow(page, `${tab}-${cfg.name}`);
       const issues = await page.evaluate(({ insets, tab }) => {
         const out = [];
@@ -1390,7 +1404,7 @@ export async function verifyMobileLandscape(browser, BASE_URL) {
     assert.deepEqual(errors, [], `${cfg.name} console/page errors: ${errors.join("; ")}`);
     await ctx.close();
   }
-  console.log("Mobile landscape 844x390 and portrait 430x932 checks passed.");
+  console.log("Mobile landscape 568x320, 844x390 and portrait 430x932 checks passed.");
 }
 
 export async function verifyMobileModals(browser, BASE_URL) {
@@ -1451,6 +1465,8 @@ export async function verifyMobileModals(browser, BASE_URL) {
   // 3. Clipboard editor modal has viewport scroll bounds and closes cleanly.
   await page.click('.mobile-bottom-nav [data-tab="files"]');
   await page.waitForSelector("#panel-files.active");
+  // The first render reconciles any open editor against the pinned clips.
+  await page.waitForSelector("#clipboard-history > :not(.clip-status)", {state: "attached"});
   await page.evaluate(() => document.getElementById("clipboard-editor").showModal());
   const editor = page.locator("#clipboard-editor:modal");
   await editor.waitFor();
@@ -1465,10 +1481,105 @@ export async function verifyMobileModals(browser, BASE_URL) {
     };
   }, insets);
   assert.deepEqual(edCheck, { fitsX: true, fitsY: true, scrollable: true, contained: true });
-  if (await editor.isVisible()) {
-    await page.click("#clip-cancel");
-    await editor.waitFor({ state: "hidden" });
-  }
+  await page.click("#clip-cancel");
+  await editor.waitFor({ state: "hidden" });
   await ctx.close();
   console.log("Mobile landscape modal scroll, safe-area and close checks passed.");
+}
+
+// Hold individual responses so the older action finishes last, without sleeps.
+export async function verifyMobileActions(browser, url) {
+  const page = await browser.newPage({ viewport: {width: 390, height: 844}, isMobile: true, hasTouch: true });
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  const tab = name => page.tap('.mob-nav-btn[data-tab="' + name + '"]');
+  async function hold(pattern, method, response) {
+    let release, taken = false;
+    const waiting = new Promise(resolve => { release = resolve; });
+    const pending = page.waitForRequest(r => r.method() === method && pattern.test(r.url()));
+    const handler = async route => {
+      if (taken || route.request().method() !== method) return route.fallback();
+      taken = true;
+      await waiting;
+      await route.fulfill(response);
+    };
+    await page.route(pattern, handler);
+    return {pending, async finish() {
+      const request = await pending;
+      const done = page.waitForResponse(r => r.request() === request);
+      release();
+      await (await done).finished();
+      await page.unroute(pattern, handler);
+    }};
+  }
+  try {
+    await page.goto(url, {waitUntil: "networkidle"});
+    const fleet = await page.evaluate(async () => (await fetch("/api/fleet?demo=1")).json());
+    for (const device of fleet.devices) device.wol_eligible = false;
+    const refresh = await hold(/\/api\/fleet\?/, "GET", {json: fleet});
+    await page.tap("#refresh-btn");
+    await refresh.pending;
+    await page.tap('[data-menu-device="windows-pc"]');
+    await page.focus("#cmd-filter-input");
+    await page.keyboard.press("ArrowDown");
+    const map = "View on Tailnet Constellation";
+    assert.equal(await page.textContent(".cmd-item.selected .cmd-item-title"), map);
+    await refresh.finish();
+    await page.waitForFunction(() => !document.querySelector("#cmd-list").textContent.includes("Wake "));
+    assert.equal(await page.textContent("#cmd-selection"), map + ", 1 of " + await page.locator(".cmd-item").count());
+    await page.keyboard.press("Escape");
+    await page.reload({waitUntil: "networkidle"});
+
+    await page.tap("#mob-bottom-search-btn");
+    await page.fill("#cmd-filter-input", "terminal");
+    await page.evaluate(() => { document.querySelector(".cmd-item").checkVisibility = undefined; });
+    await page.keyboard.press("Enter");
+    assert.deepEqual(errors, []);
+    await page.waitForSelector("#term-demo-notice:visible");
+
+    await tab("services");
+    const action = await hold(/\/api\/services\/[^/]+\/action\?/, "POST", {status: 500, json: {detail: "Busy"}});
+    await page.locator("#services-grid [data-act=health]").first().tap();
+    await action.pending;
+    await tab("terminal");
+    const followup = /\/api\/services\?/;
+    await page.route(followup, fixtureFailure(500, "Background refresh failed"));
+    const refreshed = page.waitForResponse(followup);
+    await action.finish();
+    await (await refreshed).finished();
+    await page.unroute(followup);
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.ok(await page.isHidden("#connection-error"), "Background Services error covered Terminal");
+
+    await tab("constellation");
+    const wake = /\/api\/fleet\/wol\?/;
+    const denied = await hold(wake, "POST", {status: 403, json: {detail: "Earlier denial"}});
+    await page.tap("#wol-device-btn");
+    await denied.pending;
+    await page.route(wake, route => route.fulfill({json: {message: "New success"}}), {times: 1});
+    await page.tap("#wol-device-btn");
+    await visibleText(page, "#wol-toast", "New success");
+    await denied.finish();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await page.textContent("#mode-label"), "Demo");
+    assert.ok(await page.isHidden("#connection-error"));
+
+    await tab("files");
+    await page.waitForSelector("#clipboard-history > *");
+    const api = /\/api\/clipboard\?/;
+    const sent = await hold(api, "POST", {json: {ok: true}});
+    await page.fill("#clipboard-input", "Sent item");
+    await page.tap("#clipboard-push-btn");
+    await sent.pending;
+    const pulled = await hold(api, "GET", {json: {history: [], latest: {text: "New pull"}}});
+    await page.tap("#clipboard-pull-btn");
+    await pulled.pending;
+    await sent.finish();
+    await page.waitForSelector("#clipboard-push-btn:enabled");
+    await pulled.finish();
+    await page.waitForFunction(() => document.querySelector("#clipboard-input").value === "New pull");
+    assert.deepEqual(errors, []);
+  } finally {
+    await page.close();
+  }
 }

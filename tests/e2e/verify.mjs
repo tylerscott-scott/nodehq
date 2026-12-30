@@ -6,7 +6,7 @@ import { createServer } from "node:net";
 import { once } from "node:events";
 import path from "node:path";
 import { chromium, launchOptions } from "./browser.mjs";
-import { screenshot as capture, assertNoHorizontalOverflow, verifyConstellationLayout, verifyHelperCards, verifyLive, verifyReadOnly, verifyFeedback, verifyLiveRecovery, verifyMobileLandscape, verifyMobileModals } from "./regressions.mjs";
+import { screenshot as capture, assertNoHorizontalOverflow, verifyConstellationLayout, verifyHelperCards, verifyLive, verifyReadOnly, verifyFeedback, verifyLiveRecovery, verifyMobileActions, verifyMobileLandscape, verifyMobileModals } from "./regressions.mjs";
 
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const PROOF_DIR = path.resolve(process.env.NODEHQ_PROOF_DIR || path.join(ROOT, "proof"));
@@ -432,6 +432,7 @@ async function verifyDemo(BASE_URL) {
   assert.equal(mErrors.length, 0, `Mobile page errors: ${mErrors.join("; ")}`);
   await mobileCtx.close();
 
+  await verifyMobileActions(browser, BASE_URL);
   await verifyMobileLandscape(browser, BASE_URL);
   await verifyMobileModals(browser, BASE_URL);
 

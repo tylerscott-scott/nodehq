@@ -35,12 +35,12 @@ export function initClipboard({ state, apiFetch, apiUrl, showDeckToast: toast, b
   let editorSession = 0;
   let inputRevision = 0;
   let fillRequest = 0;
-  byId("clipboard-input").addEventListener("input", () => { ++inputRevision; });
+  input.addEventListener("input", () => { ++inputRevision; });
   const beginFill = () => {
     const request = ++fillRequest;
     const revision = inputRevision;
-    const initial = byId("clipboard-input").value;
-    return () => request === fillRequest && revision === inputRevision && byId("clipboard-input").value === initial;
+    const initial = input.value;
+    return () => request === fillRequest && revision === inputRevision && input.value === initial;
   };
 
   function render(items) {
@@ -220,6 +220,9 @@ export function initClipboard({ state, apiFetch, apiUrl, showDeckToast: toast, b
   async function mutate(button, method, suffix, payload) {
     if (state.readOnly || (suffix && state.demo)) return toast("Read-only demo");
     const feedback = beginFeedback();
+    // Sending supersedes earlier fills. A later pull or paste owns the input
+    // even when this response arrives before the new text does.
+    const canClear = suffix ? null : beginFill();
     const editedId = method === "PUT" ? editor.dataset.id : null;
     const startedEditor = editorSession;
     const sameEditor = () => editor.open && editor.dataset.id === editedId && editorSession === startedEditor;
@@ -233,10 +236,7 @@ export function initClipboard({ state, apiFetch, apiUrl, showDeckToast: toast, b
         throw new Error(data.detail || "Couldn’t update the clipboard.");
       }
       // Retire only the old notification; a completed write still updates the data.
-      if (!suffix) {
-        ++fillRequest;
-        if (input.value === payload.body) input.value = "";
-      }
+      if (canClear?.()) input.value = "";
       if (method === "PUT" && sameEditor() && draft.value === payload.body) editor.close();
       hideRevealed();
       await fetchClipboard();

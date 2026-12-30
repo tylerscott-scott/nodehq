@@ -67,7 +67,9 @@ async function apiFetch(url, options) {
   const core = path === "/api/meta" || path === "/api/fleet";
   // Actions report ordinary failures at their controls. A panel load may
   // raise a banner only during this visit. Access errors always survive navigation.
-  const local = !!options?.method || path.startsWith("/api/clipboard") ||
+  const background = (path === "/api/services" && !["connections", "services"].includes(state.activeTab)) ||
+    (path === "/api/local-ai" && !["connections", "local-ai"].includes(state.activeTab));
+  const local = background || !!options?.method || path.startsWith("/api/clipboard") ||
     path === "/api/files/preview" || path === "/api/screen/snapshot";
   const visit = tabVisit;
   const token = Symbol();
@@ -86,6 +88,8 @@ async function apiFetch(url, options) {
       if (current() && !globalErrors.has(path)) setRequestError(path, "");
     } else if (!res.ok && (path === "/api/meta" || res.status === 401 || res.status === 403 || res.status >= 500)) {
       const body = await res.clone().json().catch(() => ({}));
+      // Access failures survive navigation, but not a newer request for the same endpoint.
+      if (latestRequests.get(path) !== token) return res;
       const auth = res.status === 401 || res.status === 403;
       const setup = res.status === 503 && body.detail === "No authentication credentials configured";
       if (!auth && !setup && (local || !current() || globalErrors.has(path))) return res;
@@ -1431,7 +1435,7 @@ function renderTopology(data, forceRows = false, previousFocus = null) {
         '" width="' + box.toFixed(1) + '" height="' + box.toFixed(1) + '" preserveAspectRatio="' + (wide ? "xMidYMid slice" : "xMidYMid meet") + '" clip-path="url(#' + clipId + ')"/>' +
         '<circle class="const-node-dot" cx="' + (n.x + r * 0.7).toFixed(1) + '" cy="' + (n.y - r * 0.7).toFixed(1) + '" r="5" fill="' + dotColor + '" stroke="#ffffff" stroke-width="1.5"/>' +
         '<circle class="const-hit" cx="' + n.x + '" cy="' + n.y + '" r="' + Math.max(r, tapRadius).toFixed(1) + '" fill="transparent"/>' +
-        '<text class="const-node-title" x="' + lx + '" y="' + titleY + '" text-anchor="middle" fill="' + pal.nodeText + '" font-size="13" font-weight="700"' + titleClamp + ">" + escapeHtml(n.label) + "</text>" +
+        '<text class="const-node-title" x="' + lx + '" y="' + titleY + '" text-anchor="middle" fill="' + pal.nodeText + '" font-size="13" font-weight="700"' + titleClamp + ">" + escapeHtml(n.label) + "</text> " +
         '<text class="const-node-sub" x="' + lx + '" y="' + subY + '" text-anchor="middle" fill="' + pal.nodeSub + '" font-size="10.5"' + subClamp + ">" + escapeHtml(n.sub) + "</text>" +
         "</g>";
     });
@@ -2568,8 +2572,7 @@ function refreshOpenMenu() {
   // Keep the same action selected. If it disappeared, select nothing so
   // Enter cannot run a different action, such as Wake.
   const index = previous ? cmdState.filtered.findIndex(a => a.title === previous.title && a.category === previous.category) : -1;
-  cmdState.selectedIdx = index;
-  qs("cmd-list").querySelectorAll(".cmd-item").forEach((b) => b.classList.toggle("selected", Number(b.dataset.cmdIdx) === index));
+  selectCmd(index);
   if (focused) {
     const touch = matchMedia("(pointer: coarse)").matches;
     (touch ? qs("cmd-close-btn") : qs("cmd-filter-input")).focus();
@@ -2684,8 +2687,16 @@ function handleCmdKey(e) {
 function commandVisible(button) {
   const row = button.getBoundingClientRect();
   const list = qs("cmd-list").getBoundingClientRect();
-  return button.checkVisibility({ opacityProperty: true, visibilityProperty: true }) &&
-    row.height > 0 && row.top >= Math.max(list.top, 0) - 1 &&
+  if (typeof button.checkVisibility === "function") {
+    if (!button.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;
+  } else {
+    // Older WebKit has no checkVisibility. Never accept an invisible command.
+    for (let el = button; el; el = el.parentElement) {
+      const style = getComputedStyle(el);
+      if (style.visibility !== "visible" || style.opacity === "0" || style.contentVisibility === "hidden") return false;
+    }
+  }
+  return row.width > 0 && row.height > 0 && row.top >= Math.max(list.top, 0) - 1 &&
     row.bottom <= Math.min(list.bottom, innerHeight) + 1;
 }
 

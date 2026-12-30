@@ -1332,15 +1332,22 @@ async function verifyRecovery(page, sockets, tab, origin) {
   await checkPrompt(page, "TMUX");
 }
 
-async function checkMapFocusRedraw(page, node) {
-  assert.ok(await node.evaluate(el => {
-    el.focus();
-    return el === document.activeElement;
-  }), "Map node must accept keyboard focus");
-  const marker = await node.elementHandle();
-  await page.evaluate(() => window.dispatchEvent(new Event("resize")));
-  await page.waitForFunction(el => !el.isConnected, marker);
-  assert.ok(await node.evaluate(el => el === document.activeElement), "Map redraw lost keyboard focus");
+async function checkMapFocusRedraw(page) {
+  // Polling replaces every node. Resolve and focus the current peer in one browser task.
+  const selector = '#constellation-svg [data-node-id="peer0"]';
+  await page.evaluate(selector => {
+    const peer = document.querySelector(selector);
+    peer.focus();
+    if (peer !== document.activeElement) throw new Error("Map node must accept keyboard focus");
+    peer.dataset.beforeResize = "true";
+    window.dispatchEvent(new Event("resize"));
+  }, selector);
+  await page.waitForFunction(selector => {
+    const peer = document.querySelector(selector);
+    return peer && !peer.dataset.beforeResize;
+  }, selector);
+  assert.ok(await page.evaluate(selector => document.querySelector(selector) === document.activeElement, selector),
+    "Map redraw lost keyboard focus");
 }
 
 async function checkMapFallbackFocus(page) {
@@ -1357,10 +1364,10 @@ async function checkMapFallbackFocus(page) {
   await page.click((mobile ? ".mob-nav-btn" : ".rail-btn") + '[data-tab="constellation"]');
   await page.waitForFunction(() => document.querySelectorAll("#constellation-svg .const-node").length === 3 &&
     document.querySelector('#constellation-svg [data-node-id="peer1"]'));
-  await page.waitForResponse(r => r.url().includes("/api/fleet/topology"));
+  await page.waitForFunction(long => document.querySelector('#constellation-svg [data-node-id="peer0"] .const-node-title')?.textContent === long, long);
   assert.equal(await page.locator("#constellation-svg").getAttribute("data-layout"), "paired",
     "Long labels should require the paired fallback");
-  await checkMapFocusRedraw(page, page.locator('#constellation-svg [data-node-id="peer0"]'));
+  await checkMapFocusRedraw(page);
   await page.click((mobile ? ".mob-nav-btn" : ".rail-btn") + '[data-tab="connections"]');
   await page.unroute(pattern);
 }
@@ -1396,8 +1403,7 @@ async function checkDenseMaps(page, tab) {
       await checkMap(page, expected, links);
     }
     if (count === 1 || count === 2 || count === 3 || count === 6) {
-      const node = page.locator('#constellation-svg [data-node-id="peer0"]');
-      await checkMapFocusRedraw(page, node);
+      await checkMapFocusRedraw(page);
     }
     await tab("connections", ".hw-card");
     await page.unroute(pattern);
@@ -1437,7 +1443,7 @@ async function checkStatusColors(page) {
     await response;
     await page.waitForSelector("#panel-" + name + ".active");
   };
-  const states = ["online", "idle", "degraded", "offline"];
+  const states = ["online", "idle", "degraded", "stalled", "offline"];
   const fleetPattern = u => u.pathname === "/api/fleet";
   const mapPattern = u => u.pathname === "/api/fleet/topology";
   const fleet = async route => {
@@ -1478,7 +1484,7 @@ async function checkStatusColors(page) {
         const dot = document.querySelector('#fleet-grid [data-device-id="status-' + status + '"] .status-dot');
         return dot ? getComputedStyle(dot).backgroundColor : null;
       }), states);
-      assert.deepEqual(cards, [green, amber, amber, gray], theme + " device status colors");
+      assert.deepEqual(cards, [green, amber, amber, amber, gray], theme + " device status colors");
       await tab("constellation");
       await page.waitForSelector('#constellation-svg [data-node-id="status-offline"]', {state: "attached"});
       const markers = await page.evaluate(states =>
@@ -1487,7 +1493,7 @@ async function checkStatusColors(page) {
           return [getComputedStyle(node.querySelector(".const-node-dot")).fill,
             getComputedStyle(node.querySelector(".const-node-disc")).stroke];
         }), states);
-      assert.deepEqual(markers, [green, amber, amber, gray].map(c => [c, c]), theme + " map status colors");
+      assert.deepEqual(markers, [green, amber, amber, amber, gray].map(c => [c, c]), theme + " map status colors");
     }
   } finally {
     await page.unroute(fleetPattern, fleet);
