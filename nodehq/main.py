@@ -544,6 +544,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             history.attach_sparklines(fleet["devices"], points, demo=True)
             return fleet
         fleet["hardware"] = host_readings.snapshot()
+        for device in fleet["devices"]:
+            if "latency_ms" in device:
+                ping = app.state.v2.peer_ping(device)
+                device["latency_ms"] = ping["latency_ms"]
+                device["latency_updated_at"] = ping["latency_updated_at"]
         # A delayed status lookup must not restore an older fleet after a
         # newer request has suspended or replaced its associations.
         if started < last_fleet_start:

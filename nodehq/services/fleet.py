@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from nodehq.devices import DeviceSnapshot, device_inventory, load_wol_allowlist, local_devices as _local_config
+from nodehq.services import map_overlays
 from nodehq.helper.updates import tailscale_info
 from nodehq.services.metrics_history import demo_usage, valid_id
 from nodehq.services.tailscale import read_fleet_status as read_status
@@ -107,11 +108,18 @@ def _lan_devices(config: dict[str, Any]) -> list[dict[str, Any]]:
         if not dev_id or not name:
             continue
         match = item.get("match")
-        matches = [normalize_device_key(str(m)) for m in match if normalize_device_key(str(m))] if isinstance(match, list) else []
-        hostname = str(item.get("hostname") or dev_id).strip()
-        if not matches:
-            norm_host = normalize_device_key(hostname)
-            matches = [norm_host] if norm_host else []
+        matches = (
+            [norm for m in match if (norm := str(m).strip().lower().rstrip("."))]
+            if isinstance(match, list)
+            else []
+        )
+        hostname = str(item.get("hostname") or "").strip()
+        if hostname:
+            norm_host = hostname.lower().rstrip(".")
+            if norm_host and norm_host not in matches:
+                matches.append(norm_host)
+        elif not matches:
+            matches.append(dev_id.lower())
         out.append({
             "id": dev_id,
             "name": name,
@@ -316,8 +324,13 @@ def _lan_placeholder(lan: dict[str, Any], now: datetime, demo: bool = False) -> 
         "id": lan["id"],
         "history_available": valid_id(lan["id"]),
         "name": lan["name"],
-        "hostname": lan["hostname"],
-        "ip": "—" if demo or not lan["lan_ip"] else lan["lan_ip"],
+        "hostname": lan["hostname"] or None,
+        "ip": None,
+        "tailscale_ip": None,
+        "lan_ip": None if demo else lan["lan_ip"] or None,
+        "mac_address": (map_overlays.mask_mac_for_demo(lan["mac"]) if demo
+                        else map_overlays.normalize_mac(lan["mac"])),
+        "wifi_rssi_dbm": None,
         "role": lan["subtitle"],
         "os": lan["os"],
         "status": "not_joined",
@@ -326,6 +339,7 @@ def _lan_placeholder(lan: dict[str, Any], now: datetime, demo: bool = False) -> 
         "footer": "Ready to link on Tailscale",
         "image": _icon_path(lan["icon"]),
         "latency_ms": None,
+        "latency_updated_at": None,
         "cpu_pct": None,
         "ram_used_gb": None,
         "ram_total_gb": None,
@@ -340,6 +354,22 @@ def _lan_placeholder(lan: dict[str, Any], now: datetime, demo: bool = False) -> 
     }
 
 
+DEMO_PEER_TRANSPORTS: dict[str, tuple[str, str | None]] = {
+    "windows-pc": ("DIRECT", None),
+    "iphone": ("DIRECT", None),
+    "ipad": ("DIRECT", None),
+    "mini-pc": ("DERP", "nyc"),
+}
+
+
+def transport_status_label(transport: str, relay: str | None) -> str:
+    if transport == "DERP":
+        return f"DERP {relay}" if relay else "DERP"
+    if transport == "DIRECT":
+        return "Direct"
+    return ""
+
+
 DEMO_LAN_DEVICE = {
     "id": "gaming-pc",
     "name": "Alienware PC",
@@ -348,12 +378,12 @@ DEMO_LAN_DEVICE = {
     "subtitle": "Studio LAN",
     "os": "Windows 11 · Local",
     "lan_ip": "",
-    "mac": "",
+    "mac": "xx:xx:xx:xx:xx:47",
     "icon": "gaming",
 }
 
 
-def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") -> dict[str, Any]:
+def _demo_fleet(now: float | None = None) -> dict[str, Any]:
     t = now if now is not None else time.time()
     snapshot = datetime.fromtimestamp(t, UTC)
     wave = math.sin(t / 7.0)
@@ -367,7 +397,7 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
     ram_used = 32 * windows_ram / 100
     ram_free = round(32 - ram_used, 1)
 
-    return {
+    data = {
         "mode": "demo",
         "hardware": hardware,
         "tailnet": "example.tailnet.ts.net",
@@ -384,13 +414,13 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
                 "id": "workstation",
                 "name": "Mac Studio",
                 "hostname": "mac-studio.tailnet.ts.net",
-                "ip": "100.64.10.10",
+                "ip": "100.64.x.10",
                 "role": "Local Tailscale Host",
                 "os": "macOS (arm64)",
                 "status": "online",
                 "status_label": "This Host",
                 **device_times(snapshot),
-                "footer": f"100.64.10.10 · This host · Local AI {gen_tps} tok/s",
+                "footer": f"100.64.x.10 · This host · Local AI {gen_tps} tok/s",
                 "image": "/static/devices/mini-pc.png",
                 "latency_ms": round(1.2 + 0.3 * abs(wave), 1),
                 "cpu_pct": hardware["cpu_load_pct"],
@@ -406,13 +436,13 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
                 "id": "windows-pc",
                 "name": "Workstation PC",
                 "hostname": "workstation-pc.tailnet.ts.net",
-                "ip": "100.64.10.13",
+                "ip": "100.64.x.13",
                 "role": "Tailnet Peer",
                 "os": win_tel["os_version"] or "Windows 11 Pro",
                 "status": win_tel["status"],
                 "status_label": "Direct",
                 **device_times(snapshot, expiry=snapshot + timedelta(days=4)),
-                "footer": f"100.64.10.13 · Direct · {ram_free} GB RAM free",
+                "footer": f"100.64.x.13 · Direct · {ram_free} GB RAM free",
                 "image": "/static/devices/mini-pc.png",
                 "latency_ms": round(2.6 + 0.5 * abs(wave2), 1),
                 "cpu_pct": windows_cpu,
@@ -440,13 +470,13 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
                 "id": "iphone",
                 "name": "iPhone 17 Pro",
                 "hostname": "iphone-17-pro.tailnet.ts.net",
-                "ip": "100.64.10.14",
+                "ip": "100.64.x.14",
                 "role": "Tailnet Peer",
                 "os": "iOS",
                 "status": "offline",
                 "status_label": "Offline",
                 **device_times(snapshot, seen=snapshot - timedelta(minutes=14)),
-                "footer": "100.64.10.14",
+                "footer": "100.64.x.14",
                 "image": "/static/devices/iphone.png",
                 "latency_ms": None,
                 "cpu_pct": None,
@@ -462,7 +492,7 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
                 "id": "ipad",
                 "name": "iPad",
                 "hostname": "ipad.tailnet.ts.net",
-                "ip": "100.64.10.22",
+                "ip": "100.64.x.22",
                 "role": "iPadOS · Desk Display",
                 "os": "iPadOS (arm64)",
                 "status": "idle",
@@ -470,7 +500,6 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
                 **device_times(snapshot),
                 "footer": "Low-Power 60fps UI",
                 "image": "/static/devices/ipad.png",
-                "latency_ms": round(24.5 + 1.8 * abs(wave2), 1),
                 "cpu_pct": None,
                 "ram_used_gb": None,
                 "ram_total_gb": None,
@@ -485,11 +514,11 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
                 "id": "mini-pc",
                 "name": "Linux Mini PC",
                 "hostname": "mini-pc.tailnet.ts.net",
-                "ip": "100.64.10.15",
+                "ip": "100.64.x.15",
                 "role": "Linux · Build Server",
                 "os": "Linux (x86_64)",
                 "status": "online",
-                "status_label": "Direct",
+                "status_label": transport_status_label(*DEMO_PEER_TRANSPORTS["mini-pc"]),
                 **device_times(snapshot),
                 "footer": "Build server · Ready",
                 "image": "/static/devices/mini-pc.png",
@@ -509,6 +538,14 @@ def _demo_fleet(now: float | None = None, windows_hostname: str = "Windows PC") 
     }
 
 
+    for device in data["devices"]:
+        device["ip"] = map_overlays.mask_ip_for_demo(device["ip"])
+        device["tailscale_ip"] = device["ip"]
+        device["mac_address"] = map_overlays.mask_mac_for_demo(device.get("mac_address"))
+        device["wifi_rssi_dbm"] = device["latency_ms"] = device["latency_updated_at"] = None
+    return data
+
+
 def _automatic_image(name: str, os_name: str, dns_name: str = "") -> str:
     low = f"{name} {dns_name} {os_name}".lower()
     if "shared-to-user" in low or "shared device" in low:
@@ -526,12 +563,97 @@ def _automatic_image(name: str, os_name: str, dns_name: str = "") -> str:
     return DEVICE_DIR + ICON_FILES["linux"]
 
 
+def peer_id(node: dict[str, Any], peer_key: str | None = None, *, is_self: bool = False) -> str:
+    raw_id = str(node.get("ID") or "").strip()
+    if raw_id:
+        return raw_id.lower()
+    if peer_key is not None and str(peer_key).strip():
+        return str(peer_key).strip().lower()
+    pub = str(node.get("PublicKey") or "").strip()
+    if pub:
+        return pub.lower()
+    if is_self:
+        return str(node.get("HostName") or (node.get("DNSName") or "").split(".")[0] or "self").strip().lower()
+    dns_name = str(node.get("DNSName") or "").strip().rstrip(".")
+    return (dns_name or str(node.get("HostName") or "").strip() or "unknown").lower()
+
+
+def indexed_peers(raw_json: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """Return unique, stable (device_id, peer_node) pairs for Tailscale peers."""
+    used: set[str] = set()
+    self_node = raw_json.get("Self")
+    if isinstance(self_node, dict):
+        used.add(peer_id(self_node, is_self=True))
+    peers = raw_json.get("Peer") or {}
+    if not isinstance(peers, dict):
+        return []
+    out: list[tuple[str, dict[str, Any]]] = []
+    for raw_key, peer in peers.items():
+        if not isinstance(peer, dict):
+            continue
+        key_str = str(raw_key).strip()
+        candidate = peer_id(peer, peer_key=key_str or None)
+        if candidate in used:
+            if key_str and key_str.lower() not in used:
+                candidate = key_str.lower()
+            else:
+                suffix = 2
+                while f"{candidate}-{suffix}" in used:
+                    suffix += 1
+                candidate = f"{candidate}-{suffix}"
+        used.add(candidate)
+        out.append((candidate, peer))
+    return out
+
+
 def peer_transport(node: dict[str, Any]) -> tuple[str, str | None]:
     """Classify the current route reported by tailscale status."""
     if str(node.get("CurAddr") or "").strip():
         return "DIRECT", None
     relay = str(node.get("Relay") or "").strip()
     return ("DERP", relay) if relay else ("UNKNOWN", None)
+
+
+def _match_lan_devices(
+    raw_nodes: list[tuple[str, dict[str, Any], bool]],
+    lan_devices: list[dict[str, Any]],
+) -> dict[int, dict[str, Any]]:
+    """Unambiguously match LAN entries to Tailscale nodes, prioritizing exact configured FQDNs."""
+    if not raw_nodes or not lan_devices:
+        return {}
+    node_fqdns: list[set[str]] = []
+    node_shorts: list[set[str]] = []
+    for _, node, _ in raw_nodes:
+        dns_fqdn = str(node.get("DNSName") or "").strip().rstrip(".").lower()
+        dns_short = dns_fqdn.split(".")[0] if dns_fqdn else ""
+        host = str(node.get("HostName") or "").strip().rstrip(".").lower()
+        node_fqdns.append({name for name in (dns_fqdn, host) if "." in name})
+        node_shorts.append({name for name in (host, dns_short) if name})
+
+    candidates: dict[int, list[tuple[bool, dict[str, Any]]]] = {}
+    for lan in lan_devices:
+        fqdn_patterns = {m for m in lan["match"] if "." in m}
+        short_patterns = {m for m in lan["match"] if "." not in m}
+        fqdn_hits = (
+            [idx for idx, names in enumerate(node_fqdns) if names.intersection(fqdn_patterns)]
+            if fqdn_patterns else []
+        )
+        if fqdn_hits:
+            if len(fqdn_hits) == 1:
+                candidates.setdefault(fqdn_hits[0], []).append((True, lan))
+            continue
+        if short_patterns:
+            short_hits = [idx for idx, names in enumerate(node_shorts) if names.intersection(short_patterns)]
+            if len(short_hits) == 1:
+                candidates.setdefault(short_hits[0], []).append((False, lan))
+
+    matched: dict[int, dict[str, Any]] = {}
+    for idx, entries in candidates.items():
+        fqdn_only = [lan for is_fqdn, lan in entries if is_fqdn]
+        chosen = fqdn_only if fqdn_only else [lan for _, lan in entries]
+        if len(chosen) == 1:
+            matched[idx] = chosen[0]
+    return matched
 
 
 def parse_tailscale_status(
@@ -558,9 +680,18 @@ def _parse_status(raw_json: dict[str, Any], inventory: DeviceSnapshot | None, no
     lan_devices = _lan_devices(config)
     linked_lan: set[str] = set()
 
-    def _entry_to_device(node: dict[str, Any], is_self: bool, source: str) -> dict[str, Any]:
-        ips = node.get("TailscaleIPs") or []
-        ip = ips[0] if ips else "—"
+    rows = []
+    if isinstance(raw_json.get("Self"), dict):
+        rows.append(("self", raw_json["Self"], True))
+    rows.extend((f"peer:{key}", node, False) for key, node in (raw_json.get("Peer") or {}).items()
+                if isinstance(node, dict))
+    matches = _match_lan_devices(rows, lan_devices)
+
+    def _entry_to_device(node: dict[str, Any], is_self: bool, source: str, lan) -> dict[str, Any]:
+        ip = map_overlays.tailnet_ipv4(node.get("TailscaleIPs"))
+        tailscale_ip = map_overlays.tailnet_connect_ip(node.get("TailscaleIPs"))
+        latency_ms = None if is_self else map_overlays.peer_latency_ms(node)
+        display_ip = ip or tailscale_ip
         dns_name = str(node.get("DNSName") or "").strip().rstrip(".")
         raw_host = str(node.get("HostName") or "").strip().rstrip(".")
         os_name = str(node.get("OS") or "unknown")
@@ -574,18 +705,6 @@ def _parse_status(raw_json: dict[str, Any], inventory: DeviceSnapshot | None, no
         synthetic_id = _synthetic_device_id(source)
         dns_short = dns_name.split(".")[0] if dns_name else ""
         display_host = raw_host or dns_name or "unknown"
-        hostnames = {
-            h for h in (
-                normalize_device_key(raw_host),
-                normalize_device_key(dns_name),
-                normalize_device_key(dns_short),
-            )
-            if h
-        }
-        lan = next(
-            (lan for lan in lan_devices if hostnames.intersection([normalize_device_key(lan["hostname"]), *lan["match"]])),
-            None,
-        )
         if lan:
             linked_lan.add(lan["id"])
 
@@ -593,7 +712,7 @@ def _parse_status(raw_json: dict[str, Any], inventory: DeviceSnapshot | None, no
         role = lan["subtitle"] if lan else ("Local Tailscale Host" if is_self else "Tailnet Peer")
         status_label = "This host" if is_self and status != "offline" else status.title()
         if not is_self and online and transport != "UNKNOWN":
-            status_label = f"DERP {relay}" if relay else "Direct"
+            status_label = transport_status_label(transport, relay)
         actions = ["local-ai", "terminal", "files", "screen"] if is_self else ["copy-ssh"]
         image = _icon_path(lan["icon"]) if lan else _automatic_image(raw_host or dns_name, os_name, dns_name)
 
@@ -602,6 +721,7 @@ def _parse_status(raw_json: dict[str, Any], inventory: DeviceSnapshot | None, no
             "name": display_name,
             "hostname": dns_name or raw_host or "unknown",
             "ip": ip,
+            "tailscale_ip": tailscale_ip,
             "role": role,
             "os": os_name,
             "tailscale": tailscale_info(node, raw_json if is_self else None),
@@ -612,9 +732,12 @@ def _parse_status(raw_json: dict[str, Any], inventory: DeviceSnapshot | None, no
                 expired=node.get("Expired") is True,
                 seen=tailscale_time(node.get("LastSeen")), warn_days=warn_days,
             ),
-            "footer": f"{ip} · {status_label}",
+            "footer": f"{display_ip} · {status_label}" if display_ip else status_label,
             "image": image,
-            "latency_ms": None,
+            "latency_ms": latency_ms,
+            "latency_updated_at": round(t, 2) if latency_ms is not None else None,
+            "mac_address": map_overlays.normalize_mac(lan["mac"]) if lan else None,
+            "wifi_rssi_dbm": None,
             "cpu_pct": None,
             "ram_used_gb": None,
             "ram_total_gb": None,
@@ -644,15 +767,8 @@ def _parse_status(raw_json: dict[str, Any], inventory: DeviceSnapshot | None, no
             device["lan_device"] = True
         return device
 
-    self_node = raw_json.get("Self")
-    if isinstance(self_node, dict):
-        devices.append(_entry_to_device(self_node, is_self=True, source="self"))
-
-    peers = raw_json.get("Peer") or {}
-    if isinstance(peers, dict):
-        for peer_key, peer in peers.items():
-            if isinstance(peer, dict):
-                devices.append(_entry_to_device(peer, is_self=False, source=f"peer:{peer_key}"))
+    for idx, (source, node, is_self) in enumerate(rows):
+        devices.append(_entry_to_device(node, is_self, source, matches.get(idx)))
 
     for lan in lan_devices:
         if lan["id"] not in linked_lan:
@@ -673,6 +789,7 @@ def _parse_status(raw_json: dict[str, Any], inventory: DeviceSnapshot | None, no
         "not_joined": sum(1 for d in devices if d["status"] == "not_joined"),
     }
     magic_suffix = (raw_json.get("MagicDNSSuffix") or "").strip(".")
+    peers = raw_json.get("Peer") or {}
 
     return {
         "mode": "live",
@@ -683,6 +800,14 @@ def _parse_status(raw_json: dict[str, Any], inventory: DeviceSnapshot | None, no
         "summary": summary,
         "devices": devices,
     }
+
+
+def add_host_network(devices: list[dict[str, Any]]) -> None:
+    host = next((d for d in devices if d["is_self"]), None)
+    if host:
+        signal, mac = map_overlays.local_network()
+        host["wifi_rssi_dbm"] = signal
+        host["mac_address"] = host["mac_address"] or mac
 
 
 def get_fleet_status(
@@ -702,6 +827,7 @@ def get_fleet_status(
     snapshot = device_inventory()
     if status is not None:
         data = _parse_status(status, snapshot, None, wol_allowlist, settings_config)
+        add_host_network(data["devices"])
         if status.get("BackendState") == "NeedsLogin":
             data.update(tailnet="unavailable", fleet_unavailable=True,
                         notice="This host’s key expired. Sign in to Tailscale on the host to reconnect.")

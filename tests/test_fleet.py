@@ -125,9 +125,9 @@ def test_fleet_demo_endpoint_has_six_generic_hardware_cards(client: TestClient) 
     assert "iPhone 17 Pro" in names
     assert "Linux Mini PC" in names
     ips = {d["name"]: d["ip"] for d in data["devices"]}
-    assert ips["Mac Studio"] == "100.64.10.10"
-    assert ips["Workstation PC"] == "100.64.10.13"
-    assert ips["iPhone 17 Pro"] == "100.64.10.14"
+    assert ips["Mac Studio"] == "100.64.x.10"
+    assert ips["Workstation PC"] == "100.64.x.13"
+    assert ips["iPhone 17 Pro"] == "100.64.x.14"
     assert all(not str(d["ip"]).startswith("100.64.0.") for d in data["devices"])
 
 
@@ -168,6 +168,7 @@ def test_cards_and_topology_use_the_current_direct_address(settings, monkeypatch
     cards = parse_tailscale_status(raw)["devices"]
     assert next(card for card in cards if card["id"] == "peer")["status_label"] == "Direct"
     hub = NodeHQV2Manager(settings)
+    monkeypatch.setattr("nodehq.services.map_overlays.local_network", lambda: (None, None))
     monkeypatch.setattr(hub, "_tailscale_status_json", lambda: raw)
     monkeypatch.setattr(hub, "_schedule_pings", lambda targets: None)
     link, = hub.get_topology()["links"]
@@ -195,6 +196,8 @@ def test_wol_ui_and_dispatch_share_validated_targets(tmp_path, monkeypatch, capl
     from nodehq.config import load_settings
     from nodehq.services.v2_hub import NodeHQV2Manager
 
+    for key in ("NODEHQ_DEMO", "DEMO", "NODEHQ_HOSTED_DEMO", "WOL_ALLOWLIST_JSON"):
+        monkeypatch.delenv(key, raising=False)
     _write_devices(tmp_path, monkeypatch, {
         "WOL_ALLOWLIST_JSON": {"peer": "02:00:00:00:00:12"},
         "lan_devices": [{"id": "bad", "mac": "invalid"}],
@@ -278,3 +281,186 @@ def test_case_sensitive_lan_placeholder_wol_id_preserved(tmp_path, monkeypatch) 
     lan_no_mac = next(d for d in parsed_no_mac if d["name"] == "Studio PC")
     assert lan_no_mac["wol_eligible"] is False
     assert lan_no_mac["wol_id"] is None
+def test_parse_tailscale_status_loads_local_config_once_for_large_fleet(monkeypatch) -> None:
+    from nodehq.services import fleet
+
+    calls = 0
+
+    def fake_config():
+        nonlocal calls
+        calls += 1
+        return {
+            "aliases": {"peer-1": "Peer One"},
+            "icons": {"peer-2": "ai"},
+            "primary": ["peer-3"],
+            "lan_devices": [],
+        }
+
+    monkeypatch.setattr(fleet, "_local_config", fake_config)
+    raw = {
+        "Self": {"ID": "self-1", "HostName": "host", "TailscaleIPs": ["100.64.10.1"], "OS": "macOS", "Online": True},
+        "Peer": {
+            f"nodekey:p{i}": {
+                "ID": f"p{i}",
+                "HostName": f"peer-{i}",
+                "TailscaleIPs": [f"100.64.10.{i + 1}"],
+                "OS": "linux",
+                "Online": True,
+            }
+            for i in range(1, 65)
+        },
+    }
+    parsed = parse_tailscale_status(raw, wol_allowlist=())
+    assert len(parsed["devices"]) == 65
+    assert calls == 1
+
+
+def test_ipv6_only_peer_preserves_connect_address_with_nullable_ipv4(monkeypatch, settings) -> None:
+    from nodehq.services.v2_hub import NodeHQV2Manager
+
+    monkeypatch.setattr("nodehq.services.fleet._local_config", lambda: {})
+    monkeypatch.setattr("nodehq.services.map_overlays.local_network", lambda: (None, None))
+    raw = {
+        "Self": {"ID": "self", "HostName": "host", "TailscaleIPs": ["100.64.10.1"], "Online": True},
+        "Peer": {
+            "v6": {"ID": "v6", "HostName": "ipv6-box", "TailscaleIPs": ["fe80::1", "::1", "fd00::2"], "OS": "linux", "Online": True},
+            "badv6": {"ID": "badv6", "HostName": "bad-box", "TailscaleIPs": ["fe80::1%eth0", "ff02::1", "::"], "OS": "linux", "Online": True},
+        },
+    }
+    cards = {d["id"]: d for d in parse_tailscale_status(raw, wol_allowlist=())["devices"]}
+    assert cards["v6"]["ip"] is None
+    assert cards["v6"]["tailscale_ip"] == "fd00::2"
+    assert cards["badv6"]["ip"] is None
+    assert cards["badv6"]["tailscale_ip"] is None
+
+    hub = NodeHQV2Manager(settings)
+    monkeypatch.setattr(hub, "_tailscale_status_json", lambda: raw)
+    scheduled = {}
+    monkeypatch.setattr(hub, "_schedule_pings", scheduled.update)
+    hub.get_topology()
+    assert scheduled == {"v6": "fd00::2"}
+
+
+def test_ambiguous_hostname_does_not_assign_lan_mac_and_prefers_exact_fqdn(monkeypatch) -> None:
+    from nodehq.services import fleet
+
+    raw = {
+        "Self": {"ID": "self", "HostName": "host", "TailscaleIPs": ["100.64.10.1"], "Online": True},
+        "Peer": {
+            "p1": {
+                "ID": "p1",
+                "HostName": "workstation",
+                "DNSName": "workstation.example.test.",
+                "TailscaleIPs": ["100.64.10.2"],
+                "Online": True,
+            },
+            "p2": {
+                "ID": "p2",
+                "HostName": "workstation",
+                "DNSName": "workstation-1.example.test.",
+                "TailscaleIPs": ["100.64.10.3"],
+                "Online": True,
+            },
+        },
+    }
+    monkeypatch.setattr(fleet, "_local_config", lambda: {
+        "lan_devices": [{"id": "ws", "hostname": "workstation", "mac": "02:00:00:00:00:47"}],
+    })
+    ambiguous = {d["id"]: d for d in parse_tailscale_status(raw, wol_allowlist=())["devices"]}
+    assert ambiguous["p1"]["mac_address"] is None
+    assert ambiguous["p2"]["mac_address"] is None
+
+    monkeypatch.setattr(fleet, "_local_config", lambda: {
+        "lan_devices": [{
+            "id": "ws",
+            "hostname": "workstation",
+            "match": ["workstation.example.test", "workstation"],
+            "mac": "02:00:00:00:00:47",
+        }],
+    })
+    resolved = {d["id"]: d for d in parse_tailscale_status(raw, wol_allowlist=())["devices"]}
+    assert resolved["p1"]["mac_address"] == "02:00:00:00:00:47"
+    assert resolved["p2"]["mac_address"] is None
+
+
+def test_missing_peer_ids_use_unique_stable_keys_for_duplicate_hostnames(monkeypatch, settings) -> None:
+    from nodehq.services.v2_hub import NodeHQV2Manager
+
+    monkeypatch.setattr("nodehq.services.fleet._local_config", lambda: {})
+    monkeypatch.setattr("nodehq.services.map_overlays.local_network", lambda: (None, None))
+    raw = {
+        "Self": {"ID": "self", "HostName": "host", "TailscaleIPs": ["100.64.10.1"], "Online": True},
+        "Peer": {
+            "nodekey:aaa": {"HostName": "worker", "DNSName": "worker-a.example.test.", "TailscaleIPs": ["100.64.10.2"], "Online": True},
+            "nodekey:bbb": {"HostName": "worker", "DNSName": "worker-b.example.test.", "TailscaleIPs": ["100.64.10.3"], "Online": True},
+            "nodekey:ccc": {"TailscaleIPs": ["100.64.10.4"], "Online": True},
+            "nodekey:ddd": {"TailscaleIPs": ["100.64.10.5"], "Online": True},
+        },
+    }
+    parsed = parse_tailscale_status(raw, wol_allowlist=())
+    ids = [d["id"] for d in parsed["devices"]]
+    assert len(ids) == len(set(ids)) == 5
+    by_id = {d["id"]: d for d in parsed["devices"]}
+    assert by_id["nodekey:aaa"]["ip"] == "100.64.10.2"
+    assert by_id["nodekey:bbb"]["ip"] == "100.64.10.3"
+    assert by_id["nodekey:ccc"]["ip"] == "100.64.10.4"
+    assert by_id["nodekey:ddd"]["ip"] == "100.64.10.5"
+
+    hub = NodeHQV2Manager(settings)
+    monkeypatch.setattr(hub, "_tailscale_status_json", lambda: raw)
+    monkeypatch.setattr(hub, "_schedule_pings", lambda _: None)
+    topo = hub.get_topology()
+    node_ids = [n["id"] for n in topo["nodes"]]
+    assert len(node_ids) == len(set(node_ids)) == 5
+    assert {l["to"] for l in topo["links"]} == {"nodekey:aaa", "nodekey:bbb", "nodekey:ccc", "nodekey:ddd"}
+
+
+def test_demo_mini_pc_transport_is_consistent_between_fleet_and_topology(client: TestClient) -> None:
+    fleet_data = client.get("/api/fleet?demo=1").json()
+    topo_data = client.get("/api/fleet/topology?demo=1").json()
+    mini_card = next(d for d in fleet_data["devices"] if d["id"] == "mini-pc")
+    mini_node = next(n for n in topo_data["nodes"] if n["id"] == "mini-pc")
+    mini_link = next(l for l in topo_data["links"] if l["to"] == "mini-pc")
+    assert mini_link["transport"] == "DERP"
+    assert mini_link["relay"] == "nyc"
+    assert mini_card["status_label"] == "DERP nyc"
+    assert mini_node["sub"] == "Linux Build Server"
+
+
+def test_unmatched_lan_placeholder_allocates_unique_id_and_keeps_wol_id(monkeypatch, settings) -> None:
+    from dataclasses import replace
+    from nodehq.services import fleet
+    from nodehq.services.v2_hub import NodeHQV2Manager
+
+    monkeypatch.setattr(fleet, "_local_config", lambda: {
+        "lan_devices": [{"id": "worker", "name": "LAN Worker", "hostname": "worker", "mac": "02:00:00:00:00:47"}],
+    })
+    monkeypatch.setattr("nodehq.services.map_overlays.local_network", lambda: (None, None))
+    raw = {
+        "Self": {"HostName": "worker", "TailscaleIPs": ["100.64.10.1"], "OS": "macOS", "Online": True},
+        "Peer": {
+            "p2": {"ID": "p2", "HostName": "worker", "TailscaleIPs": ["100.64.10.2"], "OS": "linux", "Online": True},
+        },
+    }
+    allowlist = (("worker", "02:00:00:00:00:47"),)
+    parsed = parse_tailscale_status(raw, wol_allowlist=allowlist)
+    devices = parsed["devices"]
+    ids = [d["id"] for d in devices]
+    assert len(ids) == len(set(ids)) == 3
+    hub = next(d for d in devices if d["is_self"])
+    placeholder = next(d for d in devices if d["status"] == "not_joined")
+    assert hub["id"] == "worker"
+    assert placeholder["id"] != "worker"
+    assert placeholder["lan_id"] == "worker"
+    assert placeholder["wol_eligible"] is True
+    assert placeholder["wol_id"] == "worker"
+
+    cfg = replace(settings, wol_allowlist=allowlist)
+    hub_mgr = NodeHQV2Manager(cfg)
+    monkeypatch.setattr(hub_mgr, "_tailscale_status_json", lambda: raw)
+    monkeypatch.setattr(hub_mgr, "_schedule_pings", lambda _: None)
+    topo = hub_mgr.get_topology()
+    node_ids = [n["id"] for n in topo["nodes"]]
+    assert len(node_ids) == len(set(node_ids)) == 3
+    assert any(n["is_hub"] and n["id"] == "worker" for n in topo["nodes"])
+    assert any(n["id"] == placeholder["id"] and not n["is_hub"] for n in topo["nodes"])

@@ -360,7 +360,7 @@ class HelperStats:
             device_id = device["id"]
             key = device_id.lower()
             lan = (device.get("lan_id") or "").lower()
-            host = device["hostname"].lower().rstrip(".")
+            host = (device.get("hostname") or "").lower().rstrip(".")
             short = host.split(".")[0]
             ids[key].append(device_id)
             if lan:

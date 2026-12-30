@@ -327,6 +327,20 @@ Each machine caches local checks in memory for 15 minutes, including unavailable
 
 `GET /api/fleet/{device_id}/updates` uses the same authentication as the fleet. It returns `os`, `tailscale`, `containers`, `boot_time`, `uptime_seconds`, `reboot_required` and the fleet's `update_count`. For a paired peer, `helper` reports its state and, when available, the sample's Unix timestamp and remaining freshness in milliseconds (`fresh_ms`). Cards drop helper counts when that time runs out. Unknown readings are `null`. The helper's optional `updates` object and host telemetry include only the readings, without container names, image identifiers, package titles or raw daemon output. Demo requests use simulated data only.
 
+### Network map labels
+
+Open **Map** (Tailnet Constellation) and choose a label above the devices. Every device always shows its name and subtitle. **Host** shows only those. Choosing IP, Wi-Fi, Latency or MAC adds a smaller line beneath each device's name and subtitle. Use Tab and the arrow keys to switch labels. The browser remembers just the selection when local storage is available. Devices without a reading keep their name and subtitle. Connection lines show whether each link is Direct or Relay, with its latency when available. Select a device to see its details.
+
+| Label | Source |
+| --- | --- |
+| Host | Device name and subtitle only |
+| IP | Tailscale IPv4 address. A LAN-only device has no Tailscale IP. |
+| Wi-Fi | Signal in dBm for the NodeHQ host’s default interface on Linux or macOS. Ethernet, remote devices and unavailable readings stay blank. |
+| Latency | Online peer RTT from status or the map’s background Tailscale pings, valid for up to 30 seconds. Bright blue is below 25 ms, slate blue is 25–80 ms, and deep navy blue is above 80 ms. |
+| MAC | The matching `lan_devices` entry’s `mac`, or the host’s default interface address when readable |
+
+The live `/api/fleet` devices and `/api/fleet/topology` nodes include `hostname`, `ip`, `wifi_rssi_dbm`, `latency_ms` and `mac_address`. Missing values are `null`. Anyone with dashboard access can read these addresses. Interface checks run without sudo, use a 30-second cache and may take a refresh to appear. Demo uses masked sample addresses such as `100.64.x.12` and `xx:xx:xx:xx:xx:47`. It skips host checks and leaves the device Wi-Fi and latency overlays blank. Demo connection lines show simulated latency.
+
 ### Host and model telemetry
 
 Live host telemetry, including the Windows telemetry endpoint, samples the machine running NodeHQ. Install the optional `psutil` extra with `.venv/bin/python -m pip install '.[telemetry]'` for host metrics such as CPU, memory, and disk usage. A peer card shows a dash when a measurement is unavailable.

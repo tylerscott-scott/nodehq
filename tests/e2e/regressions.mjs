@@ -1374,3 +1374,320 @@ export async function verifyUpdateBadges(browser, url) {
   assert.equal(await badge.count(), 0, "Duplicate IDs shared a badge");
   await page.close();
 }
+
+function makeDenseTopology(peerCount, nowSec) {
+  const nodes = [{
+    id: "hub", label: "Studio Hub", hostname: "studio.example.test", ip: "100.64.x.1",
+    mac_address: "xx:xx:xx:xx:xx:01", wifi_rssi_dbm: -48, latency_ms: null, latency_updated_at: null,
+    sub: "Local Tailscale Host", status: "online", is_hub: true, image: "/static/devices/mac-studio.png",
+  }];
+  const links = [];
+  for (let i = 1; i <= peerCount; i++) {
+    const id = "peer-" + i;
+    nodes.push({
+      id, label: "Peer " + i, hostname: "peer-" + i + ".example.test", ip: "100.64.x." + (10 + i),
+      mac_address: "xx:xx:xx:xx:xx:" + String(10 + i).padStart(2, "0"),
+      wifi_rssi_dbm: null, latency_ms: i % 3 === 0 ? 95 : 18, latency_updated_at: nowSec,
+      sub: "Direct", status: "online", is_hub: false, image: "/static/devices/mini-pc.png",
+    });
+    links.push({
+      from: "hub", to: id, transport: i % 4 === 0 ? "DERP" : "DIRECT", relay: i % 4 === 0 ? "nyc" : null,
+      latency_ms: i % 3 === 0 ? 95 : 18, latency_updated_at: nowSec, ping_status: "ok", sparkline: [18, 19],
+    });
+  }
+  return { mode: "live", telemetry_label: "Live", updated_at: nowSec, nodes, links };
+}
+
+export async function verifyMapOverlayHardening(browser, baseUrl, checkWidth) {
+  // 1. Dense-fleet connector routing (9 peers on desktop 1440px, 16 peers on mobile 390px)
+  for (const [width, height, mobile, peerCount] of [[1440, 900, false, 9], [390, 844, true, 16]]) {
+    const ctx = await browser.newContext({ viewport: { width, height }, hasTouch: mobile, isMobile: mobile });
+    const page = await ctx.newPage();
+    const errors = [];
+    page.on("pageerror", e => errors.push(e.message));
+    await page.route("**/api/fleet/topology?*", route => route.fulfill({
+      json: makeDenseTopology(peerCount, Math.floor(Date.now() / 1000)),
+    }));
+    await page.goto(baseUrl + "/", { waitUntil: "networkidle" });
+    await page.click(mobile ? '.mobile-bottom-nav [data-tab="constellation"]' : "#tab-btn-constellation");
+    await page.waitForFunction(n => document.querySelectorAll("#constellation-svg .const-node").length === n, peerCount + 1);
+    await checkWidth(page, `dense-map-${peerCount}-${width}`);
+    const crossings = await page.evaluate(() => {
+      const circles = [...document.querySelectorAll("#constellation-svg .const-node")].map(g => {
+        const c = g.querySelector(".const-node-disc");
+        return { id: g.dataset.nodeId, x: Number(c.getAttribute("cx")), y: Number(c.getAttribute("cy")), r: Number(c.getAttribute("r")) };
+      });
+      let hits = 0;
+      for (const path of document.querySelectorAll("#constellation-svg .const-link")) {
+        const from = path.dataset.linkFrom;
+        const to = path.dataset.linkTo;
+        const total = path.getTotalLength();
+        const steps = Math.max(24, Math.ceil(total / 6));
+        for (let i = 0; i <= steps; i++) {
+          const pt = path.getPointAtLength((total * i) / steps);
+          for (const c of circles) {
+            if (c.id === from || c.id === to) continue;
+            if ((pt.x - c.x) ** 2 + (pt.y - c.y) ** 2 < (c.r + 2) ** 2) { hits++; break; }
+          }
+        }
+      }
+      return hits;
+    });
+    assert.equal(crossings, 0, `Dense ${peerCount}-peer map at ${width}px had ${crossings} circle crossings`);
+    assert.deepEqual(errors, []);
+    await ctx.close();
+  }
+
+  // 2. Auth failure clears cached topology/details & rejects late earlier responses;
+  //    30s latency expiry works on Connections and during failed Map refreshes;
+  //    IPv6-only compute peers keep Copy SSH while Map IP overlay stays blank.
+  const ctx = await browser.newContext({
+    viewport: { width: 1440, height: 900 },
+    permissions: ["clipboard-read", "clipboard-write"],
+  });
+  const page = await ctx.newPage();
+  const errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  await page.clock.install();
+  const baseSec = Math.floor(await page.evaluate(() => Date.now()) / 1000);
+
+  await page.route("**/api/meta", route => route.fulfill({
+    json: { demo_mode: false, local_ai_configured: false, screen_control_enabled: false, read_only: false },
+  }));
+  await page.route("**/api/fleet?*", route => route.fulfill({
+    json: {
+      mode: "live", tailnet: "example.test", updated_at: baseSec,
+      devices: [
+        { id: "self", name: "Host", hostname: "host.example.test", ip: "100.64.x.1", tailscale_ip: "100.64.x.1",
+          role: "Local Tailscale Host", os: "macOS", status: "online", status_label: "This host",
+          image: "/static/devices/mac-studio.png", is_self: true, latency_ms: null, latency_updated_at: null, tier: "primary" },
+        { id: "v6peer", name: "IPv6 Box", hostname: null, ip: null, tailscale_ip: "fd00::2",
+          role: "Tailnet Peer", os: "linux", status: "online", status_label: "Direct",
+          image: "/static/devices/mini-pc.png", is_self: false, latency_ms: 17, latency_updated_at: baseSec, tier: "primary" },
+      ],
+    },
+  }));
+
+  let topoCall = 0;
+  let releaseLate;
+  let markLateStarted;
+  const latePending = new Promise(resolve => { releaseLate = resolve; });
+  const lateStarted = new Promise(resolve => { markLateStarted = resolve; });
+  await page.route("**/api/fleet/topology?*", async route => {
+    topoCall++;
+    if (topoCall === 1) {
+      return route.fulfill({
+        json: {
+          mode: "live", updated_at: baseSec,
+          nodes: [
+            { id: "self", label: "Host", hostname: "host.example.test", ip: "100.64.x.1", mac_address: "xx:xx:xx:xx:xx:11",
+              wifi_rssi_dbm: null, latency_ms: null, latency_updated_at: null, sub: "Local Tailscale Host", status: "online", is_hub: true, image: "/static/devices/mac-studio.png" },
+            { id: "v6peer", label: "IPv6 Box", hostname: null, ip: null, mac_address: "xx:xx:xx:xx:xx:22",
+              wifi_rssi_dbm: null, latency_ms: 17, latency_updated_at: baseSec, sub: "Direct", status: "online", is_hub: false, image: "/static/devices/mini-pc.png" },
+          ],
+          links: [{ from: "self", to: "v6peer", transport: "DIRECT", relay: null, latency_ms: 17, latency_updated_at: baseSec, ping_status: "ok", sparkline: [17] }],
+        },
+      });
+    }
+    if (topoCall === 2) {
+      // Transient 500 during which displayed latency must still expire after 30s.
+      return route.fulfill({ status: 500, json: { detail: "Temporary error" } });
+    }
+    if (topoCall === 3) {
+      // Slow earlier authorized response that resolves AFTER the 401 response below.
+      markLateStarted();
+      await latePending;
+      return route.fulfill({
+        json: {
+          mode: "live", updated_at: baseSec + 40,
+          nodes: [
+            { id: "self", label: "Stale Host", hostname: "stale.example.test", ip: "100.64.x.99", mac_address: "xx:xx:xx:xx:xx:99",
+              wifi_rssi_dbm: null, latency_ms: null, latency_updated_at: null, sub: "Local", status: "online", is_hub: true, image: "/static/devices/mac-studio.png" },
+          ],
+          links: [],
+        },
+      });
+    }
+    return route.fulfill({ status: 401, json: { detail: "Unauthorized" } });
+  });
+
+  await page.goto(baseUrl + "/");
+  await page.waitForSelector('[data-device-id="v6peer"]');
+  await page.click('.view-switch-btn[data-view="live"]');
+  await page.waitForSelector('[data-copy-ssh="v6peer"]');
+  await visibleText(page, '[data-device-id="v6peer"]', "17 ms");
+
+  // Open Map, confirm IP overlay stays blank for IPv6-only peer, then leave Latency active.
+  await page.click("#tab-btn-constellation");
+  await page.waitForSelector('.const-node[data-node-id="v6peer"]');
+  await page.click('.const-node[data-node-id="v6peer"]');
+  assert.equal(await page.textContent("#focus-node-title"), "IPv6 Box");
+  const radio = name => page.getByRole("radiogroup", { name: "Map labels" }).getByRole("radio", { name, exact: true });
+  await radio("IP").check();
+  assert.deepEqual(await page.locator("#constellation-svg .map-label-value").allTextContents(), ["100.64.x.1"]);
+  assert.deepEqual(await page.locator("#constellation-svg .const-node-title").allTextContents(), ["Host", "IPv6 Box"]);
+  await radio("Latency").check();
+  assert.deepEqual(await page.locator("#constellation-svg .map-label-value").allTextContents(), ["17 ms"]);
+
+  // Return to Connections (which does not auto-poll /api/fleet) and advance 31 seconds -> latency expires to "—".
+  await Promise.all([
+    page.waitForResponse(res => new URL(res.url()).pathname === "/api/fleet" && res.ok()),
+    page.click("#tab-btn-connections"),
+  ]);
+  await page.clock.runFor(31000);
+  const cardText = await page.textContent('[data-device-id="v6peer"]');
+  assert.ok(!cardText.includes("17 ms"), "Stale fleet latency stayed visible after 30s");
+
+  // Return to Map -> topoCall 2 fails with 500; cached SVG and link list must immediately redraw expired.
+  await Promise.all([
+    page.waitForResponse(res => new URL(res.url()).pathname === "/api/fleet/topology" && res.status() === 500),
+    page.click("#tab-btn-constellation"),
+  ]);
+  assert.equal(await page.locator("#constellation-svg .map-label-value").count(), 0);
+  assert.deepEqual(await page.locator("#constellation-svg .const-node-title").allTextContents(), ["Host", "IPv6 Box"]);
+  assert.match(await page.textContent("#constellation-links-list"), /Ping expired/);
+
+  // Trigger topoCall 3 (slow 200) and then topoCall 4 (401); 401 must clear both caches, sidebar, and reject late 200 & its error clear.
+  await Promise.all([lateStarted, page.click("#tab-btn-constellation")]);
+  await Promise.all([
+    page.waitForResponse(res => new URL(res.url()).pathname === "/api/fleet/topology" && res.status() === 401),
+    page.click("#tab-btn-constellation"),
+  ]);
+  await page.waitForSelector("#constellation-empty:not([hidden])");
+  assert.equal(await page.locator("#constellation-svg .const-node").count(), 0);
+  assert.equal(await page.textContent("#focus-node-title"), "Select a node");
+  assert.equal(await page.textContent("#side-tailnet-meta"), "Disconnected");
+  assert.equal(await page.locator("#fleet-grid [data-device-id]").count(), 0);
+  assert.ok(await page.locator("#connection-error").isVisible());
+  assert.match(await page.textContent("#connection-error"), /401/);
+  await radio("MAC").check();
+  assert.equal(await page.locator("#constellation-svg .const-node-title").count(), 0);
+  const lateReply = page.waitForResponse(res => new URL(res.url()).pathname === "/api/fleet/topology" && res.ok());
+  releaseLate();
+  await lateReply;
+  await page.evaluate(() => new Promise(resolve => queueMicrotask(resolve)));
+  assert.equal(await page.locator("#constellation-svg .const-node").count(), 0);
+  assert.ok(!((await page.textContent("#panel-constellation")) || "").includes("xx:xx:xx:xx:xx:99"));
+  assert.ok(await page.locator("#connection-error").isVisible());
+  assert.match(await page.textContent("#connection-error"), /401/);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+
+  // 3. Duplicate peer names focus exact ID; slow >2.5s topology 401 is not discarded by polling;
+  //    fleet 401 clears cached topology & device details.
+  const ctx3 = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const page3 = await ctx3.newPage();
+  const errors3 = [];
+  page3.on("pageerror", e => errors3.push(e.message));
+  await page3.clock.install();
+  const sec3 = Math.floor(await page3.evaluate(() => Date.now()) / 1000);
+  let fleetMode = "ok";
+  let topoMode = "ok";
+  let slowTopoCount = 0;
+  let releaseSlow401;
+  let markSlow401Started;
+  const slow401Pending = new Promise(resolve => { releaseSlow401 = resolve; });
+  const slow401Started = new Promise(resolve => { markSlow401Started = resolve; });
+
+  await page3.route("**/api/meta", route => route.fulfill({
+    json: { demo_mode: false, local_ai_configured: false, screen_control_enabled: false, read_only: false },
+  }));
+  await page3.route("**/api/fleet?*", route => {
+    if (fleetMode === "401") return route.fulfill({ status: 401, json: { detail: "Unauthorized" } });
+    return route.fulfill({
+      json: {
+        mode: "live", tailnet: "example.test", updated_at: sec3,
+        devices: [
+          { id: "self", name: "Host", hostname: "host.example.test", ip: "100.64.x.1", tailscale_ip: "100.64.x.1",
+            role: "Local Tailscale Host", os: "macOS", status: "online", status_label: "This host",
+            image: "/static/devices/mac-studio.png", is_self: true, latency_ms: null, latency_updated_at: null, tier: "primary" },
+          { id: "nodekey:aaa", name: "worker", hostname: "worker-a.example.test", ip: "100.64.x.2", tailscale_ip: "100.64.x.2",
+            role: "Tailnet Peer", os: "linux", status: "online", status_label: "Direct",
+            image: "/static/devices/mini-pc.png", is_self: false, latency_ms: null, latency_updated_at: null, tier: "primary" },
+          { id: "nodekey:bbb", name: "worker", hostname: "worker-b.example.test", ip: "100.64.x.3", tailscale_ip: "100.64.x.3",
+            role: "Tailnet Peer", os: "linux", status: "online", status_label: "DERP nyc",
+            image: "/static/devices/mini-pc.png", is_self: false, latency_ms: null, latency_updated_at: null, tier: "primary" },
+        ],
+      },
+    });
+  });
+  await page3.route("**/api/fleet/topology?*", async route => {
+    if (topoMode === "slow401") {
+      slowTopoCount++;
+      markSlow401Started();
+      await slow401Pending;
+      return route.fulfill({ status: 401, json: { detail: "Session expired" } });
+    }
+    if (topoMode === "500") return route.fulfill({ status: 500, json: { detail: "Temporary error" } });
+    return route.fulfill({
+      json: {
+        mode: "live", updated_at: sec3,
+        nodes: [
+          { id: "self", label: "Host", hostname: "host.example.test", ip: "100.64.x.1", mac_address: "xx:xx:xx:xx:xx:11",
+            wifi_rssi_dbm: null, latency_ms: null, latency_updated_at: null, sub: "Local Tailscale Host", status: "online", is_hub: true, image: "/static/devices/mac-studio.png" },
+          { id: "nodekey:aaa", label: "worker", hostname: "worker-a.example.test", ip: "100.64.x.2", mac_address: "xx:xx:xx:xx:xx:22",
+            wifi_rssi_dbm: null, latency_ms: null, latency_updated_at: null, sub: "Direct", status: "online", is_hub: false, image: "/static/devices/mini-pc.png" },
+          { id: "nodekey:bbb", label: "worker", hostname: "worker-b.example.test", ip: "100.64.x.3", mac_address: "xx:xx:xx:xx:xx:33",
+            wifi_rssi_dbm: null, latency_ms: null, latency_updated_at: null, sub: "DERP nyc", status: "online", is_hub: false, image: "/static/devices/mini-pc.png" },
+        ],
+        links: [
+          { from: "self", to: "nodekey:aaa", transport: "DIRECT", relay: null, latency_ms: null, latency_updated_at: null, ping_status: "no_ping_yet", sparkline: [] },
+          { from: "self", to: "nodekey:bbb", transport: "DERP", relay: "nyc", latency_ms: null, latency_updated_at: null, ping_status: "no_ping_yet", sparkline: [] },
+        ],
+      },
+    });
+  });
+
+  await page3.goto(baseUrl + "/");
+  await page3.waitForSelector('[data-device-id="nodekey:bbb"]');
+  await page3.click('[data-device-id="nodekey:bbb"] [data-menu-device="nodekey:bbb"]');
+  await page3.waitForSelector('#cmd-list .cmd-item');
+  await Promise.all([
+    page3.waitForResponse(res => new URL(res.url()).pathname === "/api/fleet/topology" && res.ok()),
+    page3.getByRole("button", { name: /View on Tailnet Constellation/ }).click(),
+  ]);
+  await page3.clock.runFor(450);
+  await page3.waitForSelector('.const-node[data-node-id="nodekey:bbb"].const-node-focus');
+  assert.equal(await page3.locator('.const-node[data-node-id="nodekey:aaa"].const-node-focus').count(), 0);
+  assert.match(await page3.textContent("#focus-node-sub"), /DERP nyc/);
+
+  // Slow >2.5s topology request must not be overlapped by polling and must still apply its 401.
+  topoMode = "slow401";
+  await Promise.all([slow401Started, page3.click("#tab-btn-constellation")]);
+  await page3.clock.runFor(3500);
+  assert.equal(slowTopoCount, 1, "Periodic polling overlapped an in-flight topology request");
+  const slow401Reply = page3.waitForResponse(res => new URL(res.url()).pathname === "/api/fleet/topology" && res.status() === 401);
+  releaseSlow401();
+  await slow401Reply;
+  await page3.waitForSelector("#constellation-empty:not([hidden])");
+  assert.equal(await page3.locator("#constellation-svg .const-node").count(), 0);
+  assert.equal(await page3.textContent("#side-tailnet-meta"), "Disconnected");
+  assert.equal(await page3.locator("#fleet-grid [data-device-id]").count(), 0);
+
+  // Repopulate caches, then trigger /api/fleet 401 and prove cached topology is cleared too.
+  topoMode = "ok";
+  await Promise.all([
+    page3.waitForResponse(res => new URL(res.url()).pathname === "/api/fleet/topology" && res.ok()),
+    page3.click("#tab-btn-constellation"),
+  ]);
+  await page3.waitForSelector('.const-node[data-node-id="nodekey:bbb"]');
+  fleetMode = "401";
+  await Promise.all([
+    page3.waitForResponse(res => new URL(res.url()).pathname === "/api/fleet" && res.status() === 401),
+    page3.click("#tab-btn-connections"),
+  ]);
+  assert.equal(await page3.locator("#constellation-svg .const-node").count(), 0);
+  assert.equal(await page3.textContent("#side-tailnet-meta"), "Disconnected");
+  topoMode = "500";
+  await Promise.all([
+    page3.waitForResponse(res => new URL(res.url()).pathname === "/api/fleet/topology" && res.status() === 500),
+    page3.click("#tab-btn-constellation"),
+  ]);
+  const radio3 = name => page3.getByRole("radiogroup", { name: "Map labels" }).getByRole("radio", { name, exact: true });
+  await radio3("MAC").check();
+  assert.equal(await page3.locator("#constellation-svg .const-node").count(), 0);
+  assert.equal(await page3.locator("#constellation-svg .const-node-title").count(), 0);
+  assert.deepEqual(errors3, []);
+  await ctx3.close();
+  console.log("Map overlay hardening (dense routing, 401 clear, 30s expiry, IPv6 SSH) passed.");
+}

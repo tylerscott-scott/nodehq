@@ -28,6 +28,8 @@
   <link rel="stylesheet" href="/static/job-controls.css" />
   <link rel="stylesheet" href="/static/alerts-timeline.css" />
   <link rel="stylesheet" href="/static/settings-sheet.css" />
+  <link rel="stylesheet" href="/static/map-overlays.css" />
+  <link rel="modulepreload" href="/static/map-overlays.js" />
 </head>
 <body class="theme-glacier">
   <div class="wallpaper-layer" aria-hidden="true"></div>
@@ -379,8 +381,15 @@
           </div>
 
           <article class="glass-card constellation-card">
+            <div class="map-overlays" id="map-overlays" role="radiogroup" aria-label="Map labels">
+              <label><input type="radio" name="map-overlay" value="host" checked /><span>Host</span></label>
+              <label><input type="radio" name="map-overlay" value="ip" /><span>IP</span></label>
+              <label><input type="radio" name="map-overlay" value="wifi" /><span>Wi-Fi</span></label>
+              <label><input type="radio" name="map-overlay" value="latency" /><span>Latency</span></label>
+              <label><input type="radio" name="map-overlay" value="mac" /><span>MAC</span></label>
+            </div>
             <p id="constellation-empty" class="empty-state" role="status" hidden></p>
-            <svg id="constellation-svg" class="constellation-svg" viewBox="0 0 920 540" role="img" aria-label="Animated Tailnet Constellation Map"></svg>
+            <svg id="constellation-svg" class="constellation-svg" viewBox="0 0 920 540" role="group" aria-label="Tailnet devices"></svg>
           </article>
 
           <div class="two-col-grid">

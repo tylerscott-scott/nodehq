@@ -1,3 +1,13 @@
+import {
+  initMapOverlays,
+  drawMapLabels,
+  layoutConstellation,
+  routeLink,
+  stampLatencyAge,
+  freshLatencyMs,
+  nextLatencyExpiryMs,
+  resolveTopologyNode,
+} from "./map-overlays.js";
 import { initClipboard } from "./clipboard.js";
 import { deviceTimesHTML, refreshDeviceTimes, syncDeviceClock } from "./device-times.js";
 import { initActivity } from "./alerts-timeline.js";
@@ -63,12 +73,13 @@ function setRequestError(path, message) {
   syncDemoUI();
 }
 
-async function apiFetch(url, options) {
+async function apiFetch(url, options, { isStale } = {}) {
   const path = url.split("?")[0];
   const report = message => setRequestError(path, message);
   const stopping = path.startsWith("/api/terminal/sessions/") && path.endsWith("/stop");
   try {
     const res = await fetch(url, options);
+    if (isStale?.()) return res;
     if (options?.signal?.aborted) throw new DOMException("Aborted", "AbortError");
     if ((path === "/api/screen/snapshot" || path === "/api/screen/input") &&
         res.status === 403 && res.headers.get("X-Screen-Status") === "disabled") {
@@ -80,6 +91,7 @@ async function apiFetch(url, options) {
     } else if (!res.ok && (path === "/api/meta" || res.status === 401 || res.status === 403 || res.status >= 500)) {
       const body = await res.clone().json().catch(() => ({}));
       if (options?.signal?.aborted) throw new DOMException("Aborted", "AbortError");
+      if (isStale?.()) return res;
       const auth = res.status === 401 || res.status === 403;
       const setup = res.status === 503 && body.detail === "No authentication credentials configured";
       const hint = setup ? "Run nodehq init on the host to configure access, or start the preview with NODEHQ_DEMO=1 NODEHQ_ALLOW_NO_AUTH=1 python -m nodehq."
@@ -92,7 +104,7 @@ async function apiFetch(url, options) {
     }
     return res;
   } catch (error) {
-    if (options?.signal?.aborted || stopping) throw error;
+    if (isStale?.() || options?.signal?.aborted || stopping) throw error;
     report("Connection failed. Check that NodeHQ is running and your device is connected, then reload.");
     throw error;
   }
@@ -277,7 +289,8 @@ function metricBits(d) {
   const cpu = d.cpu_pct != null ? Math.round(d.cpu_pct) + "%" : "—";
   const ram = d.ram_used_gb != null && d.ram_total_gb ? Math.round((d.ram_used_gb / d.ram_total_gb) * 100) + "%" : "—";
   const disk = d.disk_percent != null ? Math.max(0, Math.round(100 - d.disk_percent)) + "% free" : "—";
-  const ping = d.latency_ms != null ? d.latency_ms + " ms" : "—";
+  const latency = freshLatencyMs(d);
+  const ping = latency != null ? latency + " ms" : "—";
   const down = d.net_rx_mbps ?? "—";
   const up = d.net_tx_mbps ?? "—";
   return { cpu, ram, disk, ping, down, up, cpuN: Number(d.cpu_pct) || 0, ramN: d.ram_used_gb && d.ram_total_gb ? (d.ram_used_gb / d.ram_total_gb) * 100 : 0 };
@@ -518,7 +531,7 @@ function renderFleet(data, started) {
       wolBtn.textContent = "Wake device (WoL)";
     }
   }
-  qs("side-tailnet-meta").textContent = selfDev ? selfDev.ip + " · " + selfDev.status : "No host data";
+  qs("side-tailnet-meta").textContent = selfDev ? [selfDev.ip, selfDev.status].filter(Boolean).join(" · ") : "No host data";
   const view = currentView();
   grid.dataset.view = view;
   document.querySelectorAll(".view-switch-btn").forEach((btn) => {
@@ -676,7 +689,9 @@ async function loadFleet(request) {
     if (fleet.helpers_pending || fleet.discovery_pending) retryFleet();
     else retryDelay = 0;
     setRequestError("/api/fleet", "");
+    stampLatencyAge(fleet.devices, fleet.updated_at);
     syncDeviceClock(fleet.updated_at);
+    scheduleLatencyExpiry();
     renderFleet(fleet, started);
     return;
   }
@@ -692,7 +707,42 @@ async function loadFleet(request) {
   retryFleet();
 }
 
+function isAuthDenied() {
+  return [...requestErrors.values()].some((message) => message.startsWith("Access denied"));
+}
+
+function clearDeviceDetails() {
+  closeCmdPalette();
+  cmdState.deviceId = null;
+  cmdState.filtered = [];
+  setDeviceMenuHeader(null);
+  for (const id of ["cmd-device-name", "cmd-device-sub", "cmd-device-meta"]) {
+    const el = qs(id);
+    if (el) el.replaceChildren();
+  }
+  const cmdList = qs("cmd-list");
+  if (cmdList) cmdList.replaceChildren();
+  document.querySelectorAll(".qr-sheet").forEach((dlg) => {
+    if (dlg.open) dlg.close();
+    dlg.remove();
+  });
+  clearTimeout(deckToastTimer);
+  const deckToast = qs("deck-toast");
+  if (deckToast) {
+    deckToast.textContent = "";
+    deckToast.classList.add("hidden");
+  }
+}
+
+function handleFleetAuthDenied() {
+  denyFleetAccess(403);
+}
+
 function denyFleetAccess(status) {
+  topologyAppliedSeq = ++topologyReqSeq;
+  clearLatencyExpiryTimer();
+  clearTopology();
+  clearDeviceDetails();
   clearTimeout(fleetRetry);
   retryDelay = 0;
   fleetRequest?.controller.abort();
@@ -702,6 +752,7 @@ function denyFleetAccess(status) {
   document.querySelector(".qr-sheet[open]")?.close();
   renderFleet({devices: [], notice: "Fleet data unavailable."});
   qs("side-tailnet-meta").textContent = "Disconnected";
+  scheduleLatencyExpiry();
 }
 
 function retainOfflineCards(fleet, previous) {
@@ -1098,8 +1149,6 @@ async function runSpeedTest() {
 }
 
 /* ---------- ANIMATED SVG TAILNET CONSTELLATION MAP ---------- */
-let CONST_W = 920, CONST_H = 540;
-let CONST_MOBILE = false;
 
 function constImageFor(n) {
   const url = safeUrl(n.image);
@@ -1115,441 +1164,234 @@ function constImageFor(n) {
 }
 
 function pingText(link) {
-  if (link.latency_ms != null) return link.latency_ms + " ms";
+  const ms = freshLatencyMs(link);
+  if (ms != null) return ms + " ms";
+  if (link.latency_ms != null || link.ping_status === "stale") return "Ping expired";
   if (link.ping_status === "failed") return "Ping failed";
-  if (link.ping_status === "stale") return "Ping expired";
   return "No ping yet";
 }
 
 function constPillText(link) {
-  const ms = link.latency_ms != null ? Math.round(Number(link.latency_ms)) + "ms" : "";
+  const fresh = freshLatencyMs(link);
+  const ms = fresh != null ? Math.round(fresh) + "ms" : "";
   if (link.transport === "DIRECT") return ms ? "Direct · " + ms : "Direct";
-  if (link.transport === "DERP") return "Relay · " + (ms || pingText(link));
+  if (link.transport === "DERP") return ms ? "Relay · " + ms : "Relay";
   return ms ? "Link · " + ms : "Idle";
-}
-
-/* Lay the hub in the middle and arrange any number of peers without label overlap. */
-function layoutConstellation(nodes) {
-  const hub = nodes.find((n) => n.is_hub) || nodes[0];
-  const others = nodes.filter((n) => n !== hub);
-  const n = others.length;
-  const out = [];
-
-  let width = CONST_MOBILE ? 360 : 920;
-  let height = CONST_MOBILE ? 600 : 540;
-  let cx = width / 2;
-  let cy = CONST_MOBILE ? 288 : 262;
-  const hubR = CONST_MOBILE ? 30 : n > 8 ? 34 : 36;
-  const peerR = CONST_MOBILE ? (n >= 7 ? 22 : 24) : n > 12 ? 22 : n > 8 ? 24 : 27;
-
-  if (CONST_MOBILE) {
-    if (n === 5) {
-      height = 610;
-      cy = 286;
-      const slots = [[76, -168], [112, 92], [0, 216], [-112, 92], [-76, -168]];
-      if (hub) out.push(Object.assign({}, hub, { x: cx, y: cy, r: hubR, hub: true }));
-      others.forEach((d, i) => {
-        out.push(Object.assign({}, d, {
-          x: Math.round(cx + slots[i][0]),
-          y: Math.round(cy + slots[i][1]),
-          r: peerR,
-          hub: false,
-        }));
-      });
-    } else if (n === 6) {
-      height = 640;
-      cy = 310;
-      const slots = [[-88, -196], [88, -196], [-114, -46], [114, -46], [-88, 198], [88, 198]];
-      if (hub) out.push(Object.assign({}, hub, { x: cx, y: cy, r: hubR, hub: true }));
-      others.forEach((d, i) => {
-        out.push(Object.assign({}, d, {
-          x: Math.round(cx + slots[i][0]),
-          y: Math.round(cy + slots[i][1]),
-          r: peerR,
-          hub: false,
-        }));
-      });
-    } else if (n >= 7) {
-      const topCount = Math.ceil(n / 2);
-      const botCount = n - topCount;
-      const topRows = Math.ceil(topCount / 2);
-      const botRows = Math.ceil(botCount / 2);
-      const rowGap = 114;
-      const hubTopClear = 116;
-      const hubBotClear = 152;
-      const padY = 78;
-      cy = Math.round(padY + Math.max(0, topRows - 1) * rowGap + hubTopClear);
-      height = Math.round(cy + hubBotClear + Math.max(0, botRows - 1) * rowGap + padY);
-      const leftX = 76;
-      const rightX = width - 76;
-      if (hub) out.push(Object.assign({}, hub, { x: cx, y: cy, r: hubR, hub: true }));
-      // Place top half in paired rows moving upward from the hub.
-      let idx = 0;
-      for (let r = 0; r < topRows; r++) {
-        const y = Math.round(cy - hubTopClear - r * rowGap);
-        const remaining = topCount - idx;
-        if (remaining === 1) {
-          out.push(Object.assign({}, others[idx++], { x: cx, y, r: peerR, hub: false }));
-        } else {
-          out.push(Object.assign({}, others[idx++], { x: leftX, y, r: peerR, hub: false }));
-          out.push(Object.assign({}, others[idx++], { x: rightX, y, r: peerR, hub: false }));
-        }
-      }
-      // Place bottom half in paired rows moving downward below the hub label.
-      for (let r = 0; r < botRows; r++) {
-        const y = Math.round(cy + hubBotClear + r * rowGap);
-        const remaining = n - idx;
-        if (remaining === 1) {
-          out.push(Object.assign({}, others[idx++], { x: cx, y, r: peerR, hub: false }));
-        } else {
-          out.push(Object.assign({}, others[idx++], { x: leftX, y, r: peerR, hub: false }));
-          out.push(Object.assign({}, others[idx++], { x: rightX, y, r: peerR, hub: false }));
-        }
-      }
-    } else {
-      height = 580;
-      cy = 285;
-      const rx = 112;
-      const ry = 186;
-      if (hub) out.push(Object.assign({}, hub, { x: cx, y: cy, r: hubR, hub: true }));
-      const count = Math.max(1, n);
-      others.forEach((d, i) => {
-        const ang = -Math.PI / 2 + (2 * Math.PI * i) / count + (count > 1 ? Math.PI / count : 0);
-        out.push(Object.assign({}, d, {
-          x: Math.round(cx + rx * Math.cos(ang)),
-          y: Math.round(cy + ry * Math.sin(ang)),
-          r: peerR,
-          hub: false,
-        }));
-      });
-    }
-  } else {
-    if (n > 8) {
-      height = Math.min(1100, 540 + (n - 8) * 56);
-      cy = Math.round(height / 2);
-    }
-    if (hub) out.push(Object.assign({}, hub, { x: cx, y: cy, r: hubR, hub: true }));
-    const count = Math.max(1, n);
-    const rxBase = n > 8 ? 355 : 345;
-    const ryBase = n > 8 ? Math.round((height - 176) / 2) : 172;
-    others.forEach((d, i) => {
-      const ang = -Math.PI / 2 + (2 * Math.PI * i) / count + (count > 1 ? Math.PI / count : 0);
-      const ringScale = n > 8 ? (i % 2 === 0 ? 1.04 : 0.72) : 1;
-      const px = Math.round(Math.max(82, Math.min(width - 82, cx + rxBase * ringScale * Math.cos(ang))));
-      const py = Math.round(Math.max(82, Math.min(height - 82, cy + ryBase * ringScale * Math.sin(ang))));
-      out.push(Object.assign({}, d, { x: px, y: py, r: peerR, hub: false }));
-    });
-  }
-
-  CONST_W = width;
-  CONST_H = height;
-
-  // Labels for upper-band peers sit above the circle so links toward the hub stay clear.
-  out.forEach((p) => {
-    p.labelAbove = !p.hub && p.y < cy - 30;
-    const titleHalf = (String(p.label || "").length * 13 * 0.6) / 2 + 6;
-    const subHalf = (String(p.sub || "").length * 10.5 * 0.56) / 2 + 6;
-    const half = Math.max(titleHalf, subHalf);
-    p.labelX = Math.round(Math.max(half + 6, Math.min(CONST_W - half - 6, p.x)));
-  });
-  return out;
-}
-
-function constRectsOverlap(a, b, pad) {
-  return !(a.x + a.w + pad <= b.x || b.x + b.w + pad <= a.x || a.y + a.h + pad <= b.y || b.y + b.h + pad <= a.y);
-}
-function constCircleHitsRect(c, rc, pad) {
-  const nx = Math.max(rc.x, Math.min(c.x, rc.x + rc.w));
-  const ny = Math.max(rc.y, Math.min(c.y, rc.y + rc.h));
-  const dx = c.x - nx, dy = c.y - ny;
-  const rr = c.r + pad;
-  return dx * dx + dy * dy < rr * rr;
-}
-function constEstimateTextBox(x, y, text, fontSize, fontWeight) {
-  const str = String(text || "");
-  if (!str) return { x, y: y - fontSize, w: 0, h: 0 };
-  const factor = fontWeight >= 700 ? 0.62 : fontWeight >= 600 ? 0.58 : 0.56;
-  const w = Math.max(20, str.length * fontSize * factor + 6);
-  const h = fontSize * 1.2;
-  return { x: x - w / 2, y: y - fontSize * 0.9, w, h };
-}
-function constMergeBoxes(est, measured) {
-  if (!measured || measured.width <= 0 || measured.height <= 0) return est;
-  if (est.w <= 0 || est.h <= 0) return { x: measured.x, y: measured.y, w: measured.width, h: measured.height };
-  const x1 = Math.min(est.x, measured.x);
-  const y1 = Math.min(est.y, measured.y);
-  const x2 = Math.max(est.x + est.w, measured.x + measured.width);
-  const y2 = Math.max(est.y + est.h, measured.y + measured.height);
-  return { x: x1, y: y1, w: x2 - x1, h: y2 - y1 };
-}
-function constRectDist(a, b) {
-  const dx = Math.max(0, b.x - (a.x + a.w), a.x - (b.x + b.w));
-  const dy = Math.max(0, b.y - (a.y + a.h), a.y - (b.y + b.h));
-  return Math.hypot(dx, dy);
-}
-function constCircleRectDist(c, rc) {
-  const nx = Math.max(rc.x, Math.min(c.x, rc.x + rc.w));
-  const ny = Math.max(rc.y, Math.min(c.y, rc.y + rc.h));
-  return Math.hypot(c.x - nx, c.y - ny) - c.r;
-}
-function constMinClearance(rc, obstacles, placedPills) {
-  let minD = Math.min(rc.x, rc.y, CONST_W - (rc.x + rc.w), CONST_H - (rc.y + rc.h));
-  for (const o of obstacles) {
-    const d = o.kind === "circle" ? constCircleRectDist(o, rc) : constRectDist(o, rc);
-    if (d < minD) minD = d;
-  }
-  for (const p of placedPills) {
-    const d = constRectDist(p, rc);
-    if (d < minD) minD = d;
-  }
-  return minD;
-}
-function constLinkClearSpan(a, b, endObstacles, margin) {
-  const dx = b.x - a.x, dy = b.y - a.y;
-  let bestStart = -1, bestEnd = -1, runStart = -1;
-  for (let step = 4; step <= 96; step++) {
-    const t = step / 100;
-    const px = a.x + dx * t, py = a.y + dy * t;
-    const pt = { x: px - 1, y: py - 1, w: 2, h: 2 };
-    let blocked = false;
-    for (const o of endObstacles) {
-      if (o.kind === "circle" ? constCircleHitsRect(o, pt, margin) : constRectsOverlap(o, pt, margin)) {
-        blocked = true;
-        break;
-      }
-    }
-    if (!blocked) {
-      if (runStart < 0) runStart = t;
-      if (t - runStart > bestEnd - bestStart) {
-        bestStart = runStart;
-        bestEnd = t;
-      }
-    } else {
-      runStart = -1;
-    }
-  }
-  if (bestStart >= 0 && bestEnd >= bestStart) {
-    return { tMin: bestStart, tMax: bestEnd, tCenter: (bestStart + bestEnd) / 2 };
-  }
-  // Fallback bias away from the hub's downward label when the link points downward.
-  const tCenter = dy > 20 && !a.labelAbove ? 0.64 : 0.52;
-  return { tMin: Math.max(0.2, tCenter - 0.12), tMax: Math.min(0.8, tCenter + 0.12), tCenter };
 }
 
 function renderTopology(data) {
   state.lastTopology = data;
   const svg = qs("constellation-svg");
-  // Phones get a tall, narrow coordinate space so labels render at readable size.
-  CONST_MOBILE = window.innerWidth <= 640;
-  const placed = layoutConstellation(data.nodes || []);
-  svg.setAttribute("viewBox", "0 0 " + CONST_W + " " + CONST_H);
+  const focusedId = svg.contains(document.activeElement) ? document.activeElement.dataset.nodeId : null;
+  const { placed, width, height } = layoutConstellation(data.nodes || [], window.innerWidth <= 640);
+  svg.classList.toggle("map-dense", placed.length > 9);
+  svg.setAttribute("viewBox", "0 0 " + width + " " + height);
   const empty = qs("constellation-empty");
   empty.hidden = placed.length > 0;
   empty.textContent = placed.length ? "" : data.notice || "No nodes to map. Check Tailscale on the NodeHQ host.";
   svg.classList.toggle("hidden", !placed.length);
   qs("constellation-focus-card").hidden = !placed.length;
   const nodeMap = new Map(placed.map((n) => [n.id, n]));
-  const pal = chartPalette();
+  const light = document.body.classList.contains("theme-glacier");
+  const pal = {
+    direct: "#0066D6", relay: light ? "#0284C7" : "#7dd3fc",
+    unlinked: light ? "rgba(11,27,51,0.35)" : "rgba(255,255,255,0.35)",
+    online: light ? "#10B981" : "#4ade80",
+    idle: light ? "#a65a00" : "#fbbf24",
+    offline: light ? "#64748B" : "#9ca3af",
+    labelBg: light ? "rgba(255,255,255,0.92)" : "rgba(15,35,65,0.94)",
+    labelText: light ? "#0B1B33" : "#fff",
+  };
 
   let linesSvg = "";
   const links = (data.links || []).filter((l) => nodeMap.has(l.from) && nodeMap.has(l.to));
+  const linkRoutes = new Map();
+  const bounds = { width, height };
   for (const link of links) {
     const a = nodeMap.get(link.from), b = nodeMap.get(link.to);
     const isDirect = link.transport === "DIRECT";
     const stroke = isDirect ? pal.direct : pal.relay;
-    // stop the line at each circle edge
-    const dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy) || 1;
-    const ux = dx / len, uy = dy / len;
+    const route = routeLink(a, b, placed, bounds);
+    linkRoutes.set(link, route);
     linesSvg +=
-      '<line x1="' + (a.x + ux * (a.r + 2)).toFixed(1) + '" y1="' + (a.y + uy * (a.r + 2)).toFixed(1) +
-      '" x2="' + (b.x - ux * (b.r + 2)).toFixed(1) + '" y2="' + (b.y - uy * (b.r + 2)).toFixed(1) +
-      '" stroke="' + stroke + '" stroke-opacity="0.55" stroke-width="2" ' + (isDirect ? "" : 'stroke-dasharray="6 4"') + "/>";
+      '<path class="const-link" mask="url(#const-label-mask)" data-link-from="' + escapeHtml(link.from) + '" data-link-to="' + escapeHtml(link.to) +
+      '" d="' + route.d + '" fill="none" stroke="' + stroke + '" stroke-opacity="0.55" stroke-width="2"' +
+      (isDirect ? "" : ' stroke-dasharray="6 4"') + "/>";
   }
   const hub = placed.find((p) => p.hub), alien = nodeMap.get("gaming-pc");
   const alienLinked = alien && links.some((l) => l.to === alien.id || l.from === alien.id);
   if (hub && alien && alien !== hub && !alienLinked) {
-    const dx = alien.x - hub.x, dy = alien.y - hub.y, len = Math.hypot(dx, dy) || 1;
-    linesSvg += '<line x1="' + (hub.x + (dx / len) * (hub.r + 2)).toFixed(1) + '" y1="' + (hub.y + (dy / len) * (hub.r + 2)).toFixed(1) +
-      '" x2="' + (alien.x - (dx / len) * (alien.r + 2)).toFixed(1) + '" y2="' + (alien.y - (dy / len) * (alien.r + 2)).toFixed(1) +
-      '" stroke="' + pal.unlinked + '" stroke-dasharray="4 6" stroke-width="1.5"/>';
+    const alienRoute = routeLink(hub, alien, placed, bounds);
+    linesSvg += '<path class="const-link const-link-unlinked" mask="url(#const-label-mask)" data-link-from="' + escapeHtml(hub.id) +
+      '" data-link-to="' + escapeHtml(alien.id) + '" d="' + alienRoute.d + '" fill="none" stroke="' +
+      pal.unlinked + '" stroke-dasharray="4 6" stroke-width="1.5"/>';
   }
 
   let defs = "<defs>";
   let nodesSvg = "";
-  const labelMeta = [];
   placed.forEach((n, i) => {
-    const dotColor = n.status === "online" ? pal.online : n.status === "idle" ? pal.idle : pal.offline;
+    const dotColor = n.status === "online" ? pal.online
+      : ["idle", "degraded", "stalled", "warning"].includes(n.status) ? pal.idle : pal.offline;
     const r = n.r;
     const clipId = "const-clip-" + i;
     const inner = (r - 3) * 1.5; // square that fits inside the clipped circle with padding
     const wide = /mini-pc/.test(constImageFor(n)); // wide hardware fills the circle instead of shrinking to a sliver
     const box = wide ? (r - 2.5) * 2 : inner;
     defs += '<clipPath id="' + clipId + '"><circle cx="' + n.x + '" cy="' + n.y + '" r="' + (r - 2.5) + '"/></clipPath>';
-    const titleY = n.labelAbove ? n.y - r - 22 : n.y + r + 17;
-    const subY = n.labelAbove ? n.y - r - 8 : n.y + r + 32;
-    const lx = n.labelX != null ? n.labelX : n.x;
-    labelMeta.push(
-      { nodeId: n.id, est: constEstimateTextBox(lx, titleY, n.label, 13, 700) },
-      { nodeId: n.id, est: constEstimateTextBox(lx, subY, n.sub, 10.5, 400) }
-    );
     nodesSvg +=
-      '<g class="const-node" data-node-id="' + escapeHtml(n.id) + '">' +
+      '<g class="const-node" role="button" tabindex="0" data-node-id="' + escapeHtml(n.id) + '">' +
       '<circle class="const-node-disc" cx="' + n.x + '" cy="' + n.y + '" r="' + r + '" fill="#ffffff" stroke="' + dotColor + '" stroke-width="2.5"/>' +
       '<image class="const-node-img" href="' + escapeHtml(constImageFor(n)) + '" x="' + (n.x - box / 2).toFixed(1) + '" y="' + (n.y - box / 2).toFixed(1) +
       '" width="' + box.toFixed(1) + '" height="' + box.toFixed(1) + '" preserveAspectRatio="' + (wide ? "xMidYMid slice" : "xMidYMid meet") + '" clip-path="url(#' + clipId + ')"/>' +
       '<circle class="const-node-dot" cx="' + (n.x + r * 0.7).toFixed(1) + '" cy="' + (n.y - r * 0.7).toFixed(1) + '" r="5" fill="' + dotColor + '" stroke="#ffffff" stroke-width="1.5"/>' +
-      '<text class="const-node-title" x="' + lx + '" y="' + titleY + '" text-anchor="middle" fill="' + pal.nodeText + '" font-size="13" font-weight="700">' + escapeHtml(n.label) + "</text>" +
-      '<text class="const-node-sub" x="' + lx + '" y="' + subY + '" text-anchor="middle" fill="' + pal.nodeSub + '" font-size="10.5">' + escapeHtml(n.sub) + "</text>" +
       "</g>";
   });
   defs += "</defs>";
 
-  // Render nodes plus hidden pill probe texts so getBBox() can measure both labels and pills when visible.
-  let probeSvg = "";
-  const pillTexts = links.map((l) => constPillText(l));
-  pillTexts.forEach((text, i) => {
-    probeSvg += '<text class="const-pill-probe" data-idx="' + i + '" x="-9999" y="-9999" font-size="10.5" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, ui-sans-serif, system-ui, sans-serif">' + escapeHtml(text) + "</text>";
-  });
-  svg.innerHTML = defs + linesSvg + nodesSvg + probeSvg;
+  svg.innerHTML = defs + linesSvg + nodesSvg;
 
-  // Measure every circle and label (combining analytical fallback + live getBBox so hidden renders stay accurate).
-  const obstacles = [];
-  const nodeObstacles = new Map();
-  const addNodeObstacle = (nodeId, obs) => {
-    obstacles.push(obs);
-    if (!nodeObstacles.has(nodeId)) nodeObstacles.set(nodeId, []);
-    nodeObstacles.get(nodeId).push(obs);
-  };
-  placed.forEach((n) => addNodeObstacle(n.id, { kind: "circle", x: n.x, y: n.y, r: n.r + 6 }));
-  const textEls = svg.querySelectorAll(".const-node-title, .const-node-sub");
-  labelMeta.forEach((meta, i) => {
-    let measured = null;
-    try {
-      const el = textEls[i];
-      if (el && typeof el.getBBox === "function") measured = el.getBBox();
-    } catch {}
-    const box = constMergeBoxes(meta.est, measured);
-    if (box.w > 0 && box.h > 0) addNodeObstacle(meta.nodeId, { kind: "rect", x: box.x, y: box.y, w: box.w, h: box.h });
-  });
-  const measuredPillWidths = [];
-  const probeEls = svg.querySelectorAll(".const-pill-probe");
-  for (let i = 0; i < pillTexts.length; i++) {
-    let mw = 0;
-    try {
-      const el = probeEls[i];
-      if (el && typeof el.getBBox === "function") mw = el.getBBox().width || 0;
-    } catch {}
-    measuredPillWidths.push(mw);
-  }
-
-  const placedPills = [];
-  let pillsSvg = "";
-  const makeHits = (circlePad, labelPad, pillPad) => (rc) => {
-    if (rc.x < 6 || rc.y < 6 || rc.x + rc.w > CONST_W - 6 || rc.y + rc.h > CONST_H - 6) return true;
-    for (const o of obstacles) {
-      if (o.kind === "circle" ? constCircleHitsRect(o, rc, circlePad) : constRectsOverlap(o, rc, labelPad)) return true;
+  const obstacles = drawMapLabels(svg, nodeMap, state.mapOverlay, width);
+  // Hide connector segments underneath device names and addresses.
+  const mask = document.createElementNS("http://www.w3.org/2000/svg", "mask");
+  for (const [k, v] of Object.entries({
+    id: "const-label-mask", maskUnits: "userSpaceOnUse", x: 0, y: 0, width, height,
+  })) mask.setAttribute(k, String(v));
+  const maskRect = (x, y, w, h, fill) => {
+    const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+    for (const [k, v] of Object.entries({ x, y, width: w, height: h, rx: 4, fill })) {
+      rect.setAttribute(k, String(v));
     }
-    return placedPills.some((p) => constRectsOverlap(p, rc, pillPad));
+    mask.append(rect);
   };
-
-  const tShifts = [0, 0.04, -0.04, 0.08, -0.08, 0.12, -0.12, 0.16, -0.16, 0.22, -0.22, 0.28, -0.28];
-  const perpOffs = [0, 14, -14, 22, -22, 30, -30, 40, -40, 52, -52, 66, -66, 82, -82];
-
-  links.forEach((link, linkIdx) => {
-    const a = nodeMap.get(link.from), b = nodeMap.get(link.to);
+  maskRect(0, 0, width, height, "white");
+  for (const o of obstacles) maskRect(o.x, o.y, o.w, o.h, "black");
+  svg.querySelector("defs").append(mask);
+  placed.forEach((n) => obstacles.push({ kind: "circle", x: n.x, y: n.y, r: n.r + 6 }));
+  const placedPills = [];
+  const svgNS = "http://www.w3.org/2000/svg";
+  const svgEl = (tag, attrs) => {
+    const el = document.createElementNS(svgNS, tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+    return el;
+  };
+  const pillsFrag = document.createDocumentFragment();
+  const hits = (rc) => {
+    if (rc.x < 4 || rc.y < 4 || rc.x + rc.w > width - 4 || rc.y + rc.h > height - 4) return true;
+    for (const o of obstacles) {
+      if (o.kind === "circle" ? constCircleHitsRect(o, rc, 3) : constRectsOverlap(o, rc, 5)) return true;
+    }
+    return placedPills.some((p) => constRectsOverlap(p, rc, 6));
+  };
+  for (const link of links) {
+    const route = linkRoutes.get(link);
     const isDirect = link.transport === "DIRECT";
     const stroke = isDirect ? pal.direct : pal.relay;
-    const text = pillTexts[linkIdx];
-    const w = Math.max(60, Math.ceil(Math.max(measuredPillWidths[linkIdx] || 0, text.length * 6.5) + 22));
-    const h = 20;
-    const dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy) || 1;
-    const px = -dy / len, py = dx / len;
-    const endObs = [...(nodeObstacles.get(a.id) || []), ...(nodeObstacles.get(b.id) || [])];
-    const span = constLinkClearSpan(a, b, endObs, h / 2 + 8);
-    const tCenter = span.tCenter;
-
-    const searchOnLink = (hits) => {
-      let best = null;
-      for (const dt of tShifts) {
-        const t = Math.max(0.16, Math.min(0.84, tCenter + dt));
-        for (const off of perpOffs) {
-          const cxp = a.x + dx * t + px * off;
-          const cyp = a.y + dy * t + py * off;
-          const rc = { x: cxp - w / 2, y: cyp - h / 2, w, h };
-          if (hits(rc)) continue;
-          const clear = Math.min(24, constMinClearance(rc, obstacles, placedPills));
-          const score = Math.abs(t - tCenter) * 140 + Math.abs(off) * 1.15 - clear * 0.4;
-          if (!best || score < best.score) best = { rc, cxp, cyp, score, t, off };
-        }
+    const text = constPillText(link);
+    const w = Math.max(58, Math.round(text.length * 6.3 + 20)), h = 19;
+    let best = null;
+    const ts = [0.5, 0.44, 0.56, 0.38, 0.62, 0.32, 0.68, 0.26, 0.74];
+    const offs = [0, 18, -18, 30, -30, 42, -42, 56, -56, 70, -70, 86, -86];
+    for (const t of ts) {
+      const anchor = route.sample(t);
+      const px = -anchor.ty, py = anchor.tx;
+      for (const off of offs) {
+        const cxp = anchor.x + px * off, cyp = anchor.y + py * off;
+        const rc = { x: cxp - w / 2, y: cyp - h / 2, w, h };
+        if (hits(rc)) continue;
+        const score = Math.abs(t - 0.5) * 220 + Math.abs(off) * 0.8;
+        if (!best || score < best.score) best = { rc, cxp, cyp, score, t, off, anchor };
       }
-      return best;
-    };
-
-    const searchSpiral = (hits) => {
-      const originX = a.x + dx * tCenter;
-      const originY = a.y + dy * tCenter;
-      for (let rad = 12; rad <= 220; rad += 12) {
-        let best = null;
-        for (let k = 0; k < 16; k++) {
-          const ang = (Math.PI * 2 * k) / 16;
-          const cxp = originX + Math.cos(ang) * rad;
-          const cyp = originY + Math.sin(ang) * rad;
-          const rc = { x: cxp - w / 2, y: cyp - h / 2, w, h };
-          if (hits(rc)) continue;
-          const clear = Math.min(24, constMinClearance(rc, obstacles, placedPills));
-          const score = rad - clear * 0.4;
-          if (!best || score < best.score) best = { rc, cxp, cyp, score, t: tCenter, off: rad };
-        }
-        if (best) return best;
-      }
-      return null;
-    };
-
-    const strictHits = makeHits(4, 10, 8);
-    const mediumHits = makeHits(3, 6, 5);
-    const tightHits = makeHits(2, 4, 3);
-    let best =
-      searchOnLink(strictHits) ||
-      searchOnLink(mediumHits) ||
-      searchSpiral(mediumHits) ||
-      searchSpiral(tightHits);
-    if (!best) {
-      // Grid scan across the canvas so dense graphs still avoid every obstacle.
-      for (let y = 12; y + h <= CONST_H - 12 && !best; y += 14) {
-        for (let x = 10; x + w <= CONST_W - 10 && !best; x += 16) {
-          const rc = { x, y, w, h };
-          if (!tightHits(rc)) best = { rc, cxp: x + w / 2, cyp: y + h / 2, t: tCenter, off: 99 };
-        }
-      }
+      if (best && best.t === t && Math.abs(best.off) <= 18) break;
     }
     if (!best) {
-      const mx = a.x + dx * tCenter, my = a.y + dy * tCenter;
-      best = { rc: { x: mx - w / 2, y: my - h / 2, w, h }, cxp: mx, cyp: my, t: tCenter, off: 0 };
+      // Fallback: push straight up from the midpoint until clear.
+      const anchor = route.sample(0.5);
+      for (let k = 0; k < 30 && !best; k++) {
+        const rc = { x: anchor.x - w / 2, y: anchor.y - h / 2 - k * 8, w, h };
+        if (!hits(rc)) best = { rc, cxp: anchor.x, cyp: anchor.y - k * 8, t: 0.5, off: 0, anchor };
+      }
+      // Search the remaining map before giving up on a crowded connection label.
+      if (!best) {
+        let distance = Infinity;
+        for (let y = 4; y + h <= height - 4; y += 8) {
+          for (let x = 4; x + w <= width - 4; x += 8) {
+            const rc = { x, y, w, h };
+            const d = Math.hypot(x + w / 2 - anchor.x, y + h / 2 - anchor.y);
+            if (d >= distance || hits(rc)) continue;
+            distance = d;
+            best = { rc, cxp: x + w / 2, cyp: y + h / 2, t: 0.5, off: Math.max(d, 21), anchor };
+          }
+        }
+      }
+      if (!best) continue;
     }
     placedPills.push(best.rc);
-    const anchorT = Math.max(span.tMin, Math.min(span.tMax, best.t));
-    const anchorX = a.x + dx * anchorT, anchorY = a.y + dy * anchorT;
-    const displaced = Math.hypot(best.cxp - anchorX, best.cyp - anchorY) > 16;
-    pillsSvg +=
-      '<g class="const-pill" data-link-to="' + escapeHtml(link.to) + '">' +
-      (displaced ? '<line x1="' + anchorX.toFixed(1) + '" y1="' + anchorY.toFixed(1) + '" x2="' + best.cxp.toFixed(1) + '" y2="' + best.cyp.toFixed(1) + '" stroke="' + stroke + '" stroke-opacity="0.35" stroke-width="1"/>' : "") +
-      '<circle class="const-pulse" cx="' + anchorX.toFixed(1) + '" cy="' + anchorY.toFixed(1) + '" r="4" fill="' + stroke + '"/>' +
-      '<rect class="const-pill-bg" x="' + best.rc.x.toFixed(1) + '" y="' + best.rc.y.toFixed(1) + '" width="' + w + '" height="' + h + '" rx="10" fill="' + pal.labelBg + '" stroke="' + stroke + '" stroke-opacity="0.55"/>' +
-      '<text class="const-pill-text" x="' + best.cxp.toFixed(1) + '" y="' + (best.cyp + 3.6).toFixed(1) + '" text-anchor="middle" fill="' + pal.labelText + '" font-size="10.5" font-weight="600" font-family="-apple-system, BlinkMacSystemFont, ui-sans-serif, system-ui, sans-serif">' + escapeHtml(text) + "</text>" +
-      "</g>";
-  });
+    const anchorX = best.anchor.x, anchorY = best.anchor.y;
+    const pillGroup = svgEl("g", { class: "const-pill", "data-link-to": link.to ?? "" });
+    if (Math.abs(best.off) > 20) {
+      pillGroup.appendChild(svgEl("line", {
+        x1: anchorX.toFixed(1),
+        y1: anchorY.toFixed(1),
+        x2: best.cxp.toFixed(1),
+        y2: best.cyp.toFixed(1),
+        stroke,
+        "stroke-opacity": "0.35",
+        "stroke-width": "1",
+      }));
+    }
+    pillGroup.appendChild(svgEl("circle", {
+      class: "const-pulse",
+      cx: anchorX.toFixed(1),
+      cy: anchorY.toFixed(1),
+      r: "4",
+      fill: stroke,
+    }));
+    pillGroup.appendChild(svgEl("rect", {
+      class: "const-pill-bg",
+      x: best.rc.x.toFixed(1),
+      y: best.rc.y.toFixed(1),
+      width: w,
+      height: h,
+      rx: "9.5",
+      fill: pal.labelBg,
+      stroke,
+      "stroke-opacity": "0.55",
+    }));
+    const pillText = svgEl("text", {
+      class: "const-pill-text",
+      x: best.cxp.toFixed(1),
+      y: (best.cyp + 3.6).toFixed(1),
+      "text-anchor": "middle",
+      fill: pal.labelText,
+      "font-size": "10.5",
+      "font-weight": "600",
+      "font-family": "-apple-system, BlinkMacSystemFont, ui-sans-serif, system-ui, sans-serif",
+    });
+    pillText.textContent = text;
+    pillGroup.appendChild(pillText);
+    pillsFrag.appendChild(pillGroup);
+  }
   // Pills above lines, below node discs so a node always wins visually.
-  svg.innerHTML = defs + linesSvg + pillsSvg + nodesSvg;
+  const firstNode = svg.querySelector(".const-node");
+  if (pillsFrag.childNodes.length && firstNode) svg.insertBefore(pillsFrag, firstNode);
 
   svg.querySelectorAll(".const-node").forEach((g) => {
-    g.addEventListener("click", () => {
+    if (g.dataset.nodeId === focusedId) g.focus({ preventScroll: true });
+    g.addEventListener("keydown", event => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        select();
+      }
+    });
+    g.addEventListener("click", select);
+    function select() {
       clearWolToast();
       const n = nodeMap.get(g.dataset.nodeId);
       if (n) {
         qs("focus-node-title").textContent = n.label;
         qs("focus-node-sub").textContent = n.sub + " · Status: " + statusLabel(n.status);
       }
-    });
+    }
   });
 
   qs("constellation-links-list").innerHTML = (data.links || [])
@@ -1560,15 +1402,127 @@ function renderTopology(data) {
       const target = nodeMap.get(l.to);
       return (
         '<div class="list-row"><div class="card-head-row">' +
-        '<span><strong>' + escapeHtml(target ? target.label : l.to) + '</strong> <span class="glass-badge ' + (l.transport === "DIRECT" ? "badge-mint" : "badge-info") + '">' + escapeHtml(l.transport === "DERP" ? "Relay" + (l.relay ? " " + l.relay : "") : l.transport) + "</span></span>" +
-        '<span class="mono">' + escapeHtml(pingText(l)) + "</span></div>" +
-        '<svg width="100" height="22" viewBox="0 0 100 22"><polyline fill="none" stroke="' + chartPalette().line + '" stroke-width="1.8" points="' + pts + '"/></svg></div>'
+        '<span><strong>' + escapeHtml(target ? target.label : l.to) + '</strong> <span class="glass-badge ' + (l.transport === "DIRECT" ? "badge-mint" : "badge-amber") + '">' + escapeHtml(l.transport === "DERP" ? "Relay" + (l.relay ? " " + l.relay : "") : l.transport) + "</span></span>" +
+        (data.mode === "demo" ? "" : '<span class="mono">' + escapeHtml(pingText(l)) + "</span>") + "</div>" +
+        (vals.length > 1 ? '<svg width="100" height="22" viewBox="0 0 100 22"><polyline fill="none" stroke="#0066d6" stroke-width="1.8" points="' + pts + '"/></svg>' : "") + "</div>"
       );
     })
     .join("");
 }
 
-const { refresh: fetchTopology } = dashboardPoll("/api/fleet/topology", renderTopology);
+let topologyReqSeq = 0;
+let topologyAppliedSeq = 0;
+let topologyInFlight = 0;
+let focusConstellationTimers = [];
+let latencyExpiryTimer = null;
+
+function clearLatencyExpiryTimer() {
+  clearTimeout(latencyExpiryTimer);
+  latencyExpiryTimer = null;
+}
+
+function scheduleLatencyExpiry(nowMs = Date.now()) {
+  clearLatencyExpiryTimer();
+  const items = [
+    ...(lastFleet?.devices || []),
+    ...(state.lastTopology?.nodes || []),
+    ...(state.lastTopology?.links || []),
+  ];
+  const delay = nextLatencyExpiryMs(items, nowMs);
+  if (delay === null) return;
+  latencyExpiryTimer = setTimeout(() => {
+    latencyExpiryTimer = null;
+    expireStaleLatencies();
+  }, delay);
+}
+
+function clearTopology(message = "Access denied. Sign in with an authorized account to view the network map.") {
+  state.lastTopology = null;
+  focusConstellationTimers.forEach(clearTimeout);
+  focusConstellationTimers = [];
+  const svg = qs("constellation-svg");
+  if (svg) {
+    svg.replaceChildren();
+    svg.classList.add("hidden");
+    svg.classList.remove("map-dense");
+  }
+  const linksList = qs("constellation-links-list");
+  if (linksList) linksList.replaceChildren();
+  const focusTitle = qs("focus-node-title");
+  if (focusTitle) focusTitle.textContent = "Select a node";
+  const focusSub = qs("focus-node-sub");
+  if (focusSub) focusSub.textContent = "Tap any node in the constellation map to inspect its route and actions.";
+  const focusCard = qs("constellation-focus-card");
+  if (focusCard) focusCard.hidden = true;
+  clearWolToast();
+  const empty = qs("constellation-empty");
+  if (empty) {
+    empty.hidden = false;
+    empty.textContent = message;
+  }
+}
+
+function expireStaleLatencies(nowMs = Date.now(), { deferTopologyRender = false } = {}) {
+  let fleetExpired = false;
+  for (const d of lastFleet?.devices || []) {
+    if (d.latency_ms != null && freshLatencyMs(d, nowMs) === null) {
+      d.latency_ms = null;
+      fleetExpired = true;
+    }
+  }
+  if (fleetExpired && lastFleet) renderFleet(lastFleet);
+
+  let topoExpired = false;
+  for (const n of state.lastTopology?.nodes || []) {
+    if (n.latency_ms != null && freshLatencyMs(n, nowMs) === null) {
+      n.latency_ms = null;
+      topoExpired = true;
+    }
+  }
+  for (const l of state.lastTopology?.links || []) {
+    if (l.latency_ms != null && freshLatencyMs(l, nowMs) === null) {
+      l.latency_ms = null;
+      l.ping_status = "stale";
+      topoExpired = true;
+    }
+  }
+  if (!deferTopologyRender && topoExpired && state.lastTopology && state.activeTab === "constellation") {
+    renderTopology(state.lastTopology);
+  }
+  scheduleLatencyExpiry(nowMs);
+}
+
+async function fetchTopology() {
+  const seq = ++topologyReqSeq;
+  topologyInFlight += 1;
+  try {
+    const res = await apiFetch(apiUrl("/api/fleet/topology"), undefined, {
+      isStale: () => seq < topologyAppliedSeq,
+    });
+    if (seq < topologyAppliedSeq) return;
+    if (res.status === 401 || res.status === 403) {
+      handleFleetAuthDenied();
+      return;
+    }
+    if (res.ok) {
+      const data = await res.json();
+      if (seq < topologyAppliedSeq) return;
+      topologyAppliedSeq = seq;
+      setRequestError("/api/fleet/topology", "");
+      stampLatencyAge(data.nodes, data.updated_at);
+      stampLatencyAge(data.links, data.updated_at);
+      renderTopology(data);
+      scheduleLatencyExpiry();
+      return;
+    }
+  } catch (e) { console.error(e); }
+  finally {
+    topologyInFlight = Math.max(0, topologyInFlight - 1);
+  }
+  if (seq < topologyAppliedSeq) return;
+  topologyAppliedSeq = seq;
+  expireStaleLatencies();
+}
 
 let wolToastTimer = null;
 function clearWolToast() {
@@ -2199,7 +2153,8 @@ function deviceAddress(d) {
 }
 
 function canCopySSH(d) {
-  return d && deviceKind(d) === "compute" && /^(?:[0-9.]+|[0-9a-f:]+)$/i.test(d.tailscale_ip || d.ip || "");
+  return d && deviceKind(d) === "compute" &&
+    ((state.demo && Boolean(d.hostname)) || /^(?:[0-9.]+|[0-9a-f:]+)$/i.test(d.tailscale_ip || d.ip || ""));
 }
 
 async function copySSH(d) {
@@ -2257,10 +2212,13 @@ function findTopologyNode(topo, deviceId, dev) {
 
 function focusConstellationNode(deviceId) {
   switchTab("constellation");
+  focusConstellationTimers.forEach(clearTimeout);
+  focusConstellationTimers = [];
   const apply = () => {
+    if (isAuthDenied()) return false;
     const topo = state.lastTopology;
     const dev = findFleetDevice(deviceId);
-    const n = findTopologyNode(topo, deviceId, dev);
+    const n = topo ? resolveTopologyNode(topo.nodes, deviceId, dev?.name) : null;
     if (n) {
       qs("focus-node-title").textContent = n.label;
       qs("focus-node-sub").textContent = n.sub + " · Status: " + statusLabel(n.status);
@@ -2275,8 +2233,7 @@ function focusConstellationNode(deviceId) {
     return Boolean(n) || Boolean(qs("focus-node-title"));
   };
   apply();
-  setTimeout(apply, 400);
-  setTimeout(apply, 1200);
+  focusConstellationTimers.push(setTimeout(apply, 400), setTimeout(apply, 1200));
 }
 
 const DEVICE_TAB_INFO = {
@@ -2567,6 +2524,10 @@ async function init() {
   });
 
   qs("side-blender-card").addEventListener("click", () => switchTab("services"));
+  state.mapOverlay = initMapOverlays(qs("map-overlays"), mode => {
+    state.mapOverlay = mode;
+    if (state.lastTopology) renderTopology(state.lastTopology);
+  });
   qs("side-constellation-card").addEventListener("click", () => switchTab("constellation"));
 
   qs("side-model-select").addEventListener("change", (e) => handleModelSwitch(e.target.value));

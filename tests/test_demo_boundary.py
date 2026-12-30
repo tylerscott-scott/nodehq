@@ -64,7 +64,10 @@ def test_every_demo_route_is_isolated(settings, monkeypatch, forced):
 
 
 def test_demo_alias(monkeypatch, tmp_path):
+    import os
+
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(os, "environ", dict(os.environ))
     (tmp_path / ".env").write_text("NODEHQ_DEMO=0\n")
     monkeypatch.setenv("DEMO", "1")
     monkeypatch.setenv("NODEHQ_DEMO", "0")
