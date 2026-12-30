@@ -1,6 +1,8 @@
 # NodeHQ 1.3.0 browser proof
 
-Playwright captured the read-only demo on loopback. Each image shows the viewport at its original size. The phone column uses touch emulation. Neither run logged console errors or uncaught page exceptions.
+Playwright captured the read-only demo on loopback. Each image shows the viewport at its original size. Phone and tablet captures use Chromium touch emulation. No console errors or uncaught exceptions appeared during the walkthrough.
+
+See the [tablet map](constellation-768x1024.png) and [landscape file browser](files-844x390.png) for the mobile layouts from #19.
 
 | View | Desktop | Phone |
 | --- | --- | --- |

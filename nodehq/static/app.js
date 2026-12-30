@@ -27,6 +27,8 @@ const state = {
   selectedFile: null,
   screenAuto: true,
   lastTopology: null,
+  selectedNodeId: null,
+  pendingMapDeviceId: null,
 };
 
 function qs(id) { return document.getElementById(id); }
@@ -54,11 +56,17 @@ function safeUrl(value, fallback = "") {
 }
 
 const requestErrors = new Map();
+const globalErrors = new Set();
+const latestRequests = new Map();
+let tabVisit = 0;
 
-function setRequestError(path, message) {
+function setRequestError(path, message, global = false) {
+  if (global) globalErrors.add(path);
+  else globalErrors.delete(path);
   if (message) requestErrors.set(path, message);
   else requestErrors.delete(path);
-  const first = requestErrors.get("/api/meta") || requestErrors.get("/api/fleet") || requestErrors.values().next().value;
+  const first = requestErrors.get("/api/meta") || requestErrors.get(globalErrors.values().next().value) ||
+    requestErrors.get("/api/fleet") || requestErrors.values().next().value;
   qs("connection-message").textContent = first || "";
   qs("connection-error").hidden = !first;
   syncDemoUI();
@@ -66,38 +74,57 @@ function setRequestError(path, message) {
 
 async function apiFetch(url, options, { isStale } = {}) {
   const path = url.split("?")[0];
-  const report = message => setRequestError(path, message);
   const stopping = path.startsWith("/api/terminal/sessions/") && path.endsWith("/stop");
+  const core = path === "/api/meta" || path === "/api/fleet";
+  // Actions report ordinary failures at their controls. A panel load may
+  // raise a banner only during this visit. Access errors always survive navigation.
+  const background = (path === "/api/services" && !["connections", "services"].includes(state.activeTab)) ||
+    (path === "/api/local-ai" && !["connections", "local-ai"].includes(state.activeTab));
+  const local = background || !!options?.method || path.startsWith("/api/clipboard") ||
+    path === "/api/files/preview" || path === "/api/screen/snapshot";
+  const visit = tabVisit;
+  const token = Symbol();
+  latestRequests.set(path, token);
+  const current = () => latestRequests.get(path) === token && (core || visit === tabVisit);
   try {
     const res = await fetch(url, options);
     if (isStale?.()) return res;
     if (options?.signal?.aborted) throw new DOMException("Aborted", "AbortError");
     if ((path === "/api/screen/snapshot" || path === "/api/screen/input") &&
         res.status === 403 && res.headers.get("X-Screen-Status") === "disabled") {
-      setScreenEnabled(false);
-      report("");
+      if (current()) {
+        setScreenEnabled(false);
+        setRequestError(path, "");
+      }
     } else if ((path === "/api/local-ai/speedtest" || stopping) && res.status === 503) {
       // The throughput test reports an unavailable model server inline.
-      report("");
+      if (current() && !globalErrors.has(path)) setRequestError(path, "");
     } else if (!res.ok && (path === "/api/meta" || res.status === 401 || res.status === 403 || res.status >= 500)) {
       const body = await res.clone().json().catch(() => ({}));
       if (options?.signal?.aborted) throw new DOMException("Aborted", "AbortError");
       if (isStale?.()) return res;
+      // Access failures survive navigation, but not a newer request for the same endpoint.
+      if (latestRequests.get(path) !== token) return res;
       const auth = res.status === 401 || res.status === 403;
       const setup = res.status === 503 && body.detail === "No authentication credentials configured";
+      if (!auth && !setup && (local || !current() || globalErrors.has(path))) return res;
       const hint = setup ? "Run nodehq init on the host to configure access, or start the preview with NODEHQ_DEMO=1 NODEHQ_ALLOW_NO_AUTH=1 python -m nodehq."
         : auth ? "Open the Serve URL with an allowed Tailscale account and check access settings."
         : "Check the NodeHQ service and its configuration, then reload.";
-      report((auth ? "Access denied" : "Request failed") + " (" + res.status + "). " +
-        (body.detail ? body.detail + ". " : "") + hint);
-    } else if (res.ok) {
-      report("");
+      setRequestError(path, (auth ? "Access denied" : "Request failed") + " (" + res.status + "). " +
+        (body.detail ? body.detail + ". " : "") + hint, auth || setup);
+    } else if (res.ok && current()) {
+      setRequestError(path, "");
     }
     return res;
   } catch (error) {
     if (isStale?.() || options?.signal?.aborted || stopping) throw error;
-    report("Connection failed. Check that NodeHQ is running and your device is connected, then reload.");
+    if (!local && current() && !globalErrors.has(path)) {
+      setRequestError(path, "Connection failed. Check that NodeHQ is running and your device is connected, then reload.");
+    }
     throw error;
+  } finally {
+    if (latestRequests.get(path) === token) latestRequests.delete(path);
   }
 }
 
@@ -162,7 +189,7 @@ function chartPalette() {
     grid: "rgba(255,255,255,0.12)",
     axis: "rgba(255,255,255,0.55)",
     waiting: "rgba(255,255,255,0.6)",
-    baseline: "#c4d5eb",
+    baseline: "#8bd1ff",
     baselineText: "#e3f3ff",
   };
 }
@@ -187,7 +214,7 @@ function cycleTheme() {
     const perf = state.lastLocalAI.performance || {};
     renderHistoryChart(state.lastLocalAI.history || [], perf.baseline_tps);
   }
-  if (state.lastTopology) renderTopology(state.lastTopology);
+  if (state.activeTab === "constellation" && state.lastTopology) renderTopology(state.lastTopology);
 }
 
 let syncClipboardVisibility;
@@ -198,7 +225,15 @@ function switchTab(tabName) {
   // Leaving cancels an unresolved link. A subsequent hashchange requests a new one.
   if (state.activeTab === "connections" && tabName !== "connections") handledDeviceHash = location.hash;
   if (tabName !== "connections" && qs("history-sheet").open) qs("history-sheet").close();
-  if (tabName !== state.activeTab) document.querySelector(".deck-body").scrollTop = 0;
+  if (tabName !== state.activeTab) {
+    if (state.activeTab === "terminal") rememberTranscript();
+    document.querySelector(".deck-body").scrollTop = 0;
+    tabVisit++;
+    clearFeedback();
+    for (const path of requestErrors.keys()) {
+      if (!globalErrors.has(path) && path !== "/api/meta" && path !== "/api/fleet") setRequestError(path, "");
+    }
+  }
   state.activeTab = tabName;
   document.querySelectorAll("[data-tab]").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.tab === tabName);
@@ -211,12 +246,14 @@ function switchTab(tabName) {
   if (tabName === "local-ai") fetchLocalAI();
   if (tabName === "terminal" || tabName === "connections") jobControls.refresh();
   if (tabName === "constellation") {
+    // SVG text has no measurable bounds while the panel is hidden.
     if (state.lastTopology) renderTopology(state.lastTopology);
     fetchTopology();
   }
   if (tabName === "terminal") {
     syncTerminalMode();
     ensureTerminalWS();
+    if (!isDemoTerminalDisabled()) restoreTranscript();
   }
   if (tabName === "files") fetchFiles(state.currentPath);
   syncClipboardVisibility?.();
@@ -670,10 +707,6 @@ async function loadFleet(request) {
   retryFleet();
 }
 
-function isAuthDenied() {
-  return [...requestErrors.values()].some((message) => message.startsWith("Access denied"));
-}
-
 function clearDeviceDetails() {
   closeCmdPalette();
   cmdState.deviceId = null;
@@ -689,12 +722,7 @@ function clearDeviceDetails() {
     if (dlg.open) dlg.close();
     dlg.remove();
   });
-  clearTimeout(deckToastTimer);
-  const deckToast = qs("deck-toast");
-  if (deckToast) {
-    deckToast.textContent = "";
-    deckToast.classList.add("hidden");
-  }
+  clearFeedback();
 }
 
 function denyFleetAccess(status) {
@@ -708,7 +736,7 @@ function denyFleetAccess(status) {
   fleetRequest?.controller.abort();
   fleetRequest = null;
   setRequestError("/api/fleet", status === 503 ? "Access unavailable (503). Run nodehq init on the host to configure access."
-    : "Access denied (" + status + "). Check your Tailscale account and access settings.");
+    : "Access denied (" + status + "). Check your Tailscale account and access settings.", true);
   document.querySelector(".qr-sheet[open]")?.close();
   renderFleet({devices: [], notice: "Fleet data unavailable."});
   qs("side-tailnet-meta").textContent = "Disconnected";
@@ -862,7 +890,9 @@ function applyLocalAIVisibility(data) {
   document.querySelectorAll('[data-tab="local-ai"]').forEach((el) => { el.hidden = hide; });
   ["job-local-ai", "side-local-ai-block", "side-local-ai-savings", "side-open-local-ai", "side-local-ai-controls"].forEach((id) => { const el = qs(id); if (el) el.hidden = hide; });
   document.querySelectorAll(".job-k").forEach((el) => { if (el.closest("#job-local-ai")) el.textContent = label; });
-  document.querySelectorAll('.mob-nav-btn[data-tab="local-ai"] span').forEach((el) => { el.textContent = label; });
+  // The short tab caption stays legible even with a custom server name.
+  document.querySelector('.mob-nav-btn[data-tab="local-ai"]').setAttribute("aria-label",
+    label === "Local AI" ? label : "Local AI, " + label);
   if (hide && state.activeTab === "local-ai") switchTab("connections");
 }
 
@@ -1023,9 +1053,12 @@ function revertModelSelects() {
   }
 }
 
+let modelSwitchId = 0;
 async function handleModelSwitch(modelId) {
   if (state.readOnly) return;
   if (!state.demo && state.lastLocalAI?.models?.switch_supported !== true) return;
+  const feedback = beginFeedback();
+  const request = ++modelSwitchId;
   try {
     const res = await apiFetch(apiUrl("/api/local-ai/switch"), {
       method: "POST",
@@ -1034,17 +1067,19 @@ async function handleModelSwitch(modelId) {
     });
     if (res.ok) {
       const data = await res.json().catch(() => ({}));
+      if (request !== modelSwitchId) return;
+      feedback.show(data?.message || "Model switched");
       if (qs("side-model-label") && data?.active_model?.label) qs("side-model-label").textContent = data.active_model.label;
       fetchLocalAI({ refresh: true });
       return;
     }
     const err = await res.json().catch(() => ({}));
-    showDeckToast("Model switch failed: " + (err.detail || ("HTTP " + res.status)));
-    revertModelSelects();
+    feedback.show("Model switch failed: " + (err.detail || ("HTTP " + res.status)));
+    if (request === modelSwitchId) revertModelSelects();
   } catch (e) {
     console.error(e);
-    showDeckToast("Model switch failed. Check the connection and try again.");
-    revertModelSelects();
+    feedback.show("Model switch failed. Check the connection and try again.");
+    if (request === modelSwitchId) revertModelSelects();
   }
 }
 
@@ -1056,7 +1091,8 @@ function speedTestStatus(label, badge) {
 }
 
 async function runSpeedTest() {
-  if (state.readOnly) return;
+  if (state.readOnly || qs("run-speedtest-btn").disabled) return;
+  const feedback = beginFeedback();
   const btns = [qs("run-speedtest-btn"), qs("side-speedtest-btn")].filter(Boolean);
   btns.forEach((b) => {
     b.disabled = true;
@@ -1076,6 +1112,7 @@ async function runSpeedTest() {
     const d = await res.json().catch(() => ({}));
     if (!res.ok || !d.ok) {
       const msg = "Speed test failed: " + (d.detail || ("HTTP " + res.status));
+      feedback.show(msg);
       speedTestStatus("Failed", "badge-offline");
       if (qs("speedtest-headline")) qs("speedtest-headline").textContent = "Throughput test failed";
       if (qs("speedtest-meta")) qs("speedtest-meta").textContent = msg;
@@ -1089,6 +1126,7 @@ async function runSpeedTest() {
       qs("side-speed-result").textContent = summary;
       qs("side-speed-result").classList.remove("hidden");
     }
+    feedback.show(summary);
     if (qs("speedtest-headline")) {
       qs("speedtest-headline").textContent = summary;
       speedTestStatus("Complete", "badge-active");
@@ -1102,12 +1140,14 @@ async function runSpeedTest() {
     fetchLocalAI({ refresh: true });
   } catch (e) {
     const msg = "Speed test failed: " + (e?.message || "request error");
+    feedback.show(msg);
     speedTestStatus("Failed", "badge-offline");
     if (qs("speedtest-headline")) qs("speedtest-headline").textContent = "Throughput test failed";
     if (qs("speedtest-meta")) qs("speedtest-meta").textContent = msg;
     if (qs("speedtest-bars")) qs("speedtest-bars").replaceChildren();
     if (qs("side-speed-result")) { qs("side-speed-result").textContent = msg; qs("side-speed-result").classList.remove("hidden"); }
   } finally {
+    if (!feedback.current()) qs("side-speed-result")?.classList.add("hidden");
     btns.forEach((b) => {
       b.disabled = false;
       if (b.dataset.origText) b.textContent = b.dataset.origText;
@@ -1157,17 +1197,20 @@ function constCircleHitsRect(c, rc, pad) {
   return dx * dx + dy * dy < rr * rr;
 }
 
-function renderTopology(data) {
+function renderTopology(data, forceRows = false, previousFocus = null) {
   state.lastTopology = data;
+  if (state.activeTab && state.activeTab !== "constellation") return;
   const svg = qs("constellation-svg");
-  const focusedId = svg.contains(document.activeElement) ? document.activeElement.dataset.nodeId : null;
-  const { placed, width, height } = layoutConstellation(data.nodes || [], window.innerWidth <= 640);
+  const focusedId = previousFocus ?? (svg.contains(document.activeElement) ? document.activeElement.dataset.nodeId : null);
+  svg.dataset.layout = forceRows ? "paired" : "radial";
+  // A prior access denial or empty topology hides the SVG and zeros clientWidth.
+  svg.classList.toggle("hidden", !data.nodes?.length);
+  const { placed, width, height } = layoutConstellation(data.nodes || [], window.innerWidth <= 640, forceRows, svg.clientWidth);
   svg.classList.toggle("map-dense", placed.length > 9);
   svg.setAttribute("viewBox", "0 0 " + width + " " + height);
   const empty = qs("constellation-empty");
   empty.hidden = placed.length > 0;
   empty.textContent = placed.length ? "" : data.notice || "No nodes to map. Check Tailscale on the NodeHQ host.";
-  svg.classList.toggle("hidden", !placed.length);
   qs("constellation-focus-card").hidden = !placed.length;
   const nodeMap = new Map(placed.map((n) => [n.id, n]));
   const light = document.body.classList.contains("theme-glacier");
@@ -1181,6 +1224,9 @@ function renderTopology(data) {
     labelText: light ? "#0B1B33" : "#fff",
   };
 
+  // Keep the hit area at least 44 CSS pixels as the SVG scales down.
+  const scale = svg.getScreenCTM?.()?.a || 1;
+  const hitRadius = 22.5 / scale;
   let linesSvg = "";
   const links = (data.links || []).filter((l) => nodeMap.has(l.from) && nodeMap.has(l.to));
   const linkRoutes = new Map();
@@ -1192,7 +1238,7 @@ function renderTopology(data) {
     const route = routeLink(a, b, placed, bounds);
     linkRoutes.set(link, route);
     linesSvg +=
-      '<path class="const-link" mask="url(#const-label-mask)" data-link-from="' + escapeHtml(link.from) + '" data-link-to="' + escapeHtml(link.to) +
+      '<path class="const-link" data-link-from="' + escapeHtml(link.from) + '" data-link-to="' + escapeHtml(link.to) +
       '" d="' + route.d + '" fill="none" stroke="' + stroke + '" stroke-opacity="0.55" stroke-width="2"' +
       (isDirect ? "" : ' stroke-dasharray="6 4"') + "/>";
   }
@@ -1200,7 +1246,7 @@ function renderTopology(data) {
   const alienLinked = alien && links.some((l) => l.to === alien.id || l.from === alien.id);
   if (hub && alien && alien !== hub && !alienLinked) {
     const alienRoute = routeLink(hub, alien, placed, bounds);
-    linesSvg += '<path class="const-link const-link-unlinked" mask="url(#const-label-mask)" data-link-from="' + escapeHtml(hub.id) +
+    linesSvg += '<path class="const-link const-link-unlinked" data-link-from="' + escapeHtml(hub.id) +
       '" data-link-to="' + escapeHtml(alien.id) + '" d="' + alienRoute.d + '" fill="none" stroke="' +
       pal.unlinked + '" stroke-dasharray="4 6" stroke-width="1.5"/>';
   }
@@ -1222,13 +1268,15 @@ function renderTopology(data) {
       '<image class="const-node-img" href="' + escapeHtml(constImageFor(n)) + '" x="' + (n.x - box / 2).toFixed(1) + '" y="' + (n.y - box / 2).toFixed(1) +
       '" width="' + box.toFixed(1) + '" height="' + box.toFixed(1) + '" preserveAspectRatio="' + (wide ? "xMidYMid slice" : "xMidYMid meet") + '" clip-path="url(#' + clipId + ')"/>' +
       '<circle class="const-node-dot" cx="' + (n.x + r * 0.7).toFixed(1) + '" cy="' + (n.y - r * 0.7).toFixed(1) + '" r="5" fill="' + dotColor + '" stroke="#ffffff" stroke-width="1.5"/>' +
+      '<circle class="const-hit" cx="' + n.x + '" cy="' + n.y + '" r="' + Math.max(hitRadius, r) + '" fill="transparent"/>' +
       "</g>";
   });
   defs += "</defs>";
 
-  svg.innerHTML = defs + linesSvg + nodesSvg;
+  svg.innerHTML = defs + '<g class="const-connectors" mask="url(#const-label-mask)">' + linesSvg + "</g>" + nodesSvg;
 
-  const obstacles = drawMapLabels(svg, nodeMap, state.mapOverlay, width);
+  const obstacles = drawMapLabels(svg, nodeMap, state.mapOverlay, width, forceRows);
+  if (!forceRows && obstacles.some(o => o.crowded)) return renderTopology(data, true, focusedId);
   // Hide connector segments underneath device names and addresses.
   const mask = document.createElementNS("http://www.w3.org/2000/svg", "mask");
   for (const [k, v] of Object.entries({
@@ -1242,7 +1290,7 @@ function renderTopology(data) {
     mask.append(rect);
   };
   maskRect(0, 0, width, height, "white");
-  for (const o of obstacles) maskRect(o.x, o.y, o.w, o.h, "black");
+  for (const o of obstacles) maskRect(o.x - 2, o.y - 3, o.w + 4, o.h + 7, "black");
   svg.querySelector("defs").append(mask);
   placed.forEach((n) => obstacles.push({ kind: "circle", x: n.x, y: n.y, r: n.r + 6 }));
   const placedPills = [];
@@ -1260,7 +1308,8 @@ function renderTopology(data) {
     }
     return placedPills.some((p) => constRectsOverlap(p, rc, 6));
   };
-  for (const link of links) {
+  // Paired rows leave latency in the complete links list below the map.
+  for (const link of forceRows ? [] : links) {
     const route = linkRoutes.get(link);
     const isDirect = link.transport === "DIRECT";
     const stroke = isDirect ? pal.direct : pal.relay;
@@ -1301,7 +1350,7 @@ function renderTopology(data) {
           }
         }
       }
-      if (!best) continue;
+      if (!best) return renderTopology(data, true, focusedId);
     }
     placedPills.push(best.rc);
     const anchorX = best.anchor.x, anchorY = best.anchor.y;
@@ -1355,23 +1404,21 @@ function renderTopology(data) {
   if (pillsFrag.childNodes.length && firstNode) svg.insertBefore(pillsFrag, firstNode);
 
   svg.querySelectorAll(".const-node").forEach((g) => {
-    if (g.dataset.nodeId === focusedId) g.focus({ preventScroll: true });
-    g.addEventListener("keydown", event => {
-      if (event.key === "Enter" || event.key === " ") {
-        event.preventDefault();
-        select();
-      }
-    });
+    const select = () => {
+      clearFeedback();
+      state.pendingMapDeviceId = null;
+      state.selectedNodeId = g.dataset.nodeId;
+      renderNodeSelection();
+    };
     g.addEventListener("click", select);
-    function select() {
-      clearWolToast();
-      const n = nodeMap.get(g.dataset.nodeId);
-      if (n) {
-        qs("focus-node-title").textContent = n.label;
-        qs("focus-node-sub").textContent = n.sub + " · Status: " + statusLabel(n.status);
-      }
-    }
+    g.addEventListener("keydown", event => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      select();
+    });
+    if (g.dataset.nodeId === focusedId && typeof g.focus === "function") g.focus({ preventScroll: true });
   });
+  renderNodeSelection();
 
   qs("constellation-links-list").innerHTML = (data.links || [])
     .map((l) => {
@@ -1380,7 +1427,7 @@ function renderTopology(data) {
       const pts = vals.map((v, i) => ((i / Math.max(1, vals.length - 1)) * 94 + 3).toFixed(1) + "," + (20 - ((v - min) / span) * 16).toFixed(1)).join(" ");
       const target = nodeMap.get(l.to);
       return (
-        '<div class="list-row"><div class="card-head-row">' +
+        '<div class="list-row" data-link-to="' + escapeHtml(l.to) + '"><div class="card-head-row">' +
         '<span><strong>' + escapeHtml(target ? target.label : l.to) + '</strong> <span class="glass-badge ' + (l.transport === "DIRECT" ? "badge-accent" : "badge-info") + '">' + escapeHtml(l.transport === "DERP" ? "Relay" + (l.relay ? " " + l.relay : "") : l.transport) + "</span></span>" +
         (data.mode === "demo" ? "" : '<span class="mono">' + escapeHtml(pingText(l)) + "</span>") + "</div>" +
         (vals.length > 1 ? '<svg width="100" height="22" viewBox="0 0 100 22"><polyline fill="none" stroke="' + chartPalette().line + '" stroke-width="1.8" points="' + pts + '"/></svg>' : "") + "</div>"
@@ -1391,7 +1438,6 @@ function renderTopology(data) {
 
 let topologyReqSeq = 0;
 let topologyController;
-let focusConstellationTimers = [];
 let latencyExpiryTimer = null;
 
 function clearLatencyExpiryTimer() {
@@ -1416,8 +1462,7 @@ function scheduleLatencyExpiry(nowMs = Date.now()) {
 
 function clearTopology(message = "Access denied. Sign in with an authorized account to view the network map.") {
   state.lastTopology = null;
-  focusConstellationTimers.forEach(clearTimeout);
-  focusConstellationTimers = [];
+  state.pendingMapDeviceId = state.selectedNodeId = null;
   const svg = qs("constellation-svg");
   if (svg) {
     svg.replaceChildren();
@@ -1432,7 +1477,6 @@ function clearTopology(message = "Access denied. Sign in with an authorized acco
   if (focusSub) focusSub.textContent = "Tap any node in the constellation map to inspect its route and actions.";
   const focusCard = qs("constellation-focus-card");
   if (focusCard) focusCard.hidden = true;
-  clearWolToast();
   const empty = qs("constellation-empty");
   if (empty) {
     empty.hidden = false;
@@ -1502,17 +1546,12 @@ async function fetchTopology() {
   expireStaleLatencies();
 }
 
-let wolToastTimer = null;
-function clearWolToast() {
-  const toast = qs("wol-toast");
-  if (toast) { toast.classList.add("hidden"); toast.textContent = ""; }
-}
-
 async function triggerWoL(deviceId = "windows-pc") {
   if (state.readOnly) {
     showDeckToast("Read-only demo");
     return;
   }
+  const feedback = beginFeedback();
   try {
     const res = await apiFetch(apiUrl("/api/fleet/wol"), {
       method: "POST",
@@ -1521,17 +1560,9 @@ async function triggerWoL(deviceId = "windows-pc") {
     });
     const d = await res.json().catch(() => ({}));
     const msg = res.ok ? (d.message || "Wake packet sent") : (d.detail || "WoL failed");
-    const toast = qs("wol-toast");
-    if (toast) {
-      toast.textContent = msg;
-      toast.classList.remove("hidden");
-      clearTimeout(wolToastTimer);
-      wolToastTimer = setTimeout(() => toast.classList.add("hidden"), 5000);
-    }
-    if (state.activeTab !== "constellation") showDeckToast(msg);
-  } catch (e) {
-    console.error(e);
-    showDeckToast("Wake-on-LAN failed. Check the connection and try again.");
+    feedback.show(msg, state.activeTab === "constellation" ? "wol-toast" : "deck-toast");
+  } catch {
+    feedback.show("Wake-on-LAN failed. Check the connection and try again.");
   }
 }
 
@@ -1597,6 +1628,7 @@ function renderServices(data) {
         if (btn.disabled || pendingServiceActions.has(key)) return;
         pendingServiceActions.add(key);
         btn.disabled = true;
+        const feedback = beginFeedback();
         try {
           const r = await apiFetch(apiUrl("/api/services/" + encodeURIComponent(btn.dataset.svc) + "/action"), {
             method: "POST",
@@ -1605,17 +1637,11 @@ function renderServices(data) {
           });
           const resJson = await r.json().catch(() => ({}));
           const msg = r.ok ? (resJson.message || "Action complete") : (resJson.detail || ("Action failed (HTTP " + r.status + ")"));
-          const t = qs("service-toast");
-          if (t) {
-            t.textContent = msg;
-            t.classList.remove("hidden");
-          }
-          if (!r.ok) showDeckToast(msg);
+          feedback.show(msg, "service-toast");
           servicesPoll.invalidate();
           fetchServices();
-        } catch (e) {
-          console.error(e);
-          showDeckToast("Service action failed. Check the connection and try again.");
+        } catch {
+          feedback.show("Service action failed. Check the connection and try again.", "service-toast");
         } finally {
           pendingServiceActions.delete(key);
           syncServiceButtons();
@@ -1650,6 +1676,9 @@ function detachSession() {
 }
 
 function selectSession(session) {
+  // On phones the session list is below the transcript. Bring the prompt and
+  // working directory back together only on an explicit session selection.
+  if (state.activeTab === "terminal") qs("term-live-layout").querySelector(".term-main").scrollIntoView({ block: "nearest" });
   ++selectionRevision;
   if (sameSession(session, state.activeSession) && state.ws?.readyState === WebSocket.OPEN) return;
   detachSession();
@@ -1658,20 +1687,43 @@ function selectSession(session) {
   ensureTerminalWS();
 }
 
+// Preserve intent separately from geometry. Hidden panels report zero sizes,
+// and after line wrapping the old bottom cannot be inferred from scrollHeight.
+let followingOutput = true;
+let readingOffset = 0;
+let restoredOffset = 0;
+function rememberTranscript() {
+  const out = qs("term-output");
+  // Chromium can deliver the previous scroll event after wrapping has
+  // changed, before ResizeObserver has restored the new scroll range.
+  if (!out.clientHeight || out.scrollTop === restoredOffset) return;
+  readingOffset = restoredOffset = out.scrollTop;
+  followingOutput = readingOffset + out.clientHeight >= out.scrollHeight - 1;
+}
+
+function restoreTranscript() {
+  const out = qs("term-output");
+  if (!out.clientHeight) return;
+  out.scrollTop = followingOutput ? out.scrollHeight : readingOffset;
+  restoredOffset = out.scrollTop;
+}
+
 function appendTermLines(lines) {
+  rememberTranscript();
   const out = qs("term-output");
   for (const line of lines) {
     const div = document.createElement("div");
     div.textContent = line;
     out.appendChild(div);
   }
-  out.scrollTop = out.scrollHeight;
+  restoreTranscript();
 }
 
 function renderTmuxPane(lines) {
+  rememberTranscript();
   const out = qs("term-output");
   out.textContent = lines.join("\n");
-  out.scrollTop = out.scrollHeight;
+  restoreTranscript();
 }
 
 function updateTerminalKeys(attached) {
@@ -1688,6 +1740,8 @@ function updateTerminalKeys(attached) {
 async function sendTmuxKey(key) {
   const session = state.activeSession;
   if (!state.liveTmux || !session || state.ws?.readyState !== WebSocket.OPEN) return;
+  const socket = state.ws;
+  const feedback = beginFeedback();
   try {
     const res = await apiFetch(apiUrl("/api/terminal/key"), {
       method: "POST",
@@ -1699,9 +1753,9 @@ async function sendTmuxKey(key) {
     if (!res.ok || !data?.ok) {
       throw new Error(typeof data?.detail === "string" ? data.detail : "Key delivery failed (HTTP " + res.status + ").");
     }
-    if (session === state.activeSession) appendTermLines(["Sent " + key]);
+    if (session === state.activeSession && (feedback.current() || socket === state.ws)) appendTermLines(["Sent " + key]);
   } catch (error) {
-    if (session === state.activeSession) appendTermLines([error.message]);
+    if (session === state.activeSession && (feedback.current() || socket === state.ws)) appendTermLines([error.message]);
   }
 }
 
@@ -1787,6 +1841,7 @@ function ensureTerminalWS() {
     if (state.ws !== ws) return;
     const msg = JSON.parse(evt.data);
     if (msg.type === "attached") {
+      followingOutput = true;
       const session = { name: msg.session, mode: msg.mode, session_id: msg.session_id ?? undefined,
         generation: msg.generation ?? undefined, pane_id: msg.pane_id };
       if (!sameSession(session, requested) ||
@@ -1801,7 +1856,8 @@ function ensureTerminalWS() {
       qs("term-input").disabled = state.readOnly;
       state.liveTmux = !state.demo && msg.mode === "tmux";
       updateTerminalKeys(true);
-      qs("term-active-label").textContent = msg.host + " · " + msg.session;
+      const label = qs("term-active-label");
+      label.textContent = msg.host + " · " + msg.session;
       qs("term-cwd").textContent = msg.cwd || "—";
       qs("term-mode-badge").textContent = (msg.mode || "sandbox").toUpperCase();
       if (state.liveTmux) renderTmuxPane(msg.lines || []);
@@ -1826,7 +1882,8 @@ function ensureTerminalWS() {
     } else if (msg.type === "error") {
       appendTermLines([msg.detail || "Terminal error"]);
     } else if (msg.type === "clear") {
-      qs("term-output").innerHTML = "";
+      followingOutput = true;
+      qs("term-output").replaceChildren();
     }
   });
 }
@@ -1893,14 +1950,19 @@ async function handleNodeHQUpload() {
   }
 }
 
+let fileListRequest = 0;
 async function fetchFiles(relPath = "") {
+  if (state.activeTab !== "files") return;
+  const request = ++fileListRequest;
   const res = await apiFetch(apiUrl("/api/files/list?path=" + encodeURIComponent(relPath)));
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
+    if (request !== fileListRequest) return;
     qs("files-list") && (qs("files-list").innerHTML = '<span class="side-k">' + escapeHtml(err.detail || ("Could not list this folder (HTTP " + res.status + ")")) + '</span>');
     return;
   }
   const data = await res.json();
+  if (request !== fileListRequest) return;
   state.currentPath = data.path;
   qs("files-breadcrumbs").innerHTML = (data.breadcrumbs || [])
     .map((b, i) => (i > 0 ? '<span class="side-k">/</span>' : "") + '<button type="button" class="crumb-btn" data-path="' + escapeHtml(b.path) + '">' + escapeHtml(b.label) + "</button>")
@@ -1926,19 +1988,30 @@ function previewUnavailable(detail) {
   dl.removeAttribute("href");
 }
 
+let previewRequest = 0;
 async function fetchPreview(relPath) {
   state.selectedFile = relPath;
+  const feedback = beginFeedback();
+  const request = ++previewRequest;
+  const visit = tabVisit;
+  const current = () => request === previewRequest && visit === tabVisit && state.selectedFile === relPath;
   let d;
   try {
     const res = await apiFetch(apiUrl("/api/files/preview?path=" + encodeURIComponent(relPath)));
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
-      return previewUnavailable(err.detail || ("HTTP " + res.status));
+      if (!current()) return;
+      const message = err.detail || ("HTTP " + res.status);
+      feedback.show(message);
+      return previewUnavailable(message);
     }
     d = await res.json();
   } catch {
+    if (!current()) return;
+    feedback.show("Preview unavailable. Check the connection and try again.");
     return previewUnavailable("Check the connection and try again.");
   }
+  if (!current()) return;
   qs("preview-title").textContent = d.name;
   qs("preview-meta").textContent = d.path + " · " + fmtBytes(d.size);
   const dl = qs("preview-download");
@@ -1948,27 +2021,47 @@ async function fetchPreview(relPath) {
 }
 
 /* ---------- SCREEN VIEW & TOUCH TRACKPAD ---------- */
+function discardScreenFrame() {
+  const img = qs("screen-snapshot-img");
+  if (img.dataset.blobUrl) URL.revokeObjectURL(img.dataset.blobUrl);
+  delete img.dataset.blobUrl;
+  img.removeAttribute("src");
+  img.classList.add("hidden");
+}
+
+function showScreenStatus(title, message) {
+  discardScreenFrame();
+  const card = qs("screen-unavailable");
+  card.querySelector("strong").textContent = title;
+  card.querySelector("span").textContent = message;
+  card.classList.remove("hidden");
+}
+
 function setScreenEnabled(enabled) {
   state.screenEnabled = enabled;
-  const card = qs("screen-unavailable");
-  card.querySelector("strong").textContent = enabled ? "Live Screen Sharing not connected yet" : "Live screen control is disabled";
-  card.querySelector("span").textContent = enabled
-    ? "Grant macOS Screen Recording permission to NodeHQ on this Mac, then press Refresh."
-    : "Set NODEHQ_ENABLE_SCREEN_CONTROL=1 on the host and restart NodeHQ to enable snapshots and pointer input.";
-  if (!enabled) {
-    const img = qs("screen-snapshot-img");
-    if (img.dataset.blobUrl) URL.revokeObjectURL(img.dataset.blobUrl);
-    delete img.dataset.blobUrl;
-    img.removeAttribute("src");
-    img.classList.add("hidden");
-    card.classList.remove("hidden");
+  if (enabled) {
+    showScreenStatus("Loading screen…", "");
+  } else {
+    if (screenRefreshTimer !== null) {
+      clearTimeout(screenRefreshTimer);
+      screenRefreshTimer = null;
+    }
+    screenRefreshPending = false;
+    screenRateRetries = 0;
+    showScreenStatus("Live screen control is disabled",
+      "Set NODEHQ_ENABLE_SCREEN_CONTROL=1 on the host and restart NodeHQ to enable snapshots and pointer input.");
   }
-  qs("trackpad-feedback").textContent = enabled ? "Ready" : "Disabled";
-  qs("trackpad-surface").setAttribute("aria-disabled", String(!enabled));
+  const inputEnabled = enabled && !state.readOnly;
+  qs("trackpad-feedback").textContent = state.readOnly ? "Read-only" : enabled ? "Ready" : "Disabled";
+  qs("trackpad-surface").setAttribute("aria-disabled", String(!inputEnabled));
+  qs("trackpad-surface").tabIndex = inputEnabled ? 0 : -1;
   qs("screen-auto-btn").textContent = enabled && state.screenAuto ? "Auto: ON" : "Auto: OFF";
   qs("screen-auto-btn").setAttribute("aria-pressed", String(enabled && state.screenAuto));
-  for (const id of ["screen-refresh-btn", "mob-screen-refresh-btn", "screen-auto-btn", "tp-left-btn", "tp-right-btn", "tp-scroll-up", "tp-scroll-down"]) {
+  for (const id of ["screen-refresh-btn", "mob-screen-refresh-btn", "screen-auto-btn"]) {
     qs(id).disabled = !enabled;
+  }
+  for (const id of ["tp-left-btn", "tp-right-btn", "tp-scroll-up", "tp-scroll-down"]) {
+    qs(id).disabled = !inputEnabled;
   }
 }
 
@@ -1982,10 +2075,11 @@ let screenRefreshPending = false;
 let screenRateRetries = 0;
 
 function deferScreenRefresh() {
-  if (!state.screenEnabled) return;
+  if (!state.screenEnabled || state.activeTab !== "screen") return;
   screenRefreshPending = true;
   if (screenRefreshTimer !== null) return;
-  const remaining = SCREEN_CAPTURE_INTERVAL_MS - (performance.now() - lastScreenRequest);
+  const minGap = state.demo ? 0 : SCREEN_CAPTURE_INTERVAL_MS;
+  const remaining = minGap - (performance.now() - lastScreenRequest);
   screenRefreshTimer = setTimeout(() => {
     screenRefreshTimer = null;
     // An in-flight request schedules the pending refresh again when it finishes.
@@ -1996,8 +2090,9 @@ function deferScreenRefresh() {
 }
 
 async function refreshScreenFrame() {
-  if (!state.screenEnabled) return;
-  if (state.fetchingScreen || performance.now() - lastScreenRequest < SCREEN_CAPTURE_INTERVAL_MS) {
+  if (!state.screenEnabled || state.activeTab !== "screen") return;
+  const minGap = state.demo ? 0 : SCREEN_CAPTURE_INTERVAL_MS;
+  if (state.fetchingScreen || performance.now() - lastScreenRequest < minGap) {
     deferScreenRefresh();
     return;
   }
@@ -2010,43 +2105,74 @@ async function refreshScreenFrame() {
   lastScreenRequest = performance.now();
   const img = qs("screen-snapshot-img");
   const card = qs("screen-unavailable");
+  const setStatus = (title, message) => {
+    if (img.dataset?.blobUrl) URL.revokeObjectURL(img.dataset.blobUrl);
+    if (img.dataset) delete img.dataset.blobUrl;
+    img.removeAttribute("src");
+    img.classList.add("hidden");
+    if (card) {
+      if (typeof card.querySelector === "function") {
+        const strong = card.querySelector("strong");
+        const span = card.querySelector("span");
+        if (strong) strong.textContent = title;
+        if (span) span.textContent = message;
+      }
+      card.classList.remove("hidden");
+    }
+  };
+  let pendingUrl;
   try {
     const res = await apiFetch("/api/screen/snapshot?demo=" + (state.demo ? "1" : "0") + "&t=" + Date.now());
+    lastScreenRequest = performance.now();
+    if (!state.screenEnabled) return;
     if (res.status === 429) {
-      // Another viewer captured a frame. Keep this one and retry once.
-      lastScreenRequest = performance.now();
-      if (screenRateRetries < 1) {
-        screenRateRetries += 1;
-        screenRefreshPending = true;
+      const hasFrame = !img.classList.contains("hidden") && Boolean(img.getAttribute("src")) &&
+        (typeof Image !== "function" || (img.complete && img.naturalWidth > 0 && img.currentSrc === img.dataset.blobUrl));
+      if (hasFrame) {
+        // Another viewer captured a frame. Keep this one and retry once.
+        if (screenRateRetries < 1) {
+          screenRateRetries += 1;
+          screenRefreshPending = true;
+        } else {
+          screenRefreshPending = false;
+        }
+        if (screenRefreshTimer !== null) {
+          clearTimeout(screenRefreshTimer);
+          screenRefreshTimer = null;
+        }
       } else {
-        screenRefreshPending = false;
-      }
-      if (screenRefreshTimer !== null) {
-        clearTimeout(screenRefreshTimer);
-        screenRefreshTimer = null;
+        setStatus("Screen capture busy", "Try Refresh again in a moment.");
       }
       return;
     }
     screenRateRetries = 0;
     const type = res.headers.get("content-type") || "";
-    if (!res.ok || !type.startsWith("image/")) {
-      img.removeAttribute("src");
-      img.classList.add("hidden");
-      if (card) card.classList.remove("hidden");
+    if (!res.ok) {
+      setStatus("Screen capture failed", "Check the connection and press Refresh.");
       return;
     }
-    const blob = await res.blob();
+    if (!type.startsWith("image/")) {
+      setStatus("Live Screen Sharing not connected yet",
+        "Grant macOS Screen Recording permission to NodeHQ on this Mac, then press Refresh.");
+      return;
+    }
+    pendingUrl = URL.createObjectURL(await res.blob());
+    if (typeof Image === "function") {
+      const frame = new Image();
+      frame.src = pendingUrl;
+      await frame.decode();
+    }
     if (!state.screenEnabled) return;
-    if (img.dataset.blobUrl) URL.revokeObjectURL(img.dataset.blobUrl);
-    const url = URL.createObjectURL(blob);
-    img.dataset.blobUrl = url;
-    img.src = url;
+    if (img.dataset?.blobUrl) URL.revokeObjectURL(img.dataset.blobUrl);
+    if (img.dataset) img.dataset.blobUrl = pendingUrl;
+    img.src = pendingUrl;
+    pendingUrl = null;
     img.classList.remove("hidden");
     if (card) card.classList.add("hidden");
-  } catch (e) {
-    img.classList.add("hidden");
-    if (card) card.classList.remove("hidden");
+  } catch {
+    if (state.screenEnabled) setStatus("Screen capture failed", "Check the connection and press Refresh.");
   } finally {
+    if (pendingUrl) URL.revokeObjectURL(pendingUrl);
     state.fetchingScreen = false;
     if (screenRefreshPending) deferScreenRefresh();
   }
@@ -2084,6 +2210,7 @@ async function sendTrackpadEvent(payload) {
   }
   if (!state.screenEnabled) return;
   const feedback = qs("trackpad-feedback");
+  const action = beginFeedback();
   try {
     const response = await apiFetch(apiUrl("/api/screen/input"), {
       method: "POST",
@@ -2092,19 +2219,23 @@ async function sendTrackpadEvent(payload) {
     });
     if (!state.screenEnabled) return;
     const result = await response.json();
+    if (!action.current() || !state.screenEnabled) return;
     if (!response.ok || result.applied !== true) {
       feedback.textContent = result.detail || result.message || result.error || "Pointer input was not applied.";
+      action.show(feedback.textContent);
       return;
     }
     feedback.textContent = result.message || payload.type;
     scheduleTrackpadScreenRefresh();
   } catch (error) {
+    if (!action.current()) return;
     feedback.textContent = "Pointer input failed. " + error.message;
+    action.show(feedback.textContent);
   }
 }
 
 /* ---------- ⌘K COMMAND PALETTE & MOBILE BOTTOM ACTION SHEET ---------- */
-const cmdState = { open: false, selectedIdx: 0, filtered: [], deviceId: null };
+const cmdState = { selectedIdx: 0, filtered: [], deviceId: null };
 
 function fleetDevices() {
   return (lastFleet && lastFleet.devices) || [];
@@ -2114,14 +2245,40 @@ function findFleetDevice(id) {
   return fleetDevices().find((d) => d.id === id) || null;
 }
 
-let deckToastTimer = null;
-function showDeckToast(msg) {
-  const toast = qs("deck-toast");
-  if (!toast) return;
-  toast.textContent = msg;
-  toast.classList.remove("hidden");
-  clearTimeout(deckToastTimer);
-  deckToastTimer = setTimeout(() => toast.classList.add("hidden"), 2600);
+// One notification slot. Starting an action, navigating or opening a
+// sheet retires both the visible result and any in-flight result it replaced.
+let feedbackId = 0;
+let feedbackTimer;
+function clearFeedback() {
+  feedbackId++;
+  clearTimeout(feedbackTimer);
+  for (const toast of document.querySelectorAll(".deck-toast")) toast.classList.add("hidden");
+  qs("wol-toast").textContent = "";
+  qs("service-toast").textContent = "";
+  qs("deck-toast").replaceChildren(qs("service-toast"));
+}
+
+function beginFeedback() {
+  clearFeedback();
+  const id = feedbackId;
+  const current = () => id === feedbackId;
+  return {
+    current,
+    show(message, target = "deck-toast") {
+      if (!current()) return;
+      const text = qs(target);
+      if (target === "deck-toast") text.prepend(message);
+      else text.textContent = message;
+      const toast = text.closest(".deck-toast");
+      toast.classList.remove("hidden");
+      clearTimeout(feedbackTimer);
+      feedbackTimer = setTimeout(() => toast.classList.add("hidden"), target === "wol-toast" ? 5000 : 2600);
+    },
+  };
+}
+
+function showDeckToast(message) {
+  beginFeedback().show(message);
 }
 
 function deviceAddress(d) {
@@ -2145,17 +2302,19 @@ async function copySSH(d) {
     !["unknown", "localhost", "127.0.0.1", "::1"].includes(value.toLowerCase()));
   if (!host) { showDeckToast("No SSH address available for " + d.name); return; }
   const command = "ssh " + host;
+  const feedback = beginFeedback();
   try {
     await navigator.clipboard.writeText(command);
-    showDeckToast("Copied " + command);
+    feedback.show("Copied " + command);
   } catch {
-    showDeckToast("Clipboard unavailable. Command: " + command);
+    feedback.show("Clipboard unavailable. Command: " + command);
   }
 }
 
 async function copyDeviceAddress(d) {
   const addr = deviceAddress(d);
   if (!addr) { showDeckToast("No address available for " + d.name); return; }
+  const feedback = beginFeedback();
   try {
     if (navigator.clipboard && window.isSecureContext) await navigator.clipboard.writeText(addr);
     else {
@@ -2165,9 +2324,9 @@ async function copyDeviceAddress(d) {
       document.body.appendChild(ta); ta.select();
       document.execCommand("copy"); ta.remove();
     }
-    showDeckToast("Copied " + d.name + " address: " + addr);
+    feedback.show("Copied " + d.name + " address: " + addr);
   } catch (e) {
-    showDeckToast(d.name + " address: " + addr);
+    feedback.show(d.name + " address: " + addr);
   }
 }
 
@@ -2180,30 +2339,35 @@ function toggleStar(id) {
   return idx < 0;
 }
 
+function renderNodeSelection() {
+  // Only a new cross-inventory jump can need a legacy name match.
+  // Once selected, a map node remains tied to its exact topology ID.
+  const pending = state.pendingMapDeviceId;
+  const nodes = state.lastTopology?.nodes || [];
+  const device = pending == null ? null : findFleetDevice(pending);
+  const node = resolveTopologyNode(nodes, pending ?? state.selectedNodeId, device?.name, fleetDevices());
+  state.pendingMapDeviceId = null;
+  state.selectedNodeId = node?.id ?? null;
+  const title = node?.label || "Select a node";
+  const description = node?.sub || "";
+  const status = node?.status === "not_joined" ? statusLabel(node.status) : node?.status_label || statusLabel(node?.status);
+  const detail = node ? description + " · Status: " + status : "Select a node to inspect its route and actions.";
+  // A background poll should not keep announcing the same selection.
+  if (qs("focus-node-title").textContent !== title) qs("focus-node-title").textContent = title;
+  if (qs("focus-node-sub").textContent !== detail) qs("focus-node-sub").textContent = detail;
+  qs("constellation-svg").querySelectorAll(".const-node").forEach(group => {
+    const selected = group.dataset.nodeId === node?.id;
+    group.classList.toggle("const-node-focus", selected);
+    group.setAttribute("aria-pressed", String(selected));
+  });
+}
+
 function focusConstellationNode(deviceId) {
+  // A cached map may predate this device. Resolve the intent against the
+  // next topology, unless the user makes another selection first.
+  state.lastTopology = null;
+  state.pendingMapDeviceId = deviceId;
   switchTab("constellation");
-  focusConstellationTimers.forEach(clearTimeout);
-  focusConstellationTimers = [];
-  const apply = () => {
-    if (isAuthDenied()) return false;
-    const topo = state.lastTopology;
-    const dev = findFleetDevice(deviceId);
-    const n = topo ? resolveTopologyNode(topo.nodes, deviceId, dev?.name, fleetDevices()) : null;
-    if (n) {
-      qs("focus-node-title").textContent = n.label;
-      qs("focus-node-sub").textContent = n.sub + " · Status: " + statusLabel(n.status);
-    } else if (dev) {
-      qs("focus-node-title").textContent = dev.name;
-      const label = dev.status === "not_joined" ? statusLabel(dev.status) : dev.status_label || statusLabel(dev.status);
-      qs("focus-node-sub").textContent = (dev.role || dev.os || "") + " · Status: " + label;
-    }
-    document.querySelectorAll("#constellation-svg .const-node").forEach((g) => {
-      g.classList.toggle("const-node-focus", Boolean(n) && g.dataset.nodeId === n.id);
-    });
-    return Boolean(n) || Boolean(qs("focus-node-title"));
-  };
-  apply();
-  focusConstellationTimers.push(setTimeout(apply, 400), setTimeout(apply, 1200));
 }
 
 const DEVICE_TAB_INFO = {
@@ -2284,7 +2448,7 @@ function setDeviceMenuHeader(d) {
     for (const id of ["cmd-device-name", "cmd-device-sub", "cmd-device-meta"]) qs(id).textContent = "";
     qs("cmd-sheet").classList.remove("device-scoped");
     if (title) title.textContent = "NodeHQ Quick Actions";
-    qs("cmd-filter-input").placeholder = "Search devices, views, or actions...";
+    qs("cmd-filter-input").placeholder = "Search quick actions";
     return;
   }
   const status = d.status_label || d.status || "";
@@ -2298,7 +2462,7 @@ function setDeviceMenuHeader(d) {
   head.classList.remove("hidden");
   qs("cmd-sheet").classList.add("device-scoped");
   if (title) title.textContent = d.name + " options";
-  qs("cmd-filter-input").placeholder = "Search " + d.name + " actions...";
+  qs("cmd-filter-input").placeholder = "Search device actions";
 }
 
 function openDeviceMenu(deviceId) {
@@ -2306,17 +2470,29 @@ function openDeviceMenu(deviceId) {
   if (d && retainedOnly(d)) return;
   if (!d) { openCmdPalette(); return; }
   cmdState.deviceId = d.id;
-  cmdState.open = true;
+  showCmdPalette(d);
+}
+
+function showCmdPalette(device) {
+  clearFeedback();
+  setDeviceMenuHeader(device);
   cmdState.selectedIdx = 0;
-  qs("cmd-filter-input").value = "";
-  setDeviceMenuHeader(d);
+  const input = qs("cmd-filter-input");
+  input.value = "";
   renderCmdList();
-  qs("cmd-modal").classList.remove("hidden");
-  focusCmdInput();
+  // Avoid opening the software keyboard when a touch user opens a sheet.
+  const touch = matchMedia("(pointer: coarse)").matches;
+  input.autofocus = !touch;
+  qs("cmd-close-btn").autofocus = touch;
+  const modal = qs("cmd-modal");
+  if (!modal.open) modal.showModal();
+  // Replacing an open device list can remove the focused button.
+  (touch ? qs("cmd-close-btn") : input).focus();
+  qs("cmd-list").scrollTop = 0;
 }
 
 function refreshOpenMenu() {
-  if (!cmdState.open) return;
+  if (!qs("cmd-modal").open) return;
   const id = cmdState.deviceId;
   if (id) {
     const device = findFleetDevice(id);
@@ -2329,13 +2505,10 @@ function refreshOpenMenu() {
   }
   const focused = qs("cmd-list").contains(document.activeElement);
   renderCmdList({preserveSelection: true});
-  if (focused) qs("cmd-filter-input").focus();
-}
-
-function focusCmdInput() {
-  // On touch screens, focusing pops the keyboard and can zoom/shift the sheet.
-  if (window.matchMedia && window.matchMedia("(pointer: coarse)").matches) return;
-  qs("cmd-filter-input").focus();
+  if (focused) {
+    const touch = matchMedia("(pointer: coarse)").matches;
+    (touch ? qs("cmd-close-btn") : qs("cmd-filter-input")).focus();
+  }
 }
 
 function getQuickActions() {
@@ -2371,33 +2544,97 @@ function renderCmdList({ preserveSelection = false } = {}) {
   cmdState.filtered = q ? all.filter((a) => (a.title + " " + a.sub + " " + a.category).toLowerCase().includes(q)) : all;
   // A removed action leaves no selection. Enter must stay inert until the user selects again.
   if (preserveSelection) cmdState.selectedIdx = cmdState.filtered.findIndex(a => a.id === selectedId);
-  const html = cmdState.filtered
-    .map((a, idx) => '<button type="button" class="cmd-item ' + (idx === cmdState.selectedIdx ? "selected" : "") + '" data-cmd-idx="' + idx + '"><div class="cmd-item-main"><span class="cmd-item-title">' + escapeHtml(a.title) + '</span><span class="cmd-item-sub">' + escapeHtml(a.sub) + '</span></div><span class="cmd-item-cat mono">' + escapeHtml(a.category) + "</span></button>")
+  else if (cmdState.selectedIdx >= cmdState.filtered.length) cmdState.selectedIdx = Math.max(0, cmdState.filtered.length - 1);
+  if (!preserveSelection) qs("cmd-list").scrollTop = 0;
+  qs("cmd-list").innerHTML = cmdState.filtered
+    .map((a, idx) => '<button type="button" class="cmd-item" data-cmd-idx="' + idx + '"><div class="cmd-item-main"><span class="cmd-item-title">' + escapeHtml(a.title) + '</span><span class="cmd-item-sub">' + escapeHtml(a.sub) + '</span></div><span class="cmd-item-cat mono">' + escapeHtml(a.category) + "</span></button>")
     .join("") || '<p class="cmd-empty" role="status">No matching actions</p>';
-  if (qs("cmd-list").innerHTML === html) return;
-  qs("cmd-list").innerHTML = html;
-  qs("cmd-list").querySelectorAll(".cmd-item").forEach((b) => b.addEventListener("click", () => executeCmd(Number(b.dataset.cmdIdx))));
+  qs("cmd-list").querySelectorAll(".cmd-item").forEach((button, idx) => {
+    button.addEventListener("focus", () => selectCmd(idx));
+    button.addEventListener("click", event => {
+      // Native Space clicks arrive on keyup, potentially after another scroll.
+      if (!event.detail && !commandVisible(button)) selectCmd(idx);
+      else executeCmd(idx);
+    });
+  });
+  selectCmd(cmdState.selectedIdx);
+}
+
+function selectCmd(idx) {
+  const buttons = qs("cmd-list").querySelectorAll(".cmd-item");
+  const selected = buttons[idx];
+  cmdState.selectedIdx = idx;
+  buttons.forEach(button => button.classList.toggle("selected", button === selected));
+  qs("cmd-selection").textContent = selected
+    ? cmdState.filtered[idx].title + ", " + (idx + 1) + " of " + buttons.length : "";
+  selected?.scrollIntoView({ block: "nearest" });
 }
 
 function openCmdPalette() {
   cmdState.deviceId = null;
-  setDeviceMenuHeader(null);
-  cmdState.open = true;
-  cmdState.selectedIdx = 0;
-  qs("cmd-filter-input").value = "";
-  renderCmdList();
-  qs("cmd-modal").classList.remove("hidden");
-  focusCmdInput();
+  showCmdPalette(null);
 }
 
 function closeCmdPalette() {
-  showUpdates(null);
-  cmdState.open = false;
+  const modal = qs("cmd-modal");
+  if (modal.open) modal.close();
   cmdState.filtered = [];
   cmdState.deviceId = null;
   qs("cmd-list").innerHTML = "";
   setDeviceMenuHeader(null);
-  qs("cmd-modal").classList.add("hidden");
+}
+
+function handleCmdKey(e) {
+  if (e.isComposing) return;
+  const input = qs("cmd-filter-input");
+  const buttons = qs("cmd-list").querySelectorAll(".cmd-item");
+  if (e.key === "Tab") {
+    // Wrap at both edges, including when filtering leaves no actions.
+    const last = buttons[buttons.length - 1] || qs("cmd-close-btn");
+    if ((e.shiftKey && e.target === input) || (!e.shiftKey && e.target === last)) {
+      e.preventDefault();
+      (e.shiftKey ? last : input).focus();
+    }
+  } else if ((e.key === "Enter" && e.target === input) ||
+      (["Enter", " "].includes(e.key) && e.target.matches(".cmd-item"))) {
+    const idx = cmdState.selectedIdx;
+    const selected = buttons[idx];
+    if (e.repeat || !selected || (e.target !== input && e.target !== selected)) {
+      e.preventDefault();
+      return;
+    }
+    if (!commandVisible(selected)) {
+      e.preventDefault();
+      selectCmd(idx); // Reveal a manually scrolled-away action before accepting it.
+    } else if (e.target === input) {
+      e.preventDefault();
+      // Wake must be deliberately activated on its own button.
+      if (cmdState.filtered[idx].category === "WoL") selected.focus();
+      else executeCmd(idx);
+    }
+  } else if (buttons.length && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+    e.preventDefault();
+    const delta = e.key === "ArrowDown" ? 1 : -1;
+    const idx = (Math.max(delta < 0 ? 0 : -1, cmdState.selectedIdx) + delta + buttons.length) % buttons.length;
+    if (e.target === input) selectCmd(idx);
+    else buttons[idx].focus();
+  }
+}
+
+function commandVisible(button) {
+  const row = button.getBoundingClientRect();
+  const list = qs("cmd-list").getBoundingClientRect();
+  if (typeof button.checkVisibility === "function") {
+    if (!button.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;
+  } else {
+    // Older WebKit has no checkVisibility. Never accept an invisible command.
+    for (let el = button; el; el = el.parentElement) {
+      const style = getComputedStyle(el);
+      if (style.visibility !== "visible" || style.opacity === "0" || style.contentVisibility === "hidden") return false;
+    }
+  }
+  return row.width > 0 && row.height > 0 && row.top >= Math.max(list.top, 0) - 1 &&
+    row.bottom <= Math.min(list.bottom, innerHeight) + 1;
 }
 
 function executeCmd(idx) {
@@ -2430,6 +2667,10 @@ async function init() {
     state.demo = state.serverDemo || demoRequested(new URLSearchParams(location.search));
     document.body.classList.toggle("read-only-demo", state.readOnly);
     if (state.readOnly) {
+      qs("speedtest-meta").textContent = "Throughput tests are off in the read-only demo.";
+      qs("upload-status-badge").textContent = "Read-only";
+      qs("upload-feedback").textContent = "Uploads are off in the read-only demo.";
+      qs("trackpad-surface").querySelector(".trackpad-hint").textContent = "Pointer input is off in the read-only demo.";
       ["quick-upload-btn", "nodehq-upload-btn", "clipboard-push-btn", "clipboard-pull-btn", "run-speedtest-btn", "side-speedtest-btn", "wol-device-btn"].forEach((id) => {
         const el = qs(id);
         if (el) {
@@ -2516,8 +2757,13 @@ async function init() {
       if (t) t.focus();
     }
   });
-  closeCmdPalette();
-  window.addEventListener("pageshow", () => { if (!cmdState.open) closeCmdPalette(); });
+  qs("cmd-modal").addEventListener("keydown", handleCmdKey);
+  qs("cmd-modal").addEventListener("cancel", () => {
+    cmdState.filtered = [];
+    cmdState.deviceId = null;
+    qs("cmd-list").innerHTML = "";
+    setDeviceMenuHeader(null);
+  });
   let constResizeTimer = null;
   window.addEventListener("resize", () => {
     clearTimeout(constResizeTimer);
@@ -2527,6 +2773,7 @@ async function init() {
   });
   qs("cmd-close-btn").addEventListener("click", closeCmdPalette);
   qs("cmd-modal").addEventListener("click", (e) => { if (e.target === qs("cmd-modal")) closeCmdPalette(); });
+  qs("cmd-filter-input").addEventListener("focus", () => selectCmd(cmdState.selectedIdx));
   qs("cmd-filter-input").addEventListener("input", () => { cmdState.selectedIdx = 0; renderCmdList(); });
   document.addEventListener("keydown", (e) => {
     if (qs("settings-dialog")?.open || qs("history-sheet").open) return;
@@ -2535,14 +2782,9 @@ async function init() {
     if (document.querySelector(".qr-sheet[open]")) return;
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
-      cmdState.open && !cmdState.deviceId ? closeCmdPalette() : openCmdPalette();
+      qs("cmd-modal").open && !cmdState.deviceId ? closeCmdPalette() : openCmdPalette();
       return;
     }
-    if (!cmdState.open) return;
-    if (e.key === "Escape") { e.preventDefault(); closeCmdPalette(); }
-    else if (e.key === "ArrowDown" && cmdState.filtered.length) { e.preventDefault(); cmdState.selectedIdx = (cmdState.selectedIdx + 1) % cmdState.filtered.length; renderCmdList(); }
-    else if (e.key === "ArrowUp" && cmdState.filtered.length) { e.preventDefault(); cmdState.selectedIdx = (Math.max(0, cmdState.selectedIdx) - 1 + cmdState.filtered.length) % cmdState.filtered.length; renderCmdList(); }
-    else if (e.key === "Enter") { e.preventDefault(); executeCmd(cmdState.selectedIdx); }
   });
 
   // Terminal & Modifier Bar
@@ -2653,13 +2895,17 @@ async function init() {
   qs("nodehq-upload-btn").addEventListener("click", async (event) => {
     const button = event.currentTarget;
     button.disabled = true;
+    const feedback = beginFeedback();
     try { await handleNodeHQUpload(); }
     catch (error) {
       qs("upload-status-badge").textContent = "Failed";
       qs("upload-feedback").textContent = error.message || "Upload interrupted";
-    } finally { button.disabled = false; }
+    } finally {
+      button.disabled = false;
+      feedback.show(qs("upload-feedback").textContent);
+    }
   });
-  syncClipboardVisibility = initClipboard({ state, apiFetch, apiUrl, showDeckToast });
+  syncClipboardVisibility = initClipboard({ state, apiFetch, apiUrl, showDeckToast, beginFeedback });
   syncTransfersMode = initTransfers({ state, apiUrl, onDelivered: () => fetchFiles(state.currentPath) });
   syncTransfersMode();
   initSettingsSheet({
@@ -2683,7 +2929,9 @@ async function init() {
   });
   const tp = qs("trackpad-surface");
   let lastPt = null;
-  tp.addEventListener("pointerdown", (e) => { lastPt = { x: e.clientX, y: e.clientY }; });
+  tp.addEventListener("pointerdown", (e) => {
+    if (state.screenEnabled && !state.readOnly) lastPt = { x: e.clientX, y: e.clientY };
+  });
   tp.addEventListener("pointercancel", () => { lastPt = null; });
   tp.addEventListener("pointerleave", () => { lastPt = null; });
   tp.addEventListener("pointerup", (e) => {
@@ -2701,6 +2949,26 @@ async function init() {
   setInterval(() => {
     if (state.screenEnabled && state.screenAuto && state.activeTab === "screen") refreshScreenFrame();
   }, 3000);
+  const deck = document.querySelector(".deck-body");
+  const output = qs("term-output");
+  output.addEventListener("scroll", rememberTranscript);
+  const regions = [deck, qs("term-cwd"), output, qs("term-active-label"), qs("connection-message")];
+  const updateTabStops = () => {
+    for (const region of regions) {
+      if (getComputedStyle(region).overflowY === "auto" && region.scrollHeight > region.clientHeight) {
+        region.tabIndex = 0;
+      } else region.removeAttribute("tabindex");
+    }
+  };
+  const sizes = new ResizeObserver(() => {
+    rememberTranscript();
+    restoreTranscript();
+    updateTabStops();
+  });
+  sizes.observe(deck.querySelector("main"));
+  regions.forEach(region => sizes.observe(region));
+  // Appending a line can create overflow without resizing the transcript.
+  new MutationObserver(updateTabStops).observe(output, { childList: true });
   document.body.classList.add("dashboard-ready");
   switchTab("connections");
   if (history.state?.tab && qs("panel-" + history.state.tab)) switchTab(history.state.tab);

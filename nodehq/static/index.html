@@ -155,7 +155,7 @@
                   </div>
                   <div class="side-head-btns">
                     <button type="button" class="mini-circle-btn" id="side-refresh-btn" title="Refresh Telemetry" aria-label="Refresh">↻</button>
-                    <button type="button" class="pill-btn" id="side-open-local-ai">Open ↗</button>
+                    <button type="button" class="pill-btn" id="side-open-local-ai" aria-label="Open Local AI">Local AI</button>
                   </div>
                 </div>
 
@@ -397,10 +397,9 @@
               <h2 class="card-h2">Active Links &amp; Ping Sparklines</h2>
               <div class="stack-list" id="constellation-links-list"></div>
             </article>
-            <article class="glass-card" id="constellation-focus-card">
+            <article class="glass-card" id="constellation-focus-card" aria-live="polite">
               <h2 class="card-h2" id="focus-node-title">Select a node</h2>
               <p class="side-k" id="focus-node-sub">Tap any node in the constellation map to inspect its route and actions.</p>
-              <div class="wol-toast mono hidden" id="wol-toast"></div>
             </article>
           </div>
         </section>
@@ -486,7 +485,7 @@
               <div class="term-target mono" id="term-active-label" role="status">No session attached</div>
               <form class="term-input-form" id="term-input-form">
                 <span class="accent-text mono">$</span>
-                <input type="text" id="term-input" class="term-input mono" placeholder="Type a command (try help)" autocomplete="off" aria-label="Terminal command" />
+                <input type="text" id="term-input" class="term-input mono" placeholder="Type a command" autocomplete="off" aria-label="Terminal command" />
                 <button type="submit" class="pill-btn pill-btn-primary">Run</button>
               </form>
             </div>
@@ -612,8 +611,8 @@
                 <span id="screen-transport">—</span>
               </div>
               <div class="screen-frame-wrap">
-                <img id="screen-snapshot-img" class="screen-img" alt="NodeHQ host display" />
-                <div id="screen-unavailable" class="screen-unavailable hidden" role="status"><strong>Live Screen Sharing not connected yet</strong><span>Grant macOS Screen Recording permission to NodeHQ on this Mac, then press Refresh.</span></div>
+                <img id="screen-snapshot-img" class="screen-img hidden" alt="NodeHQ host display" />
+                <div id="screen-unavailable" class="screen-unavailable hidden" role="status"><strong>Loading screen…</strong><span></span></div>
               </div>
             </article>
 
@@ -663,7 +662,6 @@
           </article>
 
           <div class="services-grid" id="services-grid"></div>
-          <div class="wol-toast mono hidden" id="service-toast"></div>
         </section>
       </main>
     </div>
@@ -704,7 +702,7 @@
   </dialog>
 
   <!-- ⌘K Command Palette (Desktop) / Quick-Action Bottom Sheet (Mobile) -->
-  <div class="cmd-backdrop hidden" id="cmd-modal" role="dialog" aria-modal="true" aria-labelledby="cmd-dialog-title">
+  <dialog class="cmd-backdrop" id="cmd-modal" aria-labelledby="cmd-dialog-title">
     <div class="cmd-sheet" id="cmd-sheet">
       <div class="cmd-sheet-handle" aria-hidden="true"></div>
       <div class="cmd-device-head hidden" id="cmd-device-head">
@@ -719,17 +717,18 @@
       </section>
       <div class="cmd-header">
         <span id="cmd-dialog-title" class="sr-only">NodeHQ Quick Actions</span>
-        <input type="text" id="cmd-filter-input" class="cmd-input" placeholder="Search devices, views, or actions..." autocomplete="off" aria-label="Filter quick actions" />
-        <button type="button" class="cmd-close-btn" id="cmd-close-btn" aria-label="Esc to close">Esc</button>
+        <input type="text" id="cmd-filter-input" aria-controls="cmd-list" class="cmd-input" placeholder="Search quick actions" autocomplete="off" aria-label="Filter quick actions" />
+        <button type="button" class="cmd-close-btn" id="cmd-close-btn" aria-label="Close" title="Close (Esc)">Close</button>
       </div>
       <div class="cmd-list" id="cmd-list" role="group" aria-label="Quick actions"></div>
+      <span class="sr-only" role="status" id="cmd-selection"></span>
       <div class="cmd-footer mono">
         <span>↑↓ Navigate</span>
         <span>↵ Run</span>
         <span>Esc Close</span>
       </div>
     </div>
-  </div>
+  </dialog>
 
   <dialog id="activity-sheet" aria-labelledby="activity-title">
     <header>
@@ -809,7 +808,8 @@
     </div>
   </dialog>
 
-  <div class="deck-toast mono hidden" id="deck-toast" role="status" aria-live="polite"></div>
+  <div class="deck-toast mono hidden" id="deck-toast" role="status" aria-live="polite"><span id="service-toast"></span></div>
+  <div class="deck-toast mono hidden" id="wol-toast" role="status"></div>
 
   <dialog id="stop-sheet" aria-labelledby="stop-title" aria-describedby="stop-description">
     <h2 id="stop-title">Stop session ‘<bdi id="stop-name"></bdi>’?</h2>

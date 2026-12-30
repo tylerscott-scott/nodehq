@@ -122,11 +122,11 @@ def test_demo_never_polls(monkeypatch, settings, paired, mode):
         send.assert_not_called()
 
 
-class _RecoveryRequestDeadlines:
-    """Let the recovery test expire a request without racing real elapsed time."""
+class _RequestDeadlines:
+    """Expire HTTP requests on demand while retaining real authorization and poll deadlines."""
 
     def __init__(self):
-        self.current = None
+        self.requests = []
         self.expired = 0
 
     def __getattr__(self, name):
@@ -136,14 +136,21 @@ class _RecoveryRequestDeadlines:
         caller = sys._getframe(1)
         if caller.f_code is remote.HelperStats._request.__code__:
             assert delay == remote.TIMEOUT and delay > 0
-            self.current = asyncio.timeout(None)
-            return self.current
+            # After forced cancellation, queued and recovery requests use the real budget.
+            deadline = asyncio.timeout(delay if self.expired else None)
+            self.requests.append(deadline)
+            return deadline
         return asyncio.timeout(delay)
 
     def expire(self):
-        assert self.current is not None
-        self.expired += 1
-        self.current.reschedule(asyncio.get_running_loop().time())
+        self.expire_batch(self.requests[-1:])
+
+    def expire_batch(self, deadlines):
+        assert deadlines
+        now = asyncio.get_running_loop().time()
+        for deadline in deadlines:
+            deadline.reschedule(now)
+            self.expired += 1
 
 
 @pytest.mark.parametrize("failure", [
@@ -205,7 +212,7 @@ def test_preserve_previous_and_recover(client, paired, monkeypatch, failure):
 
     network(monkeypatch, send)
     # Exercise the production deadline setting without depending on runner speed.
-    deadlines = _RecoveryRequestDeadlines()
+    deadlines = _RequestDeadlines()
     monkeypatch.setattr(remote, "asyncio", deadlines)
     # Expire the poll throttle without changing asyncio's monotonic clock.
     clock = type("Clock", (), {"monotonic": lambda: 3 * len(calls), "time": time.time})
@@ -362,12 +369,14 @@ def test_lan_placeholder_never_contacts_unlisted_ip(client, paired, monkeypatch,
 
 
 @pytest.mark.anyio
-async def test_queued_helper_gets_full_timeout(monkeypatch):
-    keys = [f"box-{i}" for i in range(17)]
+@pytest.mark.parametrize("queued", [1, 2])
+async def test_queued_helper_gets_full_timeout(monkeypatch, queued):
+    keys = [f"box-{i}" for i in range(16 + queued)]
     config = _config(monkeypatch, keys)
     stats = remote.HelperStats()
     await stats.attach([{"id": key, "hostname": key} for key in keys])
-    pool = asyncio.Semaphore(16)
+    deadlines = _RequestDeadlines()
+    monkeypatch.setattr(remote, "asyncio", deadlines)
     peak = active = 0
 
     async def send(host, request):
@@ -375,20 +384,26 @@ async def test_queued_helper_gets_full_timeout(monkeypatch):
         active += 1
         peak = max(active, peak)
         try:
-            async with pool:
-                if not authorized(request, config[keys[-1]]["token"]):
-                    await asyncio.Event().wait()
+            if any(authorized(request, config[key]["token"]) for key in keys[16:]):
+                # No queued helper may start its deadline with the first batch.
+                assert deadlines.expired == 16
                 await asyncio.sleep(0.01)
                 return reply()
+            if active == 16:
+                assert len(deadlines.requests) == 16
+                deadlines.expire_batch(deadlines.requests)
+            await asyncio.Event().wait()
         finally:
             active -= 1
 
     network(monkeypatch, send)
-    monkeypatch.setattr(remote, "TIMEOUT", 0.1)
     samples = await stats.poll()
-    assert samples[keys[-1]]["state"] == "live"
     assert peak == 16
-    assert all(samples[key]["state"] == "offline" for key in keys[:-1])
+    assert len(deadlines.requests) == len(keys)
+    assert all(deadline.expired() for deadline in deadlines.requests[:16])
+    assert all(deadline.when() is not None and not deadline.expired() for deadline in deadlines.requests[16:])
+    assert all(samples[key]["state"] == "live" for key in keys[16:])
+    assert all(samples[key]["state"] == "offline" for key in keys[:16])
 
 
 def test_reflected_auth_never_logged(client, paired, caplog):

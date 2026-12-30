@@ -107,12 +107,23 @@ export function latencyBand(ms) {
 }
 
 // Use rows on narrow or busy maps so even full MACs have their own space.
-export function layoutConstellation(nodes, mobile) {
-  const width = mobile ? 340 : 920;
+export function layoutConstellation(nodes, mobile, paired = false, availableWidth = 920) {
+  // Keep SVG text close to its CSS size on tablets, with space for two columns.
+  const width = mobile ? 340 : Math.max(660, Math.min(920, availableWidth || 920));
   const hub = nodes.find(n => n.is_hub) || nodes[0];
   if (!hub) return { placed: [], width, height: 540 };
   const others = nodes.filter(n => n !== hub);
   const count = others.length;
+  if (paired) {
+    // Give long names a full column and leave the hub clear of the first row.
+    const columns = mobile ? 1 : 2;
+    const placed = [{ ...hub, x: width / 2, y: 48, r: 32, hub: true }];
+    others.forEach((node, i) => placed.push({
+      ...node, x: (i % columns + 0.5) * width / columns,
+      y: 178 + Math.floor(i / columns) * 122, r: 26, hub: false,
+    }));
+    return { placed, width, height: 132 + Math.ceil(count / columns) * 122 };
+  }
   const columns = mobile ? 2 : 4;
   const rows = Math.ceil(count / columns);
   const grid = mobile || count > 8;
@@ -139,7 +150,7 @@ export function layoutConstellation(nodes, mobile) {
       y = compact ? 66 + row * 110 + (above ? 0 : 120) : above ? edge + row * spacing : height - edge - (rows - row - 1) * spacing;
     } else {
       const angle = -Math.PI / 2 + (2 * Math.PI * i) / count + (count > 1 ? Math.PI / count : 0);
-      x = cx + 345 * Math.cos(angle);
+      x = cx + width * 0.375 * Math.cos(angle);
       y = cy + 192 * Math.sin(angle);
     }
     placed.push({ ...node, x: Math.round(x), y: Math.round(y), r: mobile ? 25 : 27,
@@ -385,7 +396,7 @@ export function routeLink(a, b, placed, bounds, pad = 6) {
   };
 }
 
-export function drawMapLabels(svg, nodeMap, mode, width) {
+export function drawMapLabels(svg, nodeMap, mode, width, paired = false) {
   const nowMs = Date.now();
   const light = !document.body || document.body.classList.contains("theme-glacier");
   const labels = [];
@@ -404,10 +415,6 @@ export function drawMapLabels(svg, nodeMap, mode, width) {
     const sub = value || node.sub == null ? "" : String(node.sub);
     const description = [name, sub, value].filter(Boolean).join(" ");
     group.setAttribute("aria-label", description);
-    const title = document.createElementNS(svgNS, "title");
-    title.textContent = description;
-    title.setAttribute("aria-hidden", "true");
-    group.prepend(title);
     const entries = [{ text: makeText(group, "const-node-title", name), kind: "name" }];
     if (value || sub) group.append(document.createTextNode(" "));
     if (sub) entries.push({ text: makeText(group, "const-node-sub", sub), kind: "sub" });
@@ -425,11 +432,28 @@ export function drawMapLabels(svg, nodeMap, mode, width) {
       }
     }
   }
-  return labels.map(({ node, group, entries }) => {
-    const maxWidth = width <= 340 ? 160 : 184;
-    const natural = entries.map(e => Math.ceil(e.size) + (e.kind === "value" ? 16 : 8));
-    const w = Math.min(maxWidth, Math.max(...natural));
-    const x = Math.max(5, Math.min(node.x - w / 2, width - w - 5));
+  // A phone row can lend space to its longer name. Keep each caption
+  // close to its disc and use the row fallback when both need that space.
+  // With one peer on either side the three names can share the full width.
+  const radialWidth = labels.length === 3 ? Math.floor((width - 20) / 3) : 208;
+  const maxWidth = paired ? (width <= 340 ? 324 : width / 2 - 20) : (width <= 340 ? 230 : radialWidth);
+  for (const label of labels) {
+    const natural = label.entries.map(e => Math.ceil(e.size) + (e.kind === "value" ? 16 : 8));
+    label.w = Math.min(maxWidth, Math.max(...natural));
+    label.x = Math.max(5, Math.min(label.node.x - label.w / 2, width - label.w - 5));
+    label.crowded = Math.max(...natural) > maxWidth;
+  }
+  if (!paired && width <= 340) {
+    for (let i = 1; i < labels.length; i++) {
+      const left = labels[i - 1], right = labels[i];
+      if (left.node.y !== right.node.y || left.x + left.w <= right.x) continue;
+      const boundary = Math.min(width - 5 - right.w, Math.max(5 + left.w, width / 2));
+      left.x = Math.min(left.x, boundary - left.w);
+      right.x = Math.max(right.x, boundary);
+      if (left.x < 5 || left.node.x - left.x - left.w / 2 > 50) left.crowded = true;
+    }
+  }
+  return labels.map(({ node, group, entries, x, w, crowded }) => {
     const center = x + w / 2;
     const hasSub = entries.some(e => e.kind === "sub");
     const hasValue = entries.some(e => e.kind === "value");
@@ -461,22 +485,10 @@ export function drawMapLabels(svg, nodeMap, mode, width) {
       }
       const available = maxWidth - (e.kind === "value" ? 12 : 8);
       if (e.size > available) {
-        if (e.kind !== "value") {
-          const chars = [...e.text.textContent];
-          let count = Math.max(1, Math.floor(chars.length * available / e.size) - 1);
-          e.text.textContent = chars.slice(0, count).join("") + "…";
-          let measured = e.text.getComputedTextLength();
-          while (measured > available && count > 1) {
-            count--;
-            e.text.textContent = chars.slice(0, count).join("") + "…";
-            measured = e.text.getComputedTextLength();
-          }
-        } else {
-          e.text.setAttribute("textLength", available);
-          e.text.setAttribute("lengthAdjust", "spacingAndGlyphs");
-        }
+        e.text.setAttribute("textLength", available);
+        e.text.setAttribute("lengthAdjust", "spacingAndGlyphs");
       }
     }
-    return { kind: "rect", x, y: top, w, h: titleY + bottomOffset - top };
+    return { kind: "rect", x, y: top, w, h: titleY + bottomOffset - top, crowded };
   });
 }

@@ -65,7 +65,7 @@ LAN = {
     "lan_devices": [
         {
             "id": "gaming-pc",
-            "name": "Gaming PC",
+            "name": "Alienware PC",
             "hostname": "gaming-pc",
             "match": ["gaming"],
             "subtitle": "Gaming Tower · Home LAN",
@@ -95,7 +95,7 @@ def test_configured_lan_device_shows_not_joined_then_auto_links(tmp_path, monkey
         "Peer": {"p1": {"ID": "p1", "HostName": "windows-pc", "TailscaleIPs": ["100.64.0.12"], "OS": "windows", "Online": True}},
     }
     parsed = parse_tailscale_status(sample_without)
-    lan = next(d for d in parsed["devices"] if d["name"] == "Gaming PC")
+    lan = next(d for d in parsed["devices"] if d["name"] == "Alienware PC")
     assert lan["status"] == "not_joined"
     assert lan["status_label"] == "Not joined"
     assert lan["image"].endswith("gaming-pc.png")
@@ -107,7 +107,7 @@ def test_configured_lan_device_shows_not_joined_then_auto_links(tmp_path, monkey
         "Peer": {"p2": {"ID": "p2", "HostName": "gaming-pc", "TailscaleIPs": ["100.64.0.33"], "OS": "windows", "Online": True}},
     }
     linked = parse_tailscale_status(sample_with)
-    matches = [d for d in linked["devices"] if d["name"] == "Gaming PC"]
+    matches = [d for d in linked["devices"] if d["name"] == "Alienware PC"]
     assert len(matches) == 1
     assert matches[0]["status"] == "online"
     assert matches[0]["ip"] == "100.64.0.33"

@@ -122,6 +122,8 @@ function dashboard(t, hash = "") {
     if (!elements.has(id)) elements.set(id, {
       parentElement: {}, replaceChildren() {}, setAttribute() {}, classList: {add() {}, remove() {}},
       querySelectorAll: () => [], contains: () => false, focus() { document.activeElement = this; },
+      showModal() { this.open = true; },
+      close() { this.open = false; },
     });
     return elements.get(id);
   };
@@ -969,7 +971,7 @@ test("a denied poll cancels a pending inventory and clears its menu", async func
   inventory.resolve(Response.json(fleet));
   await pending;
   assert.equal(cards.length, 0);
-  assert.equal(cmdState.open, false);
+  assert.equal(document.getElementById("cmd-modal").open, false);
   assert.equal(timers.size, 0);
 });
 
@@ -1023,7 +1025,7 @@ test("open Options follow the inventory and close on retention", async function 
   assert.match(header.innerHTML, /Offline/);
   assert.doesNotMatch(list.innerHTML, /Wake|Copy SSH/);
   await show({devices: [], tailnet: "unavailable", retained_helpers: {peer: peer.helper}});
-  assert.equal(cmdState.open, false);
+  assert.equal(document.getElementById("cmd-modal").open, false);
   assert.equal(cmdState.filtered.length, 0);
 });
 
@@ -1115,7 +1117,7 @@ test("refresh keeps the selected Options action when Wake appears", async functi
   assert.equal(cmdState.selectedIdx, 0);
   assert.equal(cmdState.filtered[0].title, "View on Tailnet Constellation");
   await show({devices: [{...peer, wol_eligible: true}]});
-  assert.equal(cmdState.open, true);
+  assert.equal(document.getElementById("cmd-modal").open, true);
   assert.match(cmdState.filtered[0].title, /Wake/);
   assert.equal(cmdState.filtered[cmdState.selectedIdx].title, "View on Tailnet Constellation");
   await show({devices: [{...peer, wol_eligible: true, name: "Build"}]});

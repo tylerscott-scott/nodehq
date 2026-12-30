@@ -319,14 +319,19 @@ def test_diagnostic_byte_limit_stops_and_reaps_writer(monkeypatch):
     assert 0 < child.wait.call_args.kwargs["timeout"] <= 0.2
 
 
-def test_diagnostic_stalled_pipe_uses_same_deadline(monkeypatch):
+@pytest.mark.parametrize("delay_eof", [False, True])
+def test_diagnostic_stalled_pipe_uses_same_deadline(monkeypatch, delay_eof):
     monkeypatch.setattr(commands, "os", SimpleNamespace(name="posix", path=commands.os.path))
     monkeypatch.setattr(commands.shutil, "which", Mock(return_value="/usr/bin/sysctl"))
     stopped = threading.Event()
+    eof = threading.Event()
+    slot = commands._reader_slots["chip"]
 
     class StalledPipe(BytesIO):
         def read(self, size=-1):
             stopped.wait(2)
+            if delay_eof:
+                eof.wait(3)
             return b""
 
     child = Mock(stdout=StalledPipe(), returncode=None)
@@ -337,8 +342,17 @@ def test_diagnostic_stalled_pipe_uses_same_deadline(monkeypatch):
         child.kill.assert_called_once()
         child.wait.assert_called_once()
         assert 0 <= child.wait.call_args.kwargs["timeout"] <= 0.1
+        if delay_eof:
+            assert slot.locked()
+            assert not child.stdout.closed
     finally:
+        # A bounded join may return before the reader finishes, even after kill.
+        # Finish that reader before another test tries the same diagnostic.
         stopped.set()
+        eof.set()
+        assert slot.acquire(timeout=2)
+        slot.release()
+    assert child.stdout.closed
 
 
 def test_inherited_stdout_blocks_replacement_until_eof(monkeypatch):
@@ -353,6 +367,7 @@ def test_inherited_stdout_blocks_replacement_until_eof(monkeypatch):
     monkeypatch.setattr(subprocess, "Popen", launch)
     try:
         assert commands.diagnostic("chip", timeout=0.2) == ""
+        launch.assert_called_once()
         child.kill.assert_called_once()
         child.wait.assert_called_once()
         for _ in range(5):

@@ -2,6 +2,7 @@
 
 | Where to look | What changed | Source |
 | --- | --- | --- |
+| Phones and tablets | Use Quick Actions by touch or keyboard, keep Terminal input above the navigation bar and reach QR and clipboard controls in landscape. | #19 |
 | Connections | See expiring keys and when an offline device was last seen. | #20 |
 | Home and Terminal | Check stalled jobs. Stop a listed tmux session after confirming its identity. | #21 |
 | Activity & Alerts | Review events and acknowledge alerts. Browser, ntfy and webhook delivery are opt-in. | #22 |
@@ -18,8 +19,8 @@
 - Device Options keeps the last fresh update count when discovery is inconclusive. The updates endpoint returns HTTP 503 with a five-second retry hint. Pending host reads leave the existing sparkline in place until it expires.
 - Activity accepts dotted device IDs and ignores empty timeline filters. Demo requests for terminal keys and transfers return HTTP 403 before body validation.
 - Online indicators are green, offline indicators are gray, and idle or stalled indicators are amber. The network graph has space around its Rx and Tx values.
-- The six-device phone map fits above navigation. Direct and Relay labels avoid device text, including the iPad route below Mac Studio. This preserves the collision fix from #33.
-- Demo Terminal retains the read-only notice from #34 and opens no terminal WebSocket. The sample gaming system is **Alienware PC**.
+- The six-device phone map fits above navigation and retains the label spacing fix from #33. Direct and Relay labels avoid device text, including the iPad route below Mac Studio. Long names can switch the map to rows. The live link list keeps each latency reading visible, and the selected device keeps keyboard focus across redraws.
+- The read-only demo keeps the Terminal notice from #34 and opens no terminal WebSocket. Screen snapshots still refresh. The demo marks pointer input, uploads and throughput tests as unavailable. The sample gaming system is **Alienware PC**.
 - Interrupted discovery hides history until ownership can be confirmed. A replacement device starts a new series. Reusing a cached hardware sample no longer resets its age.
 - Stopping a session adds a fixed message to the timeline without including the session name. Access denial clears activity and pending notifications.
 
@@ -29,4 +30,4 @@ Install the new package using the [README](../README.md). Docker users should fo
 
 The release excludes the device allowlist and access-control changes in #26. No alert receiver is enabled by an upgrade.
 
-[Browse the desktop and phone walkthrough](media/pr-proof/v1.3-rc/README.md)
+[Browse the desktop, tablet and phone walkthrough](media/pr-proof/v1.3-rc/README.md)

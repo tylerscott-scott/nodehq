@@ -6,7 +6,7 @@ A self-hosted Tailscale fleet dashboard, Local AI telemetry monitor, and Add-to-
 
 <img src="docs/media/nodehq-hero-v1.3.0.png" width="1440" alt="NodeHQ Connections with device activity, key expiry and update counts">
 
-**[What’s new in 1.3.0](docs/RELEASE_NOTES_1.3.0.md)** · [Desktop and phone screenshots](docs/media/pr-proof/v1.3-rc/README.md)
+**[What’s new in 1.3.0](docs/RELEASE_NOTES_1.3.0.md)** · [Desktop, tablet and phone screenshots](docs/media/pr-proof/v1.3-rc/README.md)
 
 In **Connections**, green means online, gray means offline or not joined, and amber marks idle or stalled activity. Blue highlights controls, charts and update counts. Open **Live** to inspect hardware and history, **Map** to see routes and addresses, or the bell to review activity. External alert delivery is off by default.
 

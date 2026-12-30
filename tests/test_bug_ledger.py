@@ -991,12 +991,13 @@ def actions_during_poll() -> str:
     const handlers = app.slice(app.indexOf("async function fetchLocalAI("),
                                app.indexOf("\n}", app.indexOf("async function runSpeedTest(")) + 2);
     for (const action of ["handleModelSwitch", "runSpeedTest"]) for (const oldFirst of [true, false]) {
-      const requests = [], rendered = [];
+      const requests = [], rendered = [], feedback = [];
       const context = {
         localHardware: () => true, startStatsRequest: () => ({}),
         requestHardware: async load => (await load()).json(),
-        state: {demo: true}, apiUrl: p => p, qs: () => null, formatMetric: String,
+        state: {demo: true}, apiUrl: p => p, qs: (() => { const button = {disabled: false, dataset: {}}; return id => id === "run-speedtest-btn" ? button : null; })(), formatMetric: String,
         renderLocalAI: data => rendered.push(data.models.active_model_id),
+        beginFeedback: () => ({current: () => true, show: message => feedback.push(message)}),
         apiFetch: async path => {
           if (path.endsWith("/switch")) return {ok: true, json: async () => null};
           if (path.endsWith("/speedtest")) return {ok: true, json: async () => ({ok: true})};
@@ -1016,14 +1017,17 @@ def actions_during_poll() -> str:
       await finish(1, "new");
       if (!oldFirst) await finish(0, "old");
       await old;
-      console.log(action, requests.length, rendered.join(","));
+      console.log(action, requests.length, rendered.join(","), feedback.join(","));
     }
     """
     return subprocess.check_output(["node", "--input-type=module", "-e", script], cwd=ROOT, text=True, timeout=10)
 
 
 def test_switch_refresh_supersedes_pending_poll(actions_during_poll: str) -> None:
-    assert actions_during_poll.splitlines() == ["handleModelSwitch 2 new"] * 2 + ["runSpeedTest 2 new"] * 2
+    lines = [line.split(" ", 3) for line in actions_during_poll.splitlines()]
+    assert [" ".join(line[:3]) for line in lines] == ["handleModelSwitch 2 new"] * 2 + ["runSpeedTest 2 new"] * 2
+    assert [line[3] for line in lines[:2]] == ["Model switched"] * 2
+    assert all(line[3].startswith("Avg ") for line in lines[2:])
 
 
 def test_rejects_repeated_reference_in_row(example_ledger_root: Path) -> None:

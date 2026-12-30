@@ -91,7 +91,7 @@ export function renderMap(input) {
   const state = { mapOverlay: input.mode };
   const deps = {
     state, qs: id => document.getElementById(id), escapeHtml, safeUrl: v => v || "",
-    clearWolToast() {}, statusLabel: v => v,
+    clearFeedback() {}, renderNodeSelection() {}, statusLabel: v => v,
   };
   for (const key of ["layoutConstellation", "routeLink", "drawMapLabels", "freshLatencyMs"]) deps[key] = overlays[key];
   const renderer = new Function(...Object.keys(deps),

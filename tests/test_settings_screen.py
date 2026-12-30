@@ -117,6 +117,7 @@ def test_get_settings_devices_live_happy_path_and_no_secret_leaks(client: TestCl
 
     icon_keys = {item["key"] for item in body["available_icons"]}
     assert icon_keys == allowed_icon_keys()
+    assert [item["label"] for item in body["available_icons"] if item["key"] == "gaming"] == ["Alienware PC"]
     assert {"mac", "windows", "gaming", "linux", "iphone", "ipad", "ai", "shared"} <= icon_keys
     assert all(item["url"].startswith("/static/devices/") for item in body["available_icons"])
 
@@ -1238,7 +1239,7 @@ def constellation_and_topology_checks():
 
     // 2. fetchTopology cancels superseded requests and ignores stale responses/errors.
     const topoStart = src.indexOf("let topologyReqSeq = 0;");
-    const topoEnd = src.indexOf("let wolToastTimer = null;");
+    const topoEnd = src.indexOf("async function triggerWoL(", topoStart);
     if (topoStart < 0 || topoEnd <= topoStart) {
       throw new Error("Could not locate fetchTopology in app.js");
     }

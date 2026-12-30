@@ -27,7 +27,7 @@ _WRITE_LOCK = threading.Lock()
 ICON_LABELS: dict[str, str] = {
     "mac": "Mac Studio",
     "windows": "Windows PC",
-    "gaming": "Gaming PC",
+    "gaming": "Alienware PC",
     "linux": "Mini PC / Linux",
     "iphone": "iPhone",
     "ipad": "iPad",

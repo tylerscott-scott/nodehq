@@ -151,8 +151,10 @@
 #activity-list time { font-variant-numeric: tabular-nums; }
 #activity-list button { padding-inline: 6px; scroll-margin-block: 8px; }
 #activity-list button[aria-disabled="true"] { color: var(--secondary); cursor: progress; }
-@media (max-width: 640px) {
+@media (max-width: 768px), (max-width: 960px) and (max-height: 500px) {
   #activity-open { min-height: 44px; padding: 0 8px; }
+}
+@media (max-width: 640px) {
   #activity-open span:first-of-type { display: none; }
   #activity-sheet {
     width: 100%;

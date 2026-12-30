@@ -93,7 +93,7 @@ def test_keyboard_access_to_scroll_regions():
     for selector in ('class="deck-body"', 'id="settings-body"'):
         assert re.search(r'<div [^>]*' + selector + r'[^>]*tabindex="0"', page)
     assert 'id="cmd-list" role="group"' in page
-    assert 'id="cmd-close-btn" aria-label="Esc to close"' in page
+    assert 'id="cmd-close-btn" aria-label="Close" title="Close (Esc)"' in page
 
 
 def test_readme_targets():
