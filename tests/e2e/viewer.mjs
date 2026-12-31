@@ -118,6 +118,16 @@ export async function verifyViewer(browser, url, screenshot, checkWidth) {
       viewport: { width, height: mobile ? 844 : 900 }, hasTouch: mobile, isMobile: mobile,
       extraHTTPHeaders: { "Tailscale-User-Login": "operator@example.test" },
     });
+    await admin.goto(url);
+    await admin.waitForSelector('#demo-toggle[aria-pressed="false"]');
+    const adminCdp = await admin.context().newCDPSession(admin);
+    for (const [name, value] of [["prefers-reduced-transparency", "reduce"], ["prefers-contrast", "more"]]) {
+      await adminCdp.send("Emulation.setEmulatedMedia", { features: [{name, value}] });
+      const background = await admin.locator("#demo-toggle").evaluate(el => getComputedStyle(el).backgroundColor);
+      assert.match(background, /^rgb\(/, name);
+    }
+    await adminCdp.send("Emulation.setEmulatedMedia", { features: [] });
+    await adminCdp.detach();
     await admin.goto(url + "/?demo=1");
     await admin.waitForFunction(() => document.querySelector("#side-saved-usd").textContent.startsWith("$"));
     if (!mobile) assert.ok(await admin.isVisible("#side-local-ai-savings"));
