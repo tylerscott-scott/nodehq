@@ -6,6 +6,7 @@ import { liveDeviceSlug, showDeviceQR } from "./qr.js";
 import { initSettingsSheet } from "./settings-sheet.js";
 import { initTransfers } from "./transfers.js";
 import { Sha256 } from "./sha256.js";
+import { initViewer, viewerActions, viewerCanOpen } from "./viewer.js";
 import { helperStats, pauseHelpers, readFleetResponse, startStatsRequest, watchHelpers } from "./helper-stats.js";
 import { showUpdateBadges, showUpdates } from "./updates-panel.js";
 import { requestHardware } from "./stats-request.js";
@@ -16,6 +17,7 @@ const state = {
   activeTab: "connections",
   serverDemo: false,
   readOnly: false,
+  viewer: false,
   demo: null,
   themes: ["theme-glacier", "theme-slate", "theme-dusk"],
   themeIdx: 0,
@@ -157,8 +159,9 @@ function syncDemoUI() {
   const active = lastFleet?.tailnet && lastFleet.tailnet !== "unavailable" &&
     lastFleet.devices?.some(device => device.is_self && device.status === "online");
   const dot = disconnected ? "dot-gray" : state.demo ? "dot-info" : active ? "dot-green" : "dot-gray";
-  const label = disconnected ? "Disconnected" : state.readOnly ? "Read-only demo" : state.demo ? "Demo" : "Live";
-  const detail = disconnected ? "Disconnected" : state.readOnly ? "Public read-only sample fleet" : state.demo ? "Simulated tailnet" :
+  const hosted = state.readOnly && !state.viewer;
+  const label = disconnected ? "Disconnected" : hosted ? "Read-only demo" : state.demo ? "Demo" : "Live";
+  const detail = disconnected ? "Disconnected" : hosted ? "Public read-only sample fleet" : state.demo ? "Simulated tailnet" :
     active ? "Tailscale active" : "Tailscale unavailable";
   btn.disabled = state.demo === null || state.serverDemo;
   btn.title = btn.disabled ? detail : detail + " · Switch Demo / Live";
@@ -221,6 +224,7 @@ let syncClipboardVisibility;
 let syncTransfersMode;
 
 function switchTab(tabName) {
+  if (state.viewer && !viewerCanOpen(tabName)) return;
   if (tabName === "local-ai" && state.localAIHidden) tabName = "connections";
   // Leaving cancels an unresolved link. A subsequent hashchange requests a new one.
   if (state.activeTab === "connections" && tabName !== "connections") handledDeviceHash = location.hash;
@@ -303,6 +307,7 @@ function metricBits(d) {
 }
 
 function qrButton(d) {
+  if (state.viewer) return "";
   return `<button type="button" class="hw-qr" aria-haspopup="dialog" aria-label="Show QR code for ${escapeHtml(d.name)}">
     <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round">
       <path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h3v3h-3zM21 13v4m-7 4h3m3-2v2h2"/>
@@ -311,6 +316,7 @@ function qrButton(d) {
 }
 
 function starButton(d, starred) {
+  if (state.viewer) return "";
   return '<button type="button" class="hw-star' + (starred ? " on" : "") + '" data-star="' + escapeHtml(d.id) + '" aria-pressed="' + (starred ? "true" : "false") + '" aria-label="' + (starred ? "Unstar " : "Star ") + escapeHtml(d.name) + '">' + (starred ? "★" : "☆") + "</button>";
 }
 
@@ -318,7 +324,7 @@ function actionButtons(d, live = false) {
   const id = escapeHtml(d.id);
   const tabs = deviceTabs(d);
   let html = '<div class="hw-acts">';
-  if (live && d.history_available !== false && (d.is_self || d.helper)) {
+  if (!state.viewer && live && d.history_available !== false && (d.is_self || d.helper)) {
     html += '<button type="button" data-history aria-haspopup="dialog" aria-label="History for ' + escapeHtml(d.name) + '">History</button>';
   }
   if (tabs.includes("terminal")) html += '<button type="button" class="hw-act" data-jump="terminal">Host Terminal</button>';
@@ -467,7 +473,7 @@ function focusDeviceFromHash() {
   document.querySelectorAll(".device-deeplink").forEach((el) => el.classList.remove("device-deeplink"));
   card.classList.add("device-deeplink");
   if (!card.hasAttribute("tabindex")) card.setAttribute("tabindex", "-1");
-  card.scrollIntoView({ block: "center", behavior: "smooth" });
+  card.scrollIntoView({ block: "center", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
   card.focus({ preventScroll: true });
   handledDeviceHash = location.hash;
 }
@@ -571,9 +577,9 @@ function renderFleet(data, started) {
   }
   const restoreFocus = fleetFocus(grid);
   grid.innerHTML = html;
-  showUpdateBadges(grid, devices);
-  watchHost(qs("live-hardware"), data, view === "live", started);
-  watchHelpers(grid, data, recoverFleet, started, denyFleetAccess);
+  if (!state.viewer) showUpdateBadges(grid, devices);
+  watchHost(qs("live-hardware"), data, !state.viewer && view === "live", started);
+  watchHelpers(grid, data, recoverFleet, started, denyFleetAccess, { pollHost: !state.viewer });
   restoreFocus?.();
   refreshOpenMenu();
   grid.querySelectorAll("[data-copy-ssh]").forEach((btn) => {
@@ -1002,7 +1008,8 @@ function renderLocalAI(data) {
         '<div class="list-row"><div class="card-head-row"><strong class="mono">Slot ' + escapeHtml(s.id) +
         '</strong><span class="glass-badge ' + (s.state === "generating" ? "badge-active" : s.state === "idle" ? "badge-idle" : "") + '">' + escapeHtml(s.state) + "</span></div>" +
         '<div class="side-k">' + escapeHtml(s.task) + " · " + formatMetric(s.gen_tps, 1, " tok/s") + "</div>" +
-        '<div class="thin-bar"><div class="thin-bar-fill" style="width:' + pct.toFixed(1) + '%"></div></div></div>'
+        (state.viewer ? "" : '<div class="thin-bar"><div class="thin-bar-fill" style="width:' + pct.toFixed(1) + '%"></div></div>') +
+        "</div>"
       );
     })
     .join("");
@@ -2290,7 +2297,7 @@ function deviceAddress(d) {
 }
 
 function canCopySSH(d) {
-  return d && deviceKind(d) === "compute" &&
+  return !state.viewer && d && deviceKind(d) === "compute" &&
     ((state.demo && Boolean(d.hostname)) || /^(?:[0-9.]+|[0-9a-f:]+)$/i.test(d.tailscale_ip || d.ip || ""));
 }
 
@@ -2388,6 +2395,7 @@ function deviceKind(d) {
 }
 
 function deviceTabs(d) {
+  if (state.viewer) return [];
   const kind = deviceKind(d);
   if (kind === "host") return state.localAIHidden ? ["terminal", "screen", "services"] : ["local-ai", "terminal", "screen", "services"];
   return kind === "lan" ? [] : ["files"];
@@ -2414,6 +2422,12 @@ function getDeviceActions(d) {
     category: "Map",
     run: () => focusConstellationNode(d.id),
   });
+  if (state.viewer) {
+    if (d.is_self) {
+      items.push(...viewerActions(switchTab, state.localAIHidden, ["local-ai", "services"]));
+    }
+    return items;
+  }
   if (canCopySSH(d) && !matchMedia("(max-width: 640px)").matches) items.push({ id: "copy-ssh", title: "Copy SSH", sub: "Copy a command for this peer", category: "Copy", run: () => copySSH(d) });
   deviceTabs(d).forEach((tab) => {
     const info = DEVICE_TAB_INFO[tab];
@@ -2439,7 +2453,7 @@ function getDeviceActions(d) {
 }
 
 function setDeviceMenuHeader(d) {
-  showUpdates(d, apiUrl, commandVisible);
+  if (!state.viewer) showUpdates(d, apiUrl, commandVisible);
   const head = qs("cmd-device-head");
   const title = qs("cmd-dialog-title");
   if (!head) return;
@@ -2512,6 +2526,7 @@ function refreshOpenMenu() {
 }
 
 function getQuickActions() {
+  if (state.viewer) return viewerActions(switchTab, state.localAIHidden);
   const actions = [
     { title: "Jump to Screen & Trackpad", sub: "Live display & touch pointer bridge", category: "View", run: () => switchTab("screen") },
     ...(state.readOnly ? [] : [{ title: "Run Local AI Throughput Test", sub: "Benchmark active model tok/s & draft accept", category: "Local AI", run: () => { switchTab("local-ai"); runSpeedTest(); } }]),
@@ -2661,15 +2676,19 @@ async function setDemoMode(demo) {
 async function init() {
   qs("connection-retry").addEventListener("click", () => location.reload());
   try {
-    const meta = await apiFetch("/api/meta");
+    const preview = demoRequested(new URLSearchParams(location.search));
+    const meta = await apiFetch(preview ? "/api/meta?demo=1" : "/api/meta");
     if (!meta.ok) throw new Error("Metadata unavailable");
     const config = await meta.json();
     if (typeof config.demo_mode !== "boolean") throw new Error("Invalid mode");
     state.serverDemo = config.demo_mode;
-    state.readOnly = config.read_only === true;
-    state.demo = state.serverDemo || demoRequested(new URLSearchParams(location.search));
-    document.body.classList.toggle("read-only-demo", state.readOnly);
-    if (state.readOnly) {
+    state.viewer = config.role === "viewer";
+    state.readOnly = state.viewer || config.read_only === true;
+    state.demo = state.serverDemo || preview;
+    if (state.viewer) {
+      initViewer();
+    } else if (state.readOnly) {
+      document.body.classList.add("read-only-demo");
       speedTestStatus("Read-only", "badge-info");
       qs("speedtest-headline").textContent = "Throughput test";
       qs("speedtest-meta").textContent = "Throughput tests are off in the read-only demo.";
@@ -2688,8 +2707,8 @@ async function init() {
         if (el) el.disabled = true;
       });
     }
-    setScreenEnabled(state.demo || config.screen_control_enabled === true);
-    state.liveTmux = !state.demo && config.terminal_mode === "tmux";
+    setScreenEnabled(!state.viewer && (state.demo || config.screen_control_enabled === true));
+    state.liveTmux = !state.viewer && !state.demo && config.terminal_mode === "tmux";
     if (state.liveTmux) detachSession();
     else state.requestedSession = { name: state.demo ? "local-ai" : "host" };
     document.querySelectorAll("[data-blender]").forEach(el => {
@@ -2705,7 +2724,7 @@ async function init() {
     return;
   }
   syncDemoUI();
-  initActivity({ apiUrl, demo: state.demo, fleetDevices });
+  if (!state.viewer) initActivity({ apiUrl, demo: state.demo, fleetDevices });
   updateClocks();
   setInterval(updateClocks, 15000);
   setInterval(pollLiveFleet, 30000);
@@ -2716,9 +2735,6 @@ async function init() {
   qs("demo-toggle").addEventListener("click", () => setDemoMode(!state.demo));
   qs("switch-to-demo-btn").addEventListener("click", () => setDemoMode(true));
 
-  qs("theme-cycle-btn").addEventListener("click", cycleTheme);
-  qs("mob-theme-btn").addEventListener("click", cycleTheme);
-  qs("quick-upload-btn").addEventListener("click", () => switchTab("files"));
   qs("side-open-local-ai").addEventListener("click", () => switchTab("local-ai"));
   qs("side-refresh-btn").addEventListener("click", () => { fetchFleet(); fetchLocalAI(); fetchServices(); jobControls.refresh(); });
   document.querySelectorAll(".view-switch-btn").forEach((btn) => {
@@ -2742,26 +2758,10 @@ async function init() {
   });
   qs("side-constellation-card").addEventListener("click", () => switchTab("constellation"));
 
-  qs("side-model-select").addEventListener("change", (e) => handleModelSwitch(e.target.value));
-  qs("local-ai-model-select").addEventListener("change", (e) => handleModelSwitch(e.target.value));
-  qs("side-speedtest-btn").addEventListener("click", runSpeedTest);
-  qs("run-speedtest-btn").addEventListener("click", runSpeedTest);
-  qs("wol-device-btn").addEventListener("click", () => { const id = qs("wol-device-btn").dataset.wolId; if (id) triggerWoL(id); });
-
   // Command palette / Mobile Action Sheet bindings
   qs("cmd-open-btn").addEventListener("click", openCmdPalette);
   const mobBottomSearch = qs("mob-bottom-search-btn");
   if (mobBottomSearch) mobBottomSearch.addEventListener("click", openCmdPalette);
-  const mobScreenRefresh = qs("mob-screen-refresh-btn");
-  if (mobScreenRefresh) mobScreenRefresh.addEventListener("click", refreshScreenFrame);
-  const mobScreenKeys = qs("mob-screen-keyboard-btn");
-  if (mobScreenKeys) mobScreenKeys.addEventListener("click", () => {
-    switchTab("terminal");
-    if (!isDemoTerminalDisabled()) {
-      const t = qs("term-input");
-      if (t) t.focus();
-    }
-  });
   qs("cmd-modal").addEventListener("keydown", handleCmdKey);
   qs("cmd-modal").addEventListener("cancel", () => {
     cmdState.filtered = [];
@@ -2769,6 +2769,8 @@ async function init() {
     qs("cmd-list").innerHTML = "";
     setDeviceMenuHeader(null);
   });
+  closeCmdPalette();
+  window.addEventListener("pageshow", () => { if (!qs("cmd-modal").open) closeCmdPalette(); });
   let constResizeTimer = null;
   window.addEventListener("resize", () => {
     clearTimeout(constResizeTimer);
@@ -2789,6 +2791,64 @@ async function init() {
       e.preventDefault();
       qs("cmd-modal").open && !cmdState.deviceId ? closeCmdPalette() : openCmdPalette();
       return;
+    }
+  });
+
+  if (!state.viewer) bindHostControls();
+  const deck = document.querySelector(".deck-body");
+  const output = qs("term-output");
+  if (!state.viewer) output.addEventListener("scroll", rememberTranscript);
+  const regions = [deck, qs("term-cwd"), output, qs("term-active-label"), qs("connection-message")];
+  const updateTabStops = () => {
+    for (const region of regions) {
+      if (getComputedStyle(region).overflowY === "auto" && region.scrollHeight > region.clientHeight) {
+        region.tabIndex = 0;
+      } else region.removeAttribute("tabindex");
+    }
+  };
+  const sizes = new ResizeObserver(() => {
+    if (!state.viewer) {
+      rememberTranscript();
+      restoreTranscript();
+    }
+    updateTabStops();
+  });
+  sizes.observe(deck.querySelector("main"));
+  regions.forEach(region => sizes.observe(region));
+  // Appending a line can create overflow without resizing the transcript.
+  if (!state.viewer) new MutationObserver(updateTabStops).observe(output, { childList: true });
+  document.body.classList.add("dashboard-ready");
+  switchTab("connections");
+  if (history.state?.tab && qs("panel-" + history.state.tab)) switchTab(history.state.tab);
+  setInterval(() => {
+    if (document.hidden) return;
+    if (["connections", "terminal"].includes(state.activeTab)) jobControls.refresh();
+    if (["connections", "services"].includes(state.activeTab) && !qs("job-blender").hidden &&
+        !qs("services-grid").contains(document.activeElement)) fetchServices();
+  }, 15000);
+  setInterval(() => {
+    if (!state.localAIHidden && (state.activeTab === "connections" || state.activeTab === "local-ai")) fetchLocalAI();
+    if (state.activeTab === "constellation" && !topologyController) fetchTopology();
+  }, 2500);
+}
+
+function bindHostControls() {
+  qs("theme-cycle-btn").addEventListener("click", cycleTheme);
+  qs("mob-theme-btn").addEventListener("click", cycleTheme);
+  qs("quick-upload-btn").addEventListener("click", () => switchTab("files"));
+  qs("side-model-select").addEventListener("change", (e) => handleModelSwitch(e.target.value));
+  qs("local-ai-model-select").addEventListener("change", (e) => handleModelSwitch(e.target.value));
+  qs("side-speedtest-btn").addEventListener("click", runSpeedTest);
+  qs("run-speedtest-btn").addEventListener("click", runSpeedTest);
+  qs("wol-device-btn").addEventListener("click", () => { const id = qs("wol-device-btn").dataset.wolId; if (id) triggerWoL(id); });
+  const mobScreenRefresh = qs("mob-screen-refresh-btn");
+  if (mobScreenRefresh) mobScreenRefresh.addEventListener("click", refreshScreenFrame);
+  const mobScreenKeys = qs("mob-screen-keyboard-btn");
+  if (mobScreenKeys) mobScreenKeys.addEventListener("click", () => {
+    switchTab("terminal");
+    if (!isDemoTerminalDisabled()) {
+      const t = qs("term-input");
+      if (t) t.focus();
     }
   });
 
@@ -2954,39 +3014,6 @@ async function init() {
   setInterval(() => {
     if (state.screenEnabled && state.screenAuto && state.activeTab === "screen") refreshScreenFrame();
   }, 3000);
-  const deck = document.querySelector(".deck-body");
-  const output = qs("term-output");
-  output.addEventListener("scroll", rememberTranscript);
-  const regions = [deck, qs("term-cwd"), output, qs("term-active-label"), qs("connection-message")];
-  const updateTabStops = () => {
-    for (const region of regions) {
-      if (getComputedStyle(region).overflowY === "auto" && region.scrollHeight > region.clientHeight) {
-        region.tabIndex = 0;
-      } else region.removeAttribute("tabindex");
-    }
-  };
-  const sizes = new ResizeObserver(() => {
-    rememberTranscript();
-    restoreTranscript();
-    updateTabStops();
-  });
-  sizes.observe(deck.querySelector("main"));
-  regions.forEach(region => sizes.observe(region));
-  // Appending a line can create overflow without resizing the transcript.
-  new MutationObserver(updateTabStops).observe(output, { childList: true });
-  document.body.classList.add("dashboard-ready");
-  switchTab("connections");
-  if (history.state?.tab && qs("panel-" + history.state.tab)) switchTab(history.state.tab);
-  setInterval(() => {
-    if (document.hidden) return;
-    if (["connections", "terminal"].includes(state.activeTab)) jobControls.refresh();
-    if (["connections", "services"].includes(state.activeTab) && !qs("job-blender").hidden &&
-        !qs("services-grid").contains(document.activeElement)) fetchServices();
-  }, 15000);
-  setInterval(() => {
-    if (!state.localAIHidden && (state.activeTab === "connections" || state.activeTab === "local-ai")) fetchLocalAI();
-    if (state.activeTab === "constellation" && !topologyController) fetchTopology();
-  }, 2500);
 }
 
 window.addEventListener("hashchange", () => { handledDeviceHash = null; focusDeviceFromHash(); });

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import hmac
+import ipaddress
 import math
 import os
 import re
-from urllib.parse import urlsplit
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from nodehq.devices import load_wol_allowlist
 
@@ -111,12 +113,36 @@ def demo_enabled(preexisting: set[str] | None) -> bool:
     return enabled("NODEHQ_DEMO", "DEMO")
 
 
+def device_address(value: str) -> str:
+    """Use one exact representation for both configured and observed addresses."""
+    address = ipaddress.ip_address(value)
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.scope_id is not None:
+            raise ValueError("Scoped device address")
+        address = address.ipv4_mapped or address
+    return str(address)
+
+
+def _device_addresses(entries: tuple[str, ...]) -> tuple[str, ...]:
+    # TAILSCALE_ALLOWED_DEVICES pattern credited to IgorLipo/nodehq (MIT).
+    addresses = []
+    for position, entry in enumerate(entries, 1):
+        try:
+            address = device_address(entry.strip())
+        except ValueError:
+            raise ValueError(
+                f"Invalid TAILSCALE_ALLOWED_DEVICES entry {position}. Expected a single IPv4 or IPv6 address."
+            ) from None
+        addresses.append(address)
+    return tuple(dict.fromkeys(addresses))
+
+
 @dataclass(frozen=True)
 class Settings:
     host: str
     port: int
     tailscale_allowed_users: tuple[str, ...]
-    api_token: str
+    api_token: str = field(repr=False)
     demo_mode: bool
     llama_server_url: str
     file_browser_root: Path
@@ -140,16 +166,26 @@ class Settings:
     wol_allowlist: tuple[tuple[str, str], ...] = ()
     audit_log: Path | None = None
     job_stall_seconds: int = 600
+    tailscale_allowed_devices: tuple[str, ...] = ()
+    tailscale_viewer_users: tuple[str, ...] = ()
+    viewer_token: str = field(default="", repr=False)
 
     def __post_init__(self) -> None:
         if self.allow_no_auth and not self.demo_mode:
             raise ValueError("NODEHQ_ALLOW_NO_AUTH requires NODEHQ_DEMO=1")
         if self.hosted_demo and not self.demo_mode:
             raise ValueError("Hosted demo requires NODEHQ_DEMO=1")
-        token = self.api_token.strip()
-        if self.api_token and (not self.api_token.isascii() or len(token) < 16):
-            raise ValueError("NODEHQ_API_TOKEN must contain at least 16 ASCII characters")
-        object.__setattr__(self, "api_token", token)
+        for name in ("api_token", "viewer_token"):
+            raw = getattr(self, name)
+            if raw and (not raw.isascii() or len(raw.strip()) < 16):
+                raise ValueError(f"NODEHQ_{name.upper()} must contain at least 16 ASCII characters")
+            object.__setattr__(self, name, raw.strip())
+        if self.viewer_token and hmac.compare_digest(self.api_token, self.viewer_token):
+            raise ValueError("NODEHQ_VIEWER_TOKEN must differ from NODEHQ_API_TOKEN")
+        for name in ("tailscale_allowed_users", "tailscale_viewer_users"):
+            users = tuple(u.strip().lower() for u in getattr(self, name) if u.strip())
+            object.__setattr__(self, name, users)
+        object.__setattr__(self, "tailscale_allowed_devices", _device_addresses(self.tailscale_allowed_devices))
 
 
 def load_settings(dotenv_path: Path | None = None) -> Settings:
@@ -177,8 +213,7 @@ def load_settings(dotenv_path: Path | None = None) -> Settings:
     raw_db = os.environ.get("NODEHQ_DB_PATH", "data/nodehq.db").strip() or "data/nodehq.db"
     db_path = Path(raw_db) if raw_db == ":memory:" else Path(raw_db).resolve()
 
-    users_raw = os.environ.get("TAILSCALE_ALLOWED_USERS", "").strip()
-    allowed_users = tuple(u.strip().lower() for u in users_raw.split(",") if u.strip())
+    devices_raw = os.getenv("TAILSCALE_ALLOWED_DEVICES", "").strip()
 
     origins_raw = os.environ.get("NODEHQ_ALLOWED_ORIGINS", "").strip()
     allowed_origins = tuple(o.strip() for o in origins_raw.split(",") if o.strip())
@@ -191,8 +226,11 @@ def load_settings(dotenv_path: Path | None = None) -> Settings:
     return Settings(
         host=host,
         port=_listen_port(hosted_demo),
-        tailscale_allowed_users=allowed_users,
+        tailscale_allowed_users=tuple(os.getenv("TAILSCALE_ALLOWED_USERS", "").split(",")),
+        tailscale_viewer_users=tuple(os.getenv("TAILSCALE_VIEWER_USERS", "").split(",")),
+        tailscale_allowed_devices=tuple(devices_raw.split(",")) if devices_raw else (),
         api_token=os.environ.get("NODEHQ_API_TOKEN", ""),
+        viewer_token=os.getenv("NODEHQ_VIEWER_TOKEN", ""),
         demo_mode=demo_mode,
         llama_server_url=llm_url,
         file_browser_root=root_path,

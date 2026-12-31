@@ -30,6 +30,7 @@
   <link rel="stylesheet" href="/static/settings-sheet.css" />
   <link rel="stylesheet" href="/static/map-overlays.css" />
   <link rel="modulepreload" href="/static/map-overlays.js" />
+  <link rel="stylesheet" href="/static/viewer.css" />
 </head>
 <body class="theme-glacier">
   <div class="wallpaper-layer" aria-hidden="true"></div>
@@ -53,6 +54,12 @@
           </svg>
           <span>Activity</span> <span id="activity-badge" aria-hidden="true" hidden></span>
         </button>
+        <span class="top-pill" id="viewer-pill" hidden>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+            <path d="M2 12Q12 -3 22 12Q12 27 2 12Z"/><circle cx="12" cy="12" r="3"/>
+          </svg>
+          View only
+        </span>
         <button type="button" class="top-pill mode-toggle" id="demo-toggle" disabled aria-pressed="false" title="Toggle Demo / Live mode">
           <span class="status-dot dot-gray" id="mode-dot"></span>
           <span id="mode-label">—</span>
@@ -307,7 +314,7 @@
           </div>
 
           <!-- 24h Local Economics & Speed Test Result -->
-          <div class="two-col-grid">
+          <div class="two-col-grid" id="local-ai-economics">
             <article class="glass-card" id="savings-card">
               <div class="card-head-row">
                 <div>

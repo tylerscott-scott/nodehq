@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import fnmatch
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -11,23 +12,40 @@ import stat
 import sys
 from collections.abc import Mapping
 from pathlib import Path
+from typing import Literal, NamedTuple
 from urllib.parse import urlsplit
 
+from starlette.datastructures import Headers
 from starlette.requests import HTTPConnection
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from fastapi import HTTPException, WebSocket
 
 from nodehq import winfiles
-from nodehq.config import LOOPBACK_HOSTS, Settings
+from nodehq.audit import record
+from nodehq.config import LOOPBACK_HOSTS, Settings, device_address
 from nodehq.devices import devices_path
 
 LOOPBACK_PEERS = {"127.0.0.1", "::1"}
+
+# Exact reads only. New endpoints (including GETs) and sockets require admin by default.
+VIEWER_READS = frozenset({
+    "/", "/api/auth/me", "/api/meta", "/api/fleet", "/api/fleet/helpers", "/api/fleet/topology",
+    "/api/services", "/api/telemetry/windows", "/api/local-ai", "/api/local-ai/models",
+})
+
+
+class Identity(NamedTuple):
+    actor: str
+    role: Literal["admin", "viewer", "demo"]
+
+
 DENIED_FILE_PATTERNS = ("*.pem", "*.key", "id_*", "*.db", "*.sqlite", "*.sqlite3",
                         "credentials", "credentials.json", "service-account*.json", "*.asc", "*.age",
                         "*.p12", "*.pfx", "*.jks", "*.keystore",
                         "secrets.*", "*.env", "authorized_keys", "*.ppk", "*.kdbx", "*.ovpn",
                         "*.gpg", "*.tfstate", "*.tfstate.backup", "kubeconfig", "wallet.dat",
-                        "audit.jsonl", "devices.local.json") + tuple(
+                        "audit.jsonl", "audit.jsonl.*", "devices.local.json") + tuple(
     f"*.{ext}-{suffix}" for ext in ("db", "sqlite", "sqlite3") for suffix in ("wal", "shm", "journal")
 )
 
@@ -186,7 +204,12 @@ def resolve_safe_path(root: Path, rel_path: str = "", *, packaged: bool = False)
 
 
 def _loopback_peer(host: str | None) -> bool:
-    return host in LOOPBACK_PEERS or (host == "testclient" and os.getenv("NODEHQ_TESTING") == "1")
+    if host == "testclient" and os.getenv("NODEHQ_TESTING") == "1":
+        return True
+    try:
+        return bool(host) and device_address(host) in LOOPBACK_PEERS
+    except ValueError:
+        return False
 
 
 def _normalize_origin(origin: str) -> str | None:
@@ -206,12 +229,34 @@ def _normalize_origin(origin: str) -> str | None:
         return None
 
 
-def verify_host(conn: HTTPConnection, settings: Settings) -> str:
+async def _verify_device(conn: HTTPConnection, settings: Settings, peer: str | None, proxy: bool) -> None:
+    if not settings.tailscale_allowed_devices:
+        return
+    # Serve replaces X-Forwarded-For with a single address. Never pick a
+    # position in a forwarded chain or let a remote header replace the peer.
+    if proxy:
+        forwarded = conn.headers.getlist("x-forwarded-for")
+        peer = forwarded[0].strip() if len(forwarded) == 1 else None
+    client_ip = None
+    if peer:
+        try:
+            client_ip = device_address(peer)
+        except ValueError:
+            pass
+    if client_ip in settings.tailscale_allowed_devices:
+        return
+    # Flush the denial before returning without blocking the ASGI event loop on file rotation.
+    await asyncio.to_thread(record, conn, "auth.device", "denied", client_ip=client_ip)
+    raise HTTPException(403, "Device not in allowlist")
+
+
+async def verify_host(conn: HTTPConnection, settings: Settings) -> str:
     headers = conn.headers
     if "tailscale-funnel-request" in headers:
         raise HTTPException(403, "Tailscale Funnel requests are not permitted")
     peer = conn.client.host if conn.client else None
     proxy = _loopback_peer(peer) and headers.getlist("x-forwarded-proto") == ["https"]
+    await _verify_device(conn, settings, peer, proxy)
     scheme = "https" if proxy or conn.scope["scheme"] in {"https", "wss"} else "http"
     hosts = headers.getlist("host")
     origin = _normalize_origin(f"{scheme}://{hosts[0]}") if len(hosts) == 1 else None
@@ -235,37 +280,46 @@ def verify_host(conn: HTTPConnection, settings: Settings) -> str:
     raise HTTPException(403, "Untrusted Host header")
 
 
-def _has_valid_token(headers: Mapping[str, str], settings: Settings) -> bool:
-    if not settings.api_token or not settings.api_token.isascii():
-        return False
-    scheme, _, bearer = headers.get("authorization", "").partition(" ")
-    tokens = [headers.get("x-api-token", "")]
-    if scheme.lower() == "bearer":
+def _token_role(headers: Headers, settings: Settings) -> Literal["admin", "viewer"] | None:
+    # Only an absent credential permits fallback to the Serve identity.
+    tokens = headers.getlist("x-api-token")
+    for authorization in headers.getlist("authorization"):
+        scheme, _, bearer = authorization.partition(" ")
+        if scheme.lower() != "bearer":
+            raise HTTPException(401, "Expected Bearer authorization")
         tokens.append(bearer.strip())
-    return any(t and t.isascii() and hmac.compare_digest(t, settings.api_token) for t in tokens)
+    if not tokens:
+        return None
+    if len(tokens) == 1 and tokens[0] and tokens[0].isascii():
+        token = tokens[0]
+        if settings.api_token and hmac.compare_digest(token, settings.api_token):
+            return "admin"
+        if settings.viewer_token and hmac.compare_digest(token, settings.viewer_token):
+            return "viewer"
+    raise HTTPException(401, "Invalid API token")
 
 
 def verify_tailscale_user(headers: Mapping[str, str], settings: Settings,
                           peer_host: str | None = None) -> tuple[bool, int, str]:
     if not _loopback_peer(peer_host):
         return False, 403, "Tailscale identity requires a loopback peer"
-    if not settings.tailscale_allowed_users:
-        if settings.allow_no_auth and not settings.api_token:
+    if not settings.tailscale_allowed_users and not settings.tailscale_viewer_users:
+        if settings.allow_no_auth and not (settings.api_token or settings.viewer_token):
             return True, 200, "ok"
-        if settings.api_token:
+        if settings.api_token or settings.viewer_token:
             return False, 401, "API token required"
         return False, 503, "No authentication credentials configured"
     login = next((v.strip().lower() for k, v in headers.items() if k.lower() == "tailscale-user-login"), "")
     if not login:
         return False, 401, "Missing Tailscale identity or API token"
-    if login not in settings.tailscale_allowed_users:
+    if login not in settings.tailscale_allowed_users and login not in settings.tailscale_viewer_users:
         return False, 403, "Tailscale user not in allowlist"
     return True, 200, "ok"
 
 
-def verify_request_access(conn: HTTPConnection, settings: Settings) -> str:
+def _authenticate(conn: HTTPConnection, settings: Settings) -> Identity:
     if settings.hosted_demo:
-        return "hosted-demo"
+        return Identity("hosted-demo", "demo")
     peer = conn.client.host if conn.client else None
     if not _loopback_peer(peer):
         try:
@@ -276,12 +330,27 @@ def verify_request_access(conn: HTTPConnection, settings: Settings) -> str:
             raise HTTPException(403, "Loopback peer required")
     if "token" in conn.query_params:
         raise HTTPException(401, "Use a token header")
-    if _has_valid_token(conn.headers, settings):
-        return "token"
+    role = _token_role(conn.headers, settings)
+    if role:
+        return Identity("token", role)
     ok, code, detail = verify_tailscale_user(conn.headers, settings, peer)
     if not ok:
         raise HTTPException(code, detail)
-    return conn.headers.get("tailscale-user-login", "").strip().lower() or "no-auth"
+    login = conn.headers.get("tailscale-user-login", "").strip().lower()
+    if not login:
+        return Identity("no-auth", "demo")
+    return Identity(login, "admin" if login in settings.tailscale_allowed_users else "viewer")
+
+
+def verify_request_access(conn: HTTPConnection, settings: Settings) -> None:
+    identity = _authenticate(conn, settings)
+    conn.state.actor = identity.actor
+    conn.state.role = identity.role
+    conn.state.read_only = settings.hosted_demo or identity.role == "viewer"
+    if identity.role == "viewer" and not (
+        conn.scope["type"] == "http" and conn.scope["method"] == "GET" and conn.scope["path"] in VIEWER_READS
+    ):
+        raise HTTPException(403, "View only access")
 
 
 def verify_mutating_origin(conn: HTTPConnection, settings: Settings, expected: str) -> None:
@@ -289,7 +358,7 @@ def verify_mutating_origin(conn: HTTPConnection, settings: Settings, expected: s
     if not origins:
         same_site = (conn.scope["type"] == "http"
                      and conn.headers.getlist("sec-fetch-site") == ["same-origin"])
-        if not same_site and not _has_valid_token(conn.headers, settings):
+        if not same_site and _token_role(conn.headers, settings) != "admin":
             raise HTTPException(403, "Missing Origin header")
         return
     origin = _normalize_origin(origins[0]) if len(origins) == 1 else None
@@ -298,10 +367,10 @@ def verify_mutating_origin(conn: HTTPConnection, settings: Settings, expected: s
         raise HTTPException(403, "Origin not allowed")
 
 
-def verify_ws_access(websocket: WebSocket, settings: Settings) -> tuple[bool, int, str]:
+async def verify_ws_access(websocket: WebSocket, settings: Settings) -> tuple[bool, int, str]:
     try:
-        expected = verify_host(websocket, settings)
-        websocket.state.actor = verify_request_access(websocket, settings)
+        expected = await verify_host(websocket, settings)
+        verify_request_access(websocket, settings)
         if settings.hosted_demo:
             origins = websocket.headers.getlist("origin")
             if origins and (len(origins) != 1 or _normalize_origin(origins[0]) is None):
@@ -311,3 +380,20 @@ def verify_ws_access(websocket: WebSocket, settings: Settings) -> tuple[bool, in
     except HTTPException as exc:
         return False, 4000 + exc.status_code, exc.detail
     return True, 1000, "ok"
+
+
+class WebSocketAccess:
+    """Authorize every handshake before routing, parameter validation or acceptance."""
+
+    def __init__(self, app: ASGIApp, settings: Settings) -> None:
+        self.app = app
+        self.settings = settings
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "websocket":
+            socket = WebSocket(scope, receive, send)
+            ok, code, reason = await verify_ws_access(socket, self.settings)
+            if not ok:
+                await socket.close(code=code, reason=reason)
+                return
+        await self.app(scope, receive, send)

@@ -188,3 +188,22 @@ def test_demo_ingestion_prunes_expired_rows_and_reseeds_after_inactivity():
     assert store._conn.execute("SELECT COUNT(*) FROM token_events WHERE mode='demo'").fetchone() == (
         seeded["samples_24h"],
     )
+
+
+@pytest.mark.parametrize("writer", ["delta", "benchmark", "cumulative", "seed"])
+def test_expired_events_are_removed_on_writes_and_cutoff_is_inclusive(writer):
+    store = TokenUsageStore(":memory:")
+    mode = "demo" if writer in {"seed", "delta"} else "live"
+    store.record_delta(mode, 100, 1, ts=99)
+    store.record_delta(mode, 200, 2, ts=100)
+    now = 86400 + 100
+    if writer == "delta":
+        store.record_delta(mode, 300, 3, ts=now)
+    elif writer == "benchmark":
+        store.record_benchmark(mode, 300, 3, now, None)
+    elif writer == "cumulative":
+        store.record_cumulative(mode, 300, 3, ts=now)
+    else:
+        store.ensure_demo_seed(now=now)
+    # A time filter alone would hide the old rows while retaining them forever.
+    assert store._conn.execute("SELECT MIN(ts) FROM token_events").fetchone() == (100,)

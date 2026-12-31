@@ -26,6 +26,7 @@ node --test tests/alert-ui.test.mjs
 node --check nodehq/static/settings-sheet.js
 node --check tests/e2e/settings.mjs
 node --check nodehq/static/map-overlays.js
+node --check nodehq/static/viewer.js
 node --check nodehq/static/clipboard.js
 node --check nodehq/static/helper-stats.js
 node --check nodehq/static/history-charts.js

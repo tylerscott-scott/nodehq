@@ -71,9 +71,9 @@ class TokenUsageStore:
                 )
             self._conn.commit()
 
-    def _prune_demo(self, now: float) -> None:
+    def _prune(self, mode: str, now: float) -> None:
         self._conn.execute(
-            "DELETE FROM token_events WHERE mode = 'demo' AND ts < ?", (now - WINDOW_24H_SECONDS,),
+            "DELETE FROM token_events WHERE mode = ? AND ts < ?", (mode, now - WINDOW_24H_SECONDS,),
         )
 
     def record_delta(self, mode: str, prompt_delta: int, gen_delta: int, ts: float | None = None) -> None:
@@ -83,8 +83,7 @@ class TokenUsageStore:
             return
         now = ts if ts is not None else time.time()
         with self._lock, self._conn:
-            if mode == "demo":
-                self._prune_demo(now)
+            self._prune(mode, now)
             self._conn.execute(
                 "INSERT INTO token_events (mode, ts, prompt_delta, gen_delta) VALUES (?, ?, ?, ?)",
                 (mode, now, p, g),
@@ -97,8 +96,7 @@ class TokenUsageStore:
         if prompt <= 0 and generated <= 0:
             return
         with self._lock, self._conn:
-            if mode == "demo":
-                self._prune_demo(ts)
+            self._prune(mode, ts)
             self._conn.execute(
                 """
                 INSERT INTO token_events (mode, ts, prompt_delta, gen_delta)
@@ -122,8 +120,7 @@ class TokenUsageStore:
         with self._lock, self._conn:
             # Make the read/update/event atomic across workers as well as threads.
             self._conn.execute("BEGIN IMMEDIATE")
-            if mode == "demo":
-                self._prune_demo(now)
+            self._prune(mode, now)
             for counter, value in (("prompt", prompt_total), ("gen", gen_total)):
                 if value is None or value < 0:
                     continue
@@ -167,7 +164,7 @@ class TokenUsageStore:
                 "SELECT 1 FROM token_events WHERE mode = 'demo' AND ts < ? LIMIT 1",
                 (t - WINDOW_24H_SECONDS,),
             ).fetchone():
-                self._prune_demo(t)
+                self._prune("demo", t)
             if self._conn.execute("SELECT samples FROM demo_totals").fetchone()[0] == 0:
                 self._seed_demo(t)
             if delta is not None:

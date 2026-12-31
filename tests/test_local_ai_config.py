@@ -41,7 +41,8 @@ def test_meta_reports_local_ai_configuration(settings: Settings) -> None:
     # Demo mode still shows the simulated Local AI dashboard
     demo = client.get("/api/local-ai?demo=1").json()
     assert demo["mode"] == "demo"
-    assert demo["configured"] is False
+    assert demo["configured"] is True
+    assert client.get("/api/meta?demo=1").json()["local_ai_configured"] is True
 
 
 def test_speedtest_without_endpoint_is_honest_error(settings: Settings) -> None:

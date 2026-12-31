@@ -1,0 +1,76 @@
+/* Keep the role separate from the Live / Demo indicator. */
+body.viewer #viewer-pill {
+  min-height: 28px;
+  padding: 4px 10px;
+  cursor: default;
+  touch-action: auto;
+  font-size: 13px;
+  white-space: nowrap;
+  color: #00458f;
+  background: linear-gradient(160deg, rgb(255 255 255 / 92%), rgb(227 242 255 / 78%));
+  border: 1px solid rgb(255 255 255 / 80%);
+  box-shadow: inset 0 1px 0 white, 0 2px 6px rgb(15 45 90 / 8%);
+  -webkit-backdrop-filter: blur(14px) saturate(145%);
+  backdrop-filter: blur(14px) saturate(145%);
+}
+
+body.viewer #side-local-ai-savings,
+body.viewer #local-ai-economics,
+body.viewer #kpi-draft-counts,
+body.viewer #kpi-ctx-tokens,
+body.viewer #side-local-ai-controls,
+body.viewer #panel-local-ai .hero-actions,
+body.viewer #panel-constellation .hero-actions,
+body.viewer .jobs-strip:not(:has(.job-chip:not([hidden]))),
+body.viewer .chip-row:empty {
+  display: none !important;
+}
+
+body.viewer .connection-error {
+  background: var(--sheet-bg);
+  color: var(--text);
+  border-color: var(--blue);
+}
+
+/* Opaque reading surfaces keep small labels and plotted lines off the wallpaper. */
+body.viewer.theme-glacier :is(.side-panel, .hw-row, .hw-live, .cmd-sheet, .tab-panel:not(#panel-connections) .glass-card) {
+  background: var(--sheet-bg);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+@media (max-width: 640px) {
+  body.viewer .top-status { display: none; }
+  body.viewer .topbar { flex-wrap: wrap; gap: 4px; }
+  body.viewer.dashboard-ready .mobile-bottom-nav {
+    display: flex;
+    background: var(--sheet-bg);
+  }
+  body.viewer .mob-nav-btn { flex: 1 1 0; }
+}
+
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  body.viewer.theme-glacier .cmd-backdrop {
+    background: #d6e8f8;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    transition: none;
+  }
+  body.viewer.theme-glacier :is(.glass-card, .glass-pill, .top-pill, .cmd-sheet, #viewer-pill) {
+    background: white;
+    color: var(--text);
+    border-color: var(--text-soft);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    box-shadow: none;
+    transition: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  body.viewer *, body.viewer *::before, body.viewer *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}

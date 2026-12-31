@@ -321,6 +321,7 @@ class LocalAITelemetryService:
         self._live_history: deque[tuple[int, dict[str, Any]]] = deque(maxlen=history_size)
         self._demo_history: deque[dict[str, Any]] = deque(maxlen=history_size)
         self._demo_model_id = None
+        self._last_demo_usage: float | None = None
         self._readings: dict[str, _Measurement] = {}
         self._measured_model: ModelId | None = None
         self._model_order = 0
@@ -382,7 +383,8 @@ class LocalAITelemetryService:
             now=now,
         )
 
-    def get_demo_snapshot(self, now: float | None = None, model: dict[str, Any] | None = None) -> dict[str, Any]:
+    def get_demo_snapshot(self, now: float | None = None, model: dict[str, Any] | None = None,
+                          *, record_usage: bool = True) -> dict[str, Any]:
         t = now if now is not None else time.time()
         model = model or DEMO_MODELS[0]
         self._ensure_demo_history(t, model)
@@ -391,7 +393,10 @@ class LocalAITelemetryService:
         delta = None
         if not self._demo_history or (t - self._demo_history[-1]["ts"]) >= 0.8:
             self._demo_history.append(point)
+        # Viewer chart refreshes must not advance the writer's sampling clock.
+        if record_usage and (self._last_demo_usage is None or t - self._last_demo_usage >= 0.8):
             delta = (180, round(point["gen_tps"] * 1.5))
+            self._last_demo_usage = t
 
         ctx_total = model["ctx_total"]
         ctx_used = point["ctx_used"]
@@ -449,7 +454,7 @@ class LocalAITelemetryService:
                 "draft_accepted": draft_accepted,
                 "draft_total": draft_total,
             },
-            "token_usage_24h": self.token_summary("demo", t, demo_delta=delta),
+            "token_usage_24h": self.token_summary("demo", t, demo_delta=delta) if record_usage else {},
             "slots": {
                 "active": 1,
                 "total": 2,
@@ -473,6 +478,7 @@ class LocalAITelemetryService:
         now: float | None = None,
         *,
         metrics_started_at: float | None = None,
+        record_usage: bool = True,
         poll_order: int | None = None,
         model_order: int | None = None,
         slot_order: int | None = None,
@@ -639,7 +645,8 @@ class LocalAITelemetryService:
             # No attributable measurements. Do not regress active slot counts
             # or publish an older context point after a stalled response.
             return deepcopy(self._latest_live_snapshot)
-        self._record_tokens(metrics_sample)
+        if record_usage:
+            self._record_tokens(metrics_sample)
         snapshot.update(activity or {})
         snapshot["token_usage_24h"] = self.token_summary("live", t)
         result = self._finish_live_snapshot(snapshot, measurements, model_order or poll_order)
@@ -743,9 +750,10 @@ class LocalAITelemetryService:
 
     async def get_snapshot(
         self, demo: bool = False, client: httpx.AsyncClient | None = None, *, demo_model: dict[str, Any] | None = None,
+        record_usage: bool = True,
     ) -> dict[str, Any]:
         if demo:
-            return self.get_demo_snapshot(model=demo_model)
+            return self.get_demo_snapshot(model=demo_model, record_usage=record_usage)
         if not self.base_url:
             return await asyncio.to_thread(self.not_configured_snapshot)
 
@@ -801,6 +809,7 @@ class LocalAITelemetryService:
             return self.build_live_snapshot(health_data, props_data, slots_data, metrics_text,
                                             host_telemetry=await asyncio.to_thread(self._hardware),
                                             now=metrics_finished_at, metrics_started_at=metrics_started_at,
+                                            record_usage=record_usage,
                                             poll_order=poll_order, model_order=model_order,
                                             slot_order=slot_order, slots_started_at=slots_started_at)
         except Exception as exc:

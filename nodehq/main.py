@@ -27,11 +27,14 @@ from starlette.requests import HTTPConnection
 from starlette.staticfiles import NotModifiedResponse, StaticFiles
 from starlette.types import Receive, Scope, Send
 
-from nodehq import __version__
+from nodehq import __version__, viewer
 from nodehq.audit import configure_audit, record
 from nodehq.config import Settings, enabled, load_settings, validate_bind
 from nodehq.helper.updates import collect_updates
-from nodehq.security import PathTraversalError, is_denied_path_segment, verify_host, verify_mutating_origin, verify_request_access, verify_ws_access
+from nodehq.security import (
+    PathTraversalError, WebSocketAccess, is_denied_path_segment, verify_host, verify_mutating_origin,
+    verify_request_access,
+)
 from nodehq.services import updates
 from nodehq.services.activity import Activity, ActivityHandler, LIMIT
 from nodehq.services.alerts import AlertConfig, Alerts
@@ -63,6 +66,7 @@ SETTINGS_MAX_BYTES = 256 * 1024
 TERMINAL_MAX_BYTES = 16 * 1024
 TERMINAL_MESSAGES_PER_SECOND = 30
 DOCS_PAGES = {"/docs", "/docs/oauth2-redirect", "/redoc"}
+PUBLIC_READS = {"/", "/api/health", "/favicon.ico", "/og.jpg"}
 
 
 class SessionNameConvertor(PathConvertor):
@@ -288,7 +292,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     alerts = demo_alerts if cfg.demo_mode or cfg.hosted_demo else Alerts(Activity.live(cfg), AlertConfig.from_env())
     audit = configure_audit(cfg)
     if not cfg.demo_mode:
-        audit.addHandler(ActivityHandler(alerts.activity))
+        activity_handler = ActivityHandler(alerts.activity)
+        activity_handler.addFilter(lambda entry: not getattr(entry, "simulated", False))
+        audit.addHandler(activity_handler)
 
     async def sweep_transfers() -> None:
         while True:
@@ -329,19 +335,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(title="NodeHQ", version=__version__, docs_url="/docs" if docs else None,
                   redoc_url="/redoc" if docs else None, openapi_url="/openapi.json" if docs else None,
                   lifespan=lifespan)
+    app.add_middleware(WebSocketAccess, settings=cfg)
     app.state.audit = audit
     app.state.alerts = alerts
     app.state.settings = cfg
     app.state.token_store = None if cfg.demo_mode or cfg.hosted_demo else TokenUsageStore(cfg.fleet_db_path)
     host_readings = HostReadings()
     app.state.local_ai = LocalAITelemetryService(
-        cfg.llama_server_url,
+        "" if cfg.demo_mode or cfg.hosted_demo else cfg.llama_server_url,
         host_readings=host_readings,
         token_store=app.state.token_store,
         cloud_input_usd_per_1m=cfg.cloud_input_usd_per_1m,
         cloud_output_usd_per_1m=cfg.cloud_output_usd_per_1m,
         job_stall_seconds=cfg.job_stall_seconds,
     )
+    if cfg.demo_mode or cfg.hosted_demo:
+        app.state.token_store = app.state.local_ai._demo_store
     app.state.terminal = TerminalManager(
         "sandbox" if cfg.demo_mode else cfg.terminal_mode,
         allowlist_configured=bool(cfg.tailscale_allowed_users),
@@ -379,13 +388,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             or path in {"/api/settings/devices", "/api/terminal/key", "/api/transfers"}
         )
         try:
-            expected = verify_host(request, cfg)
+            expected = await verify_host(request, cfg)
             if "token" in request.query_params:
                 raise HTTPException(401, "Use a token header")
             if cfg.hosted_demo and mutating:
                 raise HTTPException(403, "Read-only demo")
-            if (path.startswith("/api/") and path != "/api/health") or is_doc:
-                request.state.actor = verify_request_access(request, cfg)
+            # Keep the setup page, UI assets and liveness probe public behind
+            # the host/device checks. Disabled documentation still returns 404.
+            public_read = request.method in {"GET", "HEAD"} and (
+                path in PUBLIC_READS or path.startswith("/static/")
+                or (not docs and (path in DOCS_PAGES or path == "/openapi.json"))
+            )
+            if not public_read:
+                verify_request_access(request, cfg)
                 if mutating:
                     verify_mutating_origin(request, cfg, expected)
                     if readonly_demo:
@@ -394,7 +409,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         raise HTTPException(403, "Read-only demo")
         except HTTPException as exc:
             error = {"detail": exc.detail}
-            if readonly_demo and exc.status_code == 403:
+            if readonly_demo and exc.status_code == 403 and exc.detail == "Read-only demo":
                 error["error"] = "demo_readonly"
             response = JSONResponse(error, status_code=exc.status_code)
         else:
@@ -431,15 +446,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def api_health():
         return {"status": "ok"}
 
+    @app.get("/api/auth/me")
+    async def api_auth_me(request: Request):
+        return {"role": request.state.role, "read_only": request.state.read_only}
+
     @app.get("/api/meta")
-    async def api_meta():
+    async def api_meta(request: Request, demo: bool = False):
+        effective = _is_demo(demo)
+        terminal_mode = "demo" if effective else cfg.terminal_mode
         return {"demo_mode": cfg.demo_mode or cfg.hosted_demo, "version": __version__,
-                "blender_configured": cfg.blender_render_dir is not None,
-                "terminal_mode": "demo" if (cfg.demo_mode or cfg.hosted_demo) else cfg.terminal_mode,
-                "local_ai_configured": True if cfg.hosted_demo else cfg.local_llm_configured,
-                "local_llm_label": "Local AI" if cfg.hosted_demo else cfg.local_llm_label,
-                "screen_control_enabled": cfg.screen_control_enabled and not cfg.allow_no_auth and not cfg.hosted_demo,
-                "read_only": cfg.hosted_demo}
+                "blender_configured": effective or cfg.blender_render_dir is not None,
+                "terminal_mode": "disabled" if request.state.role == "viewer" else terminal_mode,
+                "local_ai_configured": effective or cfg.local_llm_configured,
+                "local_llm_label": "Local AI" if effective else cfg.local_llm_label,
+                "screen_control_enabled": (not effective and cfg.screen_control_enabled
+                                           and not cfg.allow_no_auth and not request.state.read_only),
+                "role": request.state.role, "read_only": request.state.read_only}
 
     @app.get("/api/alerts")
     def api_alerts(demo: bool = False):
@@ -524,10 +546,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/fleet")
     async def api_fleet(
+        request: Request,
         demo: Annotated[bool | None, Query()] = None,
         points: Annotated[int, Query(ge=1, le=MAX_SPARK_POINTS)] = 24,
     ) -> dict[str, Any]:
-        return await load_fleet(demo, points)
+        limited = request.state.role == "viewer"
+        fleet = await load_fleet(demo, points, counts=not limited)
+        return viewer.fleet(fleet) if limited else fleet
 
     async def load_fleet(
         demo: bool | None, points: int = 24, *, counts: bool = True,
@@ -546,7 +571,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except TimeoutError:
             raise HTTPException(status_code=503, detail="Fleet data unavailable") from None
         if simulated:
-            updates.attach_counts(fleet["devices"], demo=True)
+            if counts:
+                updates.attach_counts(fleet["devices"], demo=True)
             history.attach_sparklines(fleet["devices"], points, demo=True)
             return fleet
         fleet["hardware"] = host_readings.snapshot()
@@ -596,7 +622,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 or time.monotonic_ns() - last_fleet_start < 5_000_000_000):
             return
         async with discovery_retry:
-            await api_fleet(demo=False)
+            await load_fleet(demo=False, counts=False)
 
     @app.get("/api/fleet/{device_id}/updates")
     async def api_device_updates(device_id: str, demo: bool | None = Query(default=None)) -> dict[str, Any]:
@@ -626,7 +652,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "helper": freshness or None, "update_count": updates.update_count(info), **info}
 
     @app.get("/api/fleet/helpers")
-    async def api_helpers(response: Response, demo: bool | None = Query(default=None)) -> dict[str, Any]:
+    async def api_helpers(request: Request, response: Response, demo: bool | None = Query(default=None)) -> dict[str, Any]:
         if _is_demo(demo):
             return {}
         await retry_discovery()
@@ -635,7 +661,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             # Only a successful empty response confirms removal to Live cards.
             response.status_code = 503
             response.headers["Retry-After"] = "5"
-        return samples
+        return viewer.helpers(samples) if request.state.role == "viewer" else samples
 
     @app.get("/api/fleet/{device_id}/history")
     def api_history(device_id: str, response: Response, window: str = "1h",
@@ -649,8 +675,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return history.read(device_id, window, demo=simulated, now=end)
 
     @app.get("/api/fleet/topology")
-    def api_fleet_topology(demo: bool | None = Query(default=None)) -> dict[str, Any]:
-        return app.state.v2.get_topology(demo=_is_demo(demo))
+    def api_fleet_topology(request: Request, demo: bool | None = Query(default=None)) -> dict[str, Any]:
+        topology = app.state.v2.get_topology(demo=_is_demo(demo))
+        return viewer.topology(topology) if request.state.role == "viewer" else topology
 
     @app.post("/api/fleet/wol")
     def api_fleet_wol(payload: dict[str, Any], demo: bool | None = Query(default=None)) -> dict[str, Any]:
@@ -664,7 +691,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/telemetry/windows")
-    def api_windows_telemetry(demo: bool | None = Query(default=None)) -> dict[str, Any]:
+    def api_windows_telemetry(request: Request, demo: bool | None = Query(default=None)) -> dict[str, Any]:
         simulated = _is_demo(demo)
         snapshot = get_windows_telemetry(
             demo=simulated,
@@ -673,6 +700,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not simulated:
             snapshot["updates"] = collect_updates()
             history.record_host(snapshot)
+        if request.state.role == "viewer":
+            return viewer.windows(snapshot)
         return snapshot
 
     @app.get("/api/telemetry/hardware")
@@ -691,9 +720,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # --- Local AI + Models + Throughput Test + 24h Tokens ---
     _PLACEHOLDER_MODELS = {"Not connected", "Not configured", "No model loaded", "Unknown model", "llama-server model", ""}
 
-    async def _models_with_active(effective_demo: bool, snap: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def _models_with_active(request: Request, effective_demo: bool,
+                                  snap: dict[str, Any] | None = None) -> dict[str, Any]:
         """Show the single loaded model in the dropdown when no model switcher is configured."""
         block = app.state.v2.get_models(effective_demo)
+        if request.state.role == "viewer":
+            block = viewer.models(block)
         if effective_demo or block.get("models"):
             return block
         if snap is None:
@@ -714,15 +746,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
 
     @app.get("/api/local-ai")
-    async def api_local_ai(demo: bool | None = Query(default=None)) -> dict[str, Any]:
+    async def api_local_ai(request: Request, demo: bool | None = Query(default=None)) -> dict[str, Any]:
         effective = _is_demo(demo)
         snap = await app.state.local_ai.get_snapshot(
-            demo=effective, demo_model=app.state.v2.demo_model() if effective else None
+            demo=effective, demo_model=app.state.v2.demo_model() if effective else None,
+            record_usage=request.state.role != "viewer",
         )
         if not effective and snap.get("hardware"):
             history.record_host(snap["hardware"])
-        snap["models"] = await _models_with_active(effective, snap)
-        snap["configured"] = cfg.hosted_demo or bool(cfg.local_llm_configured)
+        if request.state.role == "viewer":
+            snap = viewer.ai_snapshot(snap)
+        snap["models"] = await _models_with_active(request, effective, snap)
+        snap["configured"] = effective or cfg.local_llm_configured
         snap["label"] = "Local AI" if effective else cfg.local_llm_label
         return snap
 
@@ -732,8 +767,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return app.state.local_ai.token_summary(mode, time.time())
 
     @app.get("/api/local-ai/models")
-    async def api_local_ai_models(demo: bool = False) -> dict[str, Any]:
-        return await _models_with_active(_is_demo(demo))
+    async def api_local_ai_models(request: Request, demo: bool = False) -> dict[str, Any]:
+        return await _models_with_active(request, _is_demo(demo))
 
     @app.post("/api/local-ai/switch")
     async def api_local_ai_switch(payload: dict[str, Any], demo: bool | None = Query(default=None)) -> dict[str, Any]:
@@ -764,8 +799,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     # --- Allowlisted Services & Blender Render Monitor ---
     @app.get("/api/services")
-    def api_services(demo: bool | None = Query(default=None)) -> dict[str, Any]:
-        return app.state.v2.get_services(demo=_is_demo(demo))
+    def api_services(request: Request, demo: bool | None = Query(default=None)) -> dict[str, Any]:
+        status = app.state.v2.get_services(demo=_is_demo(demo))
+        return viewer.services(status) if request.state.role == "viewer" else status
 
     @app.post("/api/services/{service_id}/action")
     def api_service_action(
@@ -786,9 +822,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/files/list")
     def api_files_list(path: str = "", demo: bool = False) -> dict[str, Any]:
         try:
-            if cfg.hosted_demo:
-                return app.state.v2.hosted_demo_list(path)
-            return list_directory(app.state.v2.file_root(_is_demo(demo)), path)
+            if _is_demo(demo):
+                return app.state.v2.demo_share.listing(path)
+            return list_directory(cfg.file_browser_root, path)
         except PathTraversalError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except FileNotFoundError as exc:
@@ -799,9 +835,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/files/preview")
     def api_files_preview(path: str, demo: bool = False) -> dict[str, Any]:
         try:
-            if cfg.hosted_demo:
-                return app.state.v2.hosted_demo_preview(path)
-            return preview_file(app.state.v2.file_root(_is_demo(demo)), path)
+            if _is_demo(demo):
+                return app.state.v2.demo_share.preview(path)
+            return preview_file(cfg.file_browser_root, path)
         except PathTraversalError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except FileNotFoundError as exc:
@@ -809,18 +845,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/files/download")
     def api_files_download(path: str, request: Request, demo: bool = False) -> Response:
+        disposition = "attachment; filename*=UTF-8''" + quote(Path(path).name)
+        range_header = request.headers.get("range")
         try:
-            if cfg.hosted_demo:
-                payload = app.state.v2.hosted_demo_bytes(path)
-                return Response(content=payload, media_type="application/octet-stream",
-                                headers={"Content-Disposition": "attachment; filename*=UTF-8''" + quote(Path(path).name)})
-            handle = open_shared_file(app.state.v2.file_root(_is_demo(demo)), path)
+            if _is_demo(demo):
+                payload = app.state.v2.demo_share.read(path)
+                size = len(payload)
+                headers = {"Content-Disposition": disposition, "Accept-Ranges": "bytes"}
+                if range_header is None:
+                    return Response(payload, media_type="application/octet-stream", headers=headers)
+                span = _parse_range(range_header, size)
+                if span is None:
+                    return Response(status_code=416, headers={**headers, "Content-Range": f"bytes */{size}"})
+                start, end = span
+                headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+                return Response(payload[start:end + 1], status_code=206, media_type="application/octet-stream",
+                                headers=headers)
+            handle = open_shared_file(cfg.file_browser_root, path)
         except PathTraversalError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        disposition = "attachment; filename*=UTF-8''" + quote(Path(path).name)
-        range_header = request.headers.get("range")
         info = os.fstat(handle.fileno())
         size = info.st_size
         base = {"Content-Disposition": disposition, "Accept-Ranges": "bytes",
@@ -1087,10 +1132,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.websocket("/ws/terminal")
     async def ws_terminal(websocket: WebSocket, demo: bool = False):
-        ok, code, reason = verify_ws_access(websocket, cfg)
-        if not ok:
-            await websocket.close(code=code, reason=reason)
-            return
         await websocket.accept()
         effective = _is_demo(demo or requested_demo(websocket))
         received = deque()
@@ -1245,14 +1286,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/screen/input")
     def api_screen_input(request: Request, payload: dict[str, Any], demo: bool = False) -> dict[str, Any]:
-        effective = _is_demo(demo)
+        simulated = _is_demo(demo)
 
         def audit_input(outcome: str) -> None:
-            if not effective:
-                record(request, "screen.input", outcome)
+            record(request, "screen.input", outcome, simulated=simulated)
 
         try:
-            result = app.state.v2.handle_screen_input(payload, demo=effective)
+            result = app.state.v2.handle_screen_input(payload, demo=simulated)
         except PermissionError as exc:
             audit_input("disabled")
             raise HTTPException(403, str(exc), headers={"X-Screen-Status": "disabled"}) from exc
@@ -1265,7 +1305,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except Exception:
             audit_input("failed")
             raise
-        audit_input("posted" if result["applied"] else "unavailable")
+        audit_input("simulated" if simulated else "posted" if result["applied"] else "unavailable")
         return result
 
     # Use the same descriptor checks for every public asset URL. FileResponse

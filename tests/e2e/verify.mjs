@@ -7,6 +7,7 @@ import { once } from "node:events";
 import path from "node:path";
 import { chromium, launchOptions } from "./browser.mjs";
 import { verifyMapOverlayHardening, verifyUpdateBadges, verifyLocalHardware, screenshot as capture, assertNoHorizontalOverflow, verifyConstellationLayout, verifyHelperCards, verifyLive, verifyReadOnly, verifyFeedback, verifyLiveRecovery, verifyMobileActions, verifyMobileLandscape, verifyMobileModals } from "./regressions.mjs";
+import { verifyViewer } from "./viewer.mjs";
 
 import { verifyJobControls } from "./job-controls.mjs";
 import { verifySettings, verifySettingsDemo } from "./settings.mjs";
@@ -368,6 +369,7 @@ main()
       NODEHQ_HOST: "127.0.0.1",
       NODEHQ_ALIASES: '{"managed":"Managed host"}',
       TAILSCALE_ALLOWED_USERS: mode === "live" ? "operator@example.test" : "",
+      TAILSCALE_VIEWER_USERS: mode === "live" ? "observer@example.test" : "",
       FILE_BROWSER_ROOT: shared, NODEHQ_DB_PATH: ":memory:", TERMINAL_MODE: "sandbox",
       NODEHQ_DEMO: mode === "live" ? "0" : "1",
       NODEHQ_ALLOW_NO_AUTH: mode === "demo" ? "1" : "0",
@@ -399,7 +401,51 @@ try {
   await browser.close();
 }
 
+async function verifyOpaqueDemoControls(page) {
+  const cdp = await page.context().newCDPSession(page);
+  for (const theme of ["glacier", "slate", "dusk"]) {
+    await page.waitForSelector("body.theme-" + theme);
+    await page.waitForSelector('#demo-toggle[aria-pressed="true"]');
+    await page.waitForSelector("#clipboard-sheet .clip-card");
+    for (const [name, value] of [["prefers-reduced-transparency", "reduce"], ["prefers-contrast", "more"]]) {
+      await cdp.send("Emulation.setEmulatedMedia", { features: [{ name, value }] });
+      const query = `(${name}: ${value})`;
+      assert.ok(await page.evaluate(q => matchMedia(q).matches, query), query);
+      const surfaces = await page.evaluate(() => {
+        const luminance = rgb => {
+          const [r, g, b] = rgb.match(/\d+/g).map(channel => {
+            const c = Number(channel) / 255;
+            return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+          });
+          return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        };
+        return ["#demo-toggle", "#clipboard-sheet", "#clipboard-input", "#clipboard-ttl",
+                "#clipboard-pull-btn", "#clipboard-sheet .clip-card"].map(selector => {
+          const style = getComputedStyle(document.querySelector(selector));
+          const fg = luminance(style.color);
+          const bg = luminance(style.backgroundColor);
+          return { selector, background: style.backgroundColor, image: style.backgroundImage,
+            filter: style.backdropFilter, contrast: (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05) };
+        });
+      });
+      for (const surface of surfaces) {
+        const label = `${theme} ${query} ${surface.selector}`;
+        assert.match(surface.background, /^rgb\(/, label);
+        assert.equal(surface.image, "none", label);
+        assert.equal(surface.filter, "none", label);
+        assert.ok(surface.contrast >= 4.5, `${label} contrast ${surface.contrast}`);
+      }
+    }
+    await cdp.send("Emulation.setEmulatedMedia", { features: [] });
+    await page.click("#tab-btn-connections");
+    await page.click("#theme-cycle-btn");
+    await page.click("#tab-btn-files");
+  }
+  await cdp.detach();
+}
+
 async function verifyLiveWithHelpers(url) {
+  await verifyViewer(browser, url, screenshot, assertNoHorizontalOverflow);
   await verifyLive(browser, url, screenshot, assertNoHorizontalOverflow);
   await verifyHelperCards(browser, url, screenshot, assertNoHorizontalOverflow);
   await verifyHistoryRefresh(browser, url);
@@ -650,6 +696,7 @@ async function verifyDemo(BASE_URL) {
   await page.waitForFunction(() => document.getElementById("clipboard-history")?.textContent?.includes("NodeHQ v2 synced snippet"));
   await assertNoHorizontalOverflow(page, "files-1440x900");
   await screenshot(page, "v2-files-clipboard-1440x900.png");
+  await verifyOpaqueDemoControls(page);
 
   // Services & Blender Render
   await page.click("#tab-btn-services");
@@ -703,12 +750,12 @@ async function verifyDemo(BASE_URL) {
   const mErrors = [];
   mPage.on("pageerror", (e) => mErrors.push(String(e)));
 
-  await mPage.route("**/api/meta", route => route.fulfill({ status: 401, json: { detail: "Missing identity" } }));
+  await mPage.route("**/api/meta*", route => route.fulfill({ status: 401, json: { detail: "Missing identity" } }));
   await mPage.goto(BASE_URL);
   await mPage.waitForSelector("#connection-error");
   assert.ok(await mPage.locator(".mobile-bottom-nav").isHidden());
   assert.equal(await mPage.locator('[data-tab="local-ai"]:visible').count(), 0);
-  await mPage.unroute("**/api/meta");
+  await mPage.unroute("**/api/meta*");
   await mPage.goto(`${BASE_URL}/`, { waitUntil: "networkidle" });
   await mPage.waitForFunction(() => document.querySelectorAll(".hw-card").length === 6);
   await mPage.click("#other-nodes-toggle");

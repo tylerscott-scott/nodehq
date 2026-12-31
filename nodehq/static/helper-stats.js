@@ -217,7 +217,7 @@ export function pauseHelpers(fleet) {
   activePoll?.abort();
 }
 
-export function watchHelpers(grid, fleet, reloadFleet, started = startStatsRequest(), onDenied) {
+export function watchHelpers(grid, fleet, reloadFleet, started = startStatsRequest(), onDenied, { pollHost = true } = {}) {
   activePoll?.abort();
   const devices = new Map((fleet.devices || []).map(d => [d.id, d]));
   if (activeHistory) {
@@ -264,7 +264,7 @@ export function watchHelpers(grid, fleet, reloadFleet, started = startStatsReque
       const block = card.querySelector(".helper-stats");
       if (block && restored.has(device.id)) block.querySelector(".helper-values").innerHTML = rows(device.helper);
       cards.push({element: card, block, device});
-    } else if (!demo && device.is_self && !device.helper) {
+    } else if (pollHost && !demo && device.is_self && !device.helper) {
       hostCards.push({element: card, device});
     } else {
       if (demo && device.helper) {

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from unittest.mock import Mock
+
 import pytest
 
 from nodehq.main import create_app
@@ -50,6 +52,29 @@ def test_screen_input_demo_never_injects(enabled_client: TestClient, monkeypatch
     assert res.status_code == 200
     assert res.json()["applied"] is True
     assert len(calls) == 1
+
+
+def test_demo_and_live_pointer_limits_are_independent(enabled_client: TestClient, monkeypatch) -> None:
+    # Freeze only the pointer clock, leaving the test client's event loop running.
+    clock = Mock()
+    clock.monotonic.return_value = 100.0
+    monkeypatch.setattr(v2_hub, "time", clock)
+    pointer = Mock(return_value=True)
+    monkeypatch.setattr(v2_hub, "apply_macos_pointer_event", pointer)
+
+    def click(demo):
+        return enabled_client.post("/api/screen/input", params={"demo": demo}, json={"type": "click"})
+
+    for demo in (1, 0):
+        for _ in range(30):
+            assert click(demo).status_code == 200
+        assert click(demo).status_code == 429
+    assert click(1).status_code == 429
+    assert pointer.call_count == 30
+    clock.monotonic.return_value += 1
+    assert click(0).json()["applied"] is True
+    assert click(1).json()["applied"] is False
+    assert pointer.call_count == 31
 
 
 def test_screen_input_survives_injection_errors(enabled_client: TestClient, monkeypatch) -> None:

@@ -154,7 +154,7 @@ export function initJobControls({ state, apiFetch, apiUrl, showDeckToast, attach
   }, data => replaceSessions(data.sessions, data.revision));
 
   function refresh() {
-    if (state.liveTmux || state.demo) return poll.refresh();
+    if (!state.viewer && (state.liveTmux || state.demo)) return poll.refresh();
   }
 
   function applyCreation(sessions, revision) {

@@ -96,6 +96,8 @@ def test_hosted_demo_is_public_read_only_and_sanitized(settings) -> None:
     assert "AAA" not in blob
     files = client.get("/api/files/list", headers=headers).json()
     assert {e["name"] for e in files["entries"]} == {"Welcome.txt", "Fleet-notes.txt"}
+    notes = client.get("/api/files/download", params={"path": "Fleet-notes.txt"}, headers=headers)
+    assert "Alienware PC" in notes.text
     preview = client.get("/api/files/preview", params={"path": "Welcome.txt"}, headers=headers).json()
     assert "in memory only" in preview["content"]
     notes = client.get("/api/files/preview", params={"path": "Fleet-notes.txt"}, headers=headers).json()
