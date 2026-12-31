@@ -229,6 +229,11 @@ def _normalize_origin(origin: str) -> str | None:
         return None
 
 
+def _forwarded(headers: Headers) -> bool:
+    return any(key == "forwarded" or key.startswith(("tailscale-user-", "x-forwarded-"))
+               for key in map(str.lower, headers.keys()))
+
+
 async def _verify_device(conn: HTTPConnection, settings: Settings, peer: str | None, proxy: bool) -> None:
     if not settings.tailscale_allowed_devices:
         return
@@ -237,6 +242,10 @@ async def _verify_device(conn: HTTPConnection, settings: Settings, peer: str | N
     if proxy:
         forwarded = conn.headers.getlist("x-forwarded-for")
         peer = forwarded[0].strip() if len(forwarded) == 1 else None
+    elif _loopback_peer(peer) and _forwarded(conn.headers):
+        # The Docker probe is direct. A partial or ambiguous Serve request
+        # must never inherit the probe's listed loopback address.
+        peer = None
     client_ip = None
     if peer:
         try:
@@ -265,9 +274,7 @@ async def verify_host(conn: HTTPConnection, settings: Settings) -> str:
         if settings.hosted_demo:
             return origin
         if settings.allow_no_auth:
-            forwarded = any(key == "forwarded" or key.startswith(("tailscale-user-", "x-forwarded-"))
-                            for key in map(str.lower, headers.keys()))
-            if host not in LOOPBACK_HOSTS or not _loopback_peer(peer) or forwarded:
+            if host not in LOOPBACK_HOSTS or not _loopback_peer(peer) or _forwarded(headers):
                 raise HTTPException(403, "No-auth preview requires a direct loopback request")
             return origin
         if host.endswith(".ts.net"):

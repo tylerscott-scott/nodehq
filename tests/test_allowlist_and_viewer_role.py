@@ -51,7 +51,7 @@ def make_client(cfg: Settings, peer: str = "127.0.0.1") -> TestClient:
     return TestClient(create_app(cfg), base_url=ORIGIN, client=(peer, 42000))
 
 
-def denied_socket(client: TestClient, path: str, headers: dict[str, str]) -> None:
+def denied_socket(client: TestClient, path: str, headers: dict[str, str] | httpx.Headers) -> None:
     with pytest.raises(WebSocketDisconnect) as error:
         with client.websocket_connect("ws://localhost" + path, headers=headers):
             pytest.fail("Socket accepted before authorization")
@@ -714,3 +714,23 @@ def test_viewer_ai_rejects_unreviewed_fields(roles, monkeypatch):
         original = client.get("/api/local-ai?demo=1", headers=admin).json()
         assert original["models"]["switch_supported"] and original["models"]["models"][0]["unreviewed"] == 123
         assert original["hardware"]["unreviewed"] == 123
+
+
+@pytest.mark.parametrize("peer", ["127.0.0.1", "::ffff:127.0.0.1"])
+def test_docker_probe_does_not_admit_incomplete_forwarding(roles, peer):
+    cfg = replace(roles, tailscale_allowed_devices=("127.0.0.1", IP4))
+    with make_client(cfg, peer) as client:
+        token = {"X-API-Token": cfg.api_token}
+        assert client.get("/api/health").status_code == 200
+        assert client.get("/api/auth/me", headers=token).json()["role"] == "admin"
+        for fields in (
+            [("X-Forwarded-For", OTHER)],
+            [("X-Forwarded-Proto", "http"), ("X-Forwarded-For", IP4)],
+            [("X-Forwarded-Proto", "https"), ("X-Forwarded-Proto", "https"), ("X-Forwarded-For", OTHER)],
+            [("Forwarded", "for=" + OTHER)],
+            [("Tailscale-User-Login", ADMIN)],
+        ):
+            headers = httpx.Headers([*token.items(), *fields])
+            assert client.get("/api/health", headers=headers).status_code == 403
+            assert client.get("/api/auth/me", headers=headers).status_code == 403
+            denied_socket(client, "/ws/terminal?demo=1", headers)

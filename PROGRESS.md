@@ -1,6 +1,6 @@
 # Device allowlist and viewer access
 
-The draft now includes the 1.3 release changes and keeps Docker gateway isolation. Device checks normalize mapped addresses. Viewer responses project approved monitoring fields and the client skips admin-only polls. See [the upgrade notes](docs/RELEASE_NOTES_UNRELEASED.md) and BUG-295 through BUG-301.
+The draft now includes the 1.3 release changes and keeps Docker gateway isolation. Device checks normalize mapped addresses. Viewer responses project approved monitoring fields and the client skips admin-only polls. See [the upgrade notes](docs/RELEASE_NOTES_UNRELEASED.md) and BUG-295 through BUG-302.
 
 Owner review is pending. Before rollout, check the chosen device list against the Docker probe and a disposable Serve client. No live configuration was changed.
 
