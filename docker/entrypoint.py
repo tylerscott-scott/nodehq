@@ -1,11 +1,8 @@
 """Container entrypoint that keeps NodeHQ on loopback inside Docker.
 
-Docker delivers published-port traffic from the bridge gateway, not from
-127.0.0.1, and NodeHQ only trusts loopback peers (Tailscale Serve forwarding and
-the no-auth Demo preview both require one). So NodeHQ keeps its normal loopback
-bind on an internal port, and a small TCP forwarder listens on 0.0.0.0:8840 and
-connects to NodeHQ from 127.0.0.1. Compose publishes 8840 only on the host's
-loopback address.
+Compose publishes the bridge listener on host loopback. Only the bridge
+gateway may forward traffic to the app, which checks live credentials and
+handles local Demo requests as usual.
 
 Set NODEHQ_DOCKER_FORWARD=0 to skip the forwarder and run NodeHQ directly.
 Use import-devices to seed the volume from stdin instead of a legacy bind.
@@ -92,13 +89,23 @@ def _handle(client: socket.socket) -> None:
     upstream.close()
 
 
-def _forward() -> None:
-    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    server.bind(("0.0.0.0", PUBLIC_PORT))
-    server.listen(128)
+def _gateway(routes: str) -> str:
+    """Read Docker's IPv4 default gateway from the Linux routing table."""
+    for row in routes.splitlines()[1:]:
+        fields = row.split()
+        if (len(fields) >= 8 and fields[1] == fields[7] == "00000000"
+                and int(fields[3], 16) & 3 == 3 and fields[2] != "00000000"):
+            return socket.inet_ntoa(int(fields[2], 16).to_bytes(4, sys.byteorder))
+    raise SystemExit("Docker forwarding requires a bridge gateway.")
+
+
+def _forward(server: socket.socket, gateway: str) -> None:
     while True:
-        client, _ = server.accept()
+        client, peer = server.accept()
+        # Never turn another container into a trusted loopback peer.
+        if peer[0] != gateway:
+            client.close()
+            continue
         threading.Thread(target=_handle, args=(client,), daemon=True).start()
 
 
@@ -121,6 +128,13 @@ def main() -> None:
         os.execvp(args[0], args)
         return
 
+    gateway = _gateway(Path("/proc/net/route").read_text())
+    # A UDP connect selects the local bridge address without sending a packet.
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
+        route.connect((gateway, PUBLIC_PORT))
+        address = route.getsockname()[0]
+    server = socket.create_server((address, PUBLIC_PORT), backlog=128)
+
     env = dict(os.environ)
     env["NODEHQ_HOST"] = "127.0.0.1"
     env["NODEHQ_PORT"] = str(INTERNAL_PORT)
@@ -131,7 +145,7 @@ def main() -> None:
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    threading.Thread(target=_forward, daemon=True).start()
+    threading.Thread(target=_forward, args=(server, gateway), daemon=True).start()
     sys.exit(child.wait())
 
 

@@ -77,3 +77,26 @@ def test_stdin_import_is_atomic(tmp_path, monkeypatch):
     assert target.read_bytes() == original
     assert stat.S_IMODE(target.stat().st_mode) == 0o600
     assert list(tmp_path.iterdir()) == [target]
+
+
+def test_forwarder_only_accepts_bridge_gateway(monkeypatch):
+    from unittest.mock import Mock
+
+    gateway = "192.0.2.1"
+    sibling, host = Mock(), Mock()
+    listener, worker = Mock(), Mock()
+    listener.accept.side_effect = [(sibling, ("192.0.2.3", 40000)), (host, (gateway, 40001)), StopIteration]
+    monkeypatch.setattr(entrypoint.threading, "Thread", worker)
+    with pytest.raises(StopIteration):
+        entrypoint._forward(listener, gateway)
+    sibling.close.assert_called_once_with()
+    worker.assert_called_once_with(target=entrypoint._handle, args=(host,), daemon=True)
+    worker.return_value.start.assert_called_once_with()
+
+
+def test_forwarder_requires_bridge_route():
+    routes = "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n"
+    routes += "eth0 000200C0 00000000 0001 0 0 0 00FFFFFF 0 0 0\n"
+    with pytest.raises(SystemExit, match="gateway"):
+        entrypoint._gateway(routes)
+    assert entrypoint._gateway(routes + "eth0 00000000 010200C0 0003 0 0 0 00000000 0 0 0\n") == "192.0.2.1"

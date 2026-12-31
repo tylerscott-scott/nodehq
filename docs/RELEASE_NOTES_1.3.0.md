@@ -15,6 +15,7 @@
 
 ## Integration fixes
 
+- Docker Compose now isolates NodeHQ on a dedicated bridge. The forwarder accepts only the IPv4 bridge gateway and preserves live authentication. Rebuild with the updated Compose file, keep the host port on loopback and [check isolation](../README.md#docker-access). Follow the 1.2 import steps below before the first start.
 - Slate and Dusk now cover the new sheets, charts and map controls. Services fits on a phone in landscape. Connections explains what to check when the fleet is empty.
 - Device Options keeps the last fresh update count when discovery is inconclusive. The updates endpoint returns HTTP 503 with a five-second retry hint. Pending host reads leave the existing sparkline in place until it expires.
 - Activity accepts dotted device IDs and ignores empty timeline filters. Demo requests for terminal keys and transfers return HTTP 403 before body validation.

@@ -4,6 +4,7 @@ services:
     image: nodehq:1.3.0
     container_name: nodehq
     restart: unless-stopped
+    networks: [nodehq]
     ports:
       # Loopback only on the host. Put Tailscale Serve in front for tailnet access.
       - "127.0.0.1:8840:8840"
@@ -27,6 +28,13 @@ services:
       # Atomic saves create a sibling temporary file and rename it.
       - nodehq-config:/app/config
       - nodehq-data:/app/data
+
+networks:
+  nodehq:
+    driver: bridge
+    driver_opts:
+      # Keep outbound device access while blocking traffic between containers.
+      com.docker.network.bridge.enable_icc: "false"
 
 volumes:
   nodehq-config:

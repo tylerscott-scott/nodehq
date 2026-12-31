@@ -85,7 +85,7 @@ Grok Build and other PaaS hosts can publish a public sample dashboard without Ta
 
 ## Docker
 
-**Upgrading from 1.2?** [Import your device list](#upgrading-docker-from-12) before running the new container. For a fresh install, use the commands below. The non-root app listens on loopback inside the container. A TCP forwarder listens on all container interfaces. Compose publishes that port only on host loopback. Keep untrusted containers off this network and avoid host networking.
+**Upgrading from 1.2?** [Import your device list](#upgrading-docker-from-12) before running the new container. For a fresh install, use the commands below. Compose publishes only on host loopback and gives NodeHQ its own IPv4 bridge. It blocks traffic between containers while keeping outbound connections available.
 
 ```sh
 git clone https://github.com/tylerscott-scott/nodehq
@@ -114,7 +114,21 @@ docker compose run --build --rm --no-deps -T nodehq import-devices < devices.loc
 
 For an instant local demo preview, set `NODEHQ_DEMO=1` and `NODEHQ_ALLOW_NO_AUTH=1` in `.env` (or uncomment those lines in `docker-compose.yml`). That preview is simulated, and demo uploads and clipboard entries can still be changed. For a strictly read-only demo, also set `NODEHQ_HOSTED_DEMO=1`, start the container, and open `http://127.0.0.1:8840/`. For live use, leave Demo off, set `TAILSCALE_ALLOWED_USERS` in `.env`, and run `tailscale serve --bg --https=8840 http://127.0.0.1:8840` on the Docker host. Use Device Settings for display changes. Restart after changing Wake-on-LAN targets. Check status with `docker compose ps`.
 
-Keep the Compose port mapping on `127.0.0.1:8840` and never publish `8840` publicly: Docker's port forwarder makes outside traffic look like it came from loopback. Live Docker mode needs access to the host's Tailscale, and `tailscale serve` runs on the Docker host.
+Keep the host mapping on `127.0.0.1:8840`. The forwarder listens only on the container’s bridge address and accepts only the bridge gateway. It passes traffic to NodeHQ on container loopback, where protected live requests still require an allowed Serve identity or API token. Host processes can supply identity headers. Use a trusted host, keep the bridge dedicated to NodeHQ and avoid host networking. Forwarding requires an IPv4 default gateway.
+
+To check isolation, run these commands on the Docker host with NodeHQ running. The host health check must succeed. The second command uses the same image on Docker’s default bridge and must time out or report an unreachable destination. A successful connection fails the check.
+
+```sh
+curl --fail http://127.0.0.1:8840/api/health
+docker run --rm --network bridge --entrypoint python nodehq:1.3.0 -c '
+import errno, socket, sys
+with socket.socket() as probe:
+    probe.settimeout(3)
+    result = probe.connect_ex((sys.argv[1], 8840))
+    print(errno.errorcode.get(result, result))
+    sys.exit(result not in (errno.EAGAIN, errno.ETIMEDOUT, errno.EHOSTUNREACH, errno.ENETUNREACH))
+' "$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' nodehq)"
+```
 
 ## Prerequisites
 

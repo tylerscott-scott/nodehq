@@ -20,9 +20,9 @@ COPY docker/entrypoint.py /usr/local/bin/nodehq-docker-entrypoint
 USER nodehq
 EXPOSE 8840
 
-# /api/health needs no credentials. The check goes through the loopback forwarder.
+# /api/health needs no credentials. Check the app directly on container loopback.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8840/api/health', timeout=3).read()"]
+  CMD ["python", "-c", "import os, urllib.request; port = 8840 if os.getenv('NODEHQ_DOCKER_FORWARD') == '0' else 18840; urllib.request.urlopen(f'http://127.0.0.1:{port}/api/health', timeout=3).read()"]
 
 ENTRYPOINT ["python", "/usr/local/bin/nodehq-docker-entrypoint"]
 CMD ["nodehq"]
