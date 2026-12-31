@@ -20,6 +20,16 @@
   <meta name="twitter:card" content="summary_large_image" />
   <link rel="stylesheet" href="/static/styles.css" />
   <link rel="stylesheet" href="/static/helper-stats.css" />
+  <link rel="stylesheet" href="/static/history-charts.css" />
+  <link rel="stylesheet" href="/static/card-sparklines.css" />
+  <link rel="stylesheet" href="/static/hardware-health.css" />
+  <link rel="stylesheet" href="/static/updates-panel.css" />
+  <link rel="stylesheet" href="/static/device-times.css" />
+  <link rel="stylesheet" href="/static/job-controls.css" />
+  <link rel="stylesheet" href="/static/alerts-timeline.css" />
+  <link rel="stylesheet" href="/static/settings-sheet.css" />
+  <link rel="stylesheet" href="/static/map-overlays.css" />
+  <link rel="modulepreload" href="/static/map-overlays.js" />
 </head>
 <body class="theme-glacier">
   <div class="wallpaper-layer" aria-hidden="true"></div>
@@ -35,6 +45,14 @@
       </div>
 
       <div class="topbar-right">
+        <button type="button" class="top-pill" id="activity-open" aria-haspopup="dialog"
+                aria-controls="activity-sheet" aria-label="Activity &amp; Alerts" disabled>
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+               stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M5.5 10a6.5 6.5 0 0 1 13 0c0 5 2.5 5.1 2.5 7H3c0-1.9 2.5-2 2.5-7ZM10 20a2.4 2.4 0 0 0 4 0M12 2v1"/>
+          </svg>
+          <span>Activity</span> <span id="activity-badge" aria-hidden="true" hidden></span>
+        </button>
         <button type="button" class="top-pill mode-toggle" id="demo-toggle" disabled aria-pressed="false" title="Toggle Demo / Live mode">
           <span class="status-dot dot-gray" id="mode-dot"></span>
           <span id="mode-label">—</span>
@@ -44,11 +62,19 @@
           <span>Tailscale</span>
         </span>
         <button type="button" class="top-pill mob-only-btn" id="mob-theme-btn">Theme</button>
+        <button type="button" class="top-icon-btn" id="settings-open-btn" aria-haspopup="dialog" aria-controls="settings-dialog" aria-label="Device settings" title="Device settings">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="4" y1="7" x2="20" y2="7" />
+            <circle cx="9" cy="7" r="2.2" fill="currentColor" />
+            <line x1="4" y1="17" x2="20" y2="17" />
+            <circle cx="15" cy="17" r="2.2" fill="currentColor" />
+          </svg>
+        </button>
         <span class="top-clock mono" id="top-clock">--:--</span>
       </div>
     </header>
 
-    <div class="deck-body">
+    <div class="deck-body" tabindex="0">
       <!-- Desktop Floating Frosted-Glass Left Icon Rail -->
       <aside class="left-rail glass-pill" aria-label="NodeHQ Navigation">
         <button class="rail-btn active" data-tab="connections" id="tab-btn-connections" title="Connections" aria-label="Connections">
@@ -109,6 +135,10 @@
             <button type="button" class="view-switch-btn active" data-view="library" role="tab" aria-selected="true">Library</button>
           </div>
 
+          <section class="glass-card" id="live-hardware" aria-labelledby="host-heading" hidden>
+            <h2 class="card-h2" id="host-heading">Host hardware</h2>
+            <div class="hardware-health"></div>
+          </section>
           <div class="connections-layout">
             <div class="device-grid" id="fleet-grid"></div>
 
@@ -125,7 +155,7 @@
                   </div>
                   <div class="side-head-btns">
                     <button type="button" class="mini-circle-btn" id="side-refresh-btn" title="Refresh Telemetry" aria-label="Refresh">↻</button>
-                    <button type="button" class="pill-btn" id="side-open-local-ai">Open ↗</button>
+                    <button type="button" class="pill-btn" id="side-open-local-ai" aria-label="Open Local AI">Local AI</button>
                   </div>
                 </div>
 
@@ -160,13 +190,13 @@
                 <!-- 24h Local Economics Block -->
                 <div class="side-metric-block" id="side-local-ai-savings">
                   <div class="side-row-head">
-                    <span class="side-peer"><span class="status-dot dot-green"></span><strong>24h Local Savings</strong></span>
+                    <span class="side-peer"><span class="status-dot dot-info"></span><strong>24h Local Savings</strong></span>
                     <span class="side-tag" id="side-savings-badge">—</span>
                   </div>
                   <div class="side-two-col">
                     <div>
                       <div class="side-k">Cloud $ Saved</div>
-                      <div class="side-v mono accent-mint" id="side-saved-usd">—</div>
+                      <div class="side-v mono accent-text" id="side-saved-usd">—</div>
                     </div>
                     <div>
                       <div class="side-k">Local Tokens</div>
@@ -178,14 +208,14 @@
                 <!-- Compact Model Switcher + Throughput Test -->
                 <div class="side-controls" id="side-local-ai-controls">
                   <select id="side-model-select" disabled class="glass-select" aria-label="Active local model"></select>
-                  <button type="button" class="pill-btn pill-btn-mint" id="side-speedtest-btn">Run Throughput Test</button>
+                  <button type="button" class="pill-btn pill-btn-primary" id="side-speedtest-btn">Run Throughput Test</button>
                 </div>
                 <div class="side-speed-result mono hidden" id="side-speed-result"></div>
               </article>
 
               <!-- Compact Pill Card 1: Blender Render Monitor -->
               <button type="button" class="glass-card side-pill-card" id="side-blender-card" data-blender hidden>
-                <span class="pill-icon pill-icon-amber" aria-hidden="true">◈</span>
+                <span class="pill-icon pill-icon-info" aria-hidden="true">◈</span>
                 <div class="pill-card-body">
                   <strong id="side-blender-title">Blender</strong>
                   <span class="side-k mono" id="side-blender-sub">No render configured</span>
@@ -196,7 +226,7 @@
 
               <!-- Compact Pill Card 2: Constellation & Quick Actions -->
               <button type="button" class="glass-card side-pill-card" id="side-constellation-card">
-                <span class="pill-icon pill-icon-mint" aria-hidden="true">⌘</span>
+                <span class="pill-icon pill-icon-accent" aria-hidden="true">⌘</span>
                 <div class="pill-card-body">
                   <strong>Tailnet Constellation</strong>
                   <span class="side-k">Live mesh map, WoL &amp; Quick Actions</span>
@@ -209,14 +239,17 @@
             <button type="button" class="job-chip" id="job-blender" data-blender hidden data-jump="services">
               <span class="job-k">Blender</span>
               <strong id="job-blender-text">—</strong>
+              <span class="job-progress" hidden></span>
             </button>
             <button type="button" class="job-chip" id="job-coding" data-jump="terminal">
-              <span class="job-k">Coding</span>
+              <span class="job-k">Terminal</span>
               <strong id="job-coding-text">Open terminal</strong>
+              <span class="job-progress" hidden></span>
             </button>
             <button type="button" class="job-chip" id="job-local-ai" data-jump="local-ai">
               <span class="job-k">Local AI</span>
               <strong id="job-local-ai-text">-- tok/s</strong>
+              <span class="job-progress" hidden></span>
             </button>
           </div>
         </section>
@@ -227,14 +260,14 @@
             <div>
               <div class="badge-row">
                 <span class="glass-badge" id="local-ai-source-badge">—</span>
-                <span class="glass-badge badge-mint" id="local-ai-status-badge">—</span>
+                <span class="glass-badge badge-active" id="local-ai-status-badge">—</span>
               </div>
               <h1 class="hero-title" id="local-ai-model-name">Local model</h1>
               <p class="hero-sub" id="local-ai-model-sub">—</p>
             </div>
             <div class="hero-actions">
               <select id="local-ai-model-select" disabled class="glass-select" aria-label="Switch local model"></select>
-              <button type="button" class="pill-btn pill-btn-mint" id="run-speedtest-btn">Run Throughput Test</button>
+              <button type="button" class="pill-btn pill-btn-primary" id="run-speedtest-btn">Run Throughput Test</button>
             </div>
           </div>
 
@@ -243,13 +276,13 @@
               <strong>Local AI server unavailable</strong>
               <p class="side-k" id="local-ai-offline-msg">Check the server at LOCAL_LLM_URL, or switch to Demo mode.</p>
             </div>
-            <button type="button" class="pill-btn pill-btn-mint" id="switch-to-demo-btn">Switch to Demo Mode</button>
+            <button type="button" class="pill-btn pill-btn-primary" id="switch-to-demo-btn">Switch to Demo Mode</button>
           </div>
 
           <div class="kpi-grid">
             <article class="glass-card kpi-card">
               <span class="side-k">Generation Speed</span>
-              <div class="kpi-num-row"><span class="kpi-num mono accent-mint" id="kpi-gen-tps">--</span><span class="side-k">tok/s</span></div>
+              <div class="kpi-num-row"><span class="kpi-num mono accent-text" id="kpi-gen-tps">--</span><span class="side-k">tok/s</span></div>
               <span class="side-k mono" id="kpi-speedup"></span>
               <span class="side-k" id="kpi-gen-tps-source" hidden></span>
             </article>
@@ -279,7 +312,7 @@
               <div class="card-head-row">
                 <div>
                   <span class="side-k">24H LOCAL ECONOMICS · SQLITE</span>
-                  <div class="kpi-num-row"><span class="kpi-num mono accent-mint" id="savings-usd">—</span><span class="side-k">Cloud API $ Saved</span></div>
+                  <div class="kpi-num-row"><span class="kpi-num mono accent-text" id="savings-usd">—</span><span class="side-k">Cloud API $ Saved</span></div>
                 </div>
                 <span class="glass-badge" id="savings-mode-badge">—</span>
               </div>
@@ -297,7 +330,7 @@
                   <span class="side-k">GENERATION THROUGHPUT</span>
                   <h2 class="card-h2" id="speedtest-headline">Ready to benchmark</h2>
                 </div>
-                <span class="glass-badge badge-mint" id="speedtest-badge">Idle</span>
+                <span class="glass-badge badge-idle" id="speedtest-badge">Idle</span>
               </div>
               <p class="side-k mono" id="speedtest-meta">Click "Run Throughput Test" to measure peak, average, prefill &amp; speculative draft acceptance.</p>
               <div class="speed-bars" id="speedtest-bars"></div>
@@ -330,7 +363,7 @@
                 </div>
                 <span class="glass-badge" id="hw-source-badge">—</span>
               </div>
-              <div class="stack-list" id="hw-metrics"></div>
+              <div class="hardware-health" id="hw-metrics"></div>
             </article>
           </div>
         </section>
@@ -343,13 +376,20 @@
               <p class="hero-sub">Live peer topology, Direct vs DERP relay paths &amp; rolling ping sparklines</p>
             </div>
             <div class="hero-actions">
-              <button type="button" class="pill-btn pill-btn-mint hidden" id="wol-device-btn">Wake device (WoL)</button>
+              <button type="button" class="pill-btn pill-btn-primary hidden" id="wol-device-btn">Wake device (WoL)</button>
             </div>
           </div>
 
           <article class="glass-card constellation-card">
+            <div class="map-overlays" id="map-overlays" role="radiogroup" aria-label="Map labels">
+              <label><input type="radio" name="map-overlay" value="host" checked /><span>Host</span></label>
+              <label><input type="radio" name="map-overlay" value="ip" /><span>IP</span></label>
+              <label><input type="radio" name="map-overlay" value="wifi" /><span>Wi-Fi</span></label>
+              <label><input type="radio" name="map-overlay" value="latency" /><span>Latency</span></label>
+              <label><input type="radio" name="map-overlay" value="mac" /><span>MAC</span></label>
+            </div>
             <p id="constellation-empty" class="empty-state" role="status" hidden></p>
-            <svg id="constellation-svg" class="constellation-svg" viewBox="0 0 920 540" role="group" aria-label="Tailnet Constellation Map"></svg>
+            <svg id="constellation-svg" class="constellation-svg" viewBox="0 0 920 540" role="group" aria-label="Tailnet devices"></svg>
           </article>
 
           <div class="two-col-grid">
@@ -384,11 +424,11 @@
                 <line x1="12" y1="19" x2="20" y2="19"/>
               </svg>
             </div>
-            <span class="glass-badge badge-mint term-demo-badge">Read-only demo</span>
+            <span class="glass-badge badge-accent term-demo-badge">Read-only demo</span>
             <h2 class="term-demo-title">Terminal is turned off in the read-only demo</h2>
             <p class="term-demo-copy">Install NodeHQ to use it on your own machines over Tailscale.</p>
             <div class="term-demo-actions">
-              <a class="pill-btn pill-btn-mint term-demo-cta" id="term-demo-install-link"
+              <a class="pill-btn pill-btn-primary term-demo-cta" id="term-demo-install-link"
                  href="https://github.com/tylerscott-scott/nodehq#quick-start-30-seconds"
                  target="_blank" rel="noopener noreferrer">
                 <span>Install NodeHQ</span>
@@ -403,6 +443,15 @@
             <aside class="glass-card term-sidebar">
               <h2 class="card-h2">Sessions</h2>
               <div class="stack-list" id="term-session-list"></div>
+              <template id="term-session-row">
+                <div class="session-row">
+                  <button type="button" class="session-btn">
+                    <span class="session-name"></span><span class="session-windows"></span>
+                    <span class="job-progress" hidden></span>
+                  </button>
+                  <button type="button" class="session-stop" aria-haspopup="dialog">Stop</button>
+                </div>
+              </template>
               <form class="inline-form" id="new-session-form">
                 <input type="text" id="new-session-name" class="glass-input" placeholder="new-session" maxlength="32" aria-label="New session name" />
                 <button type="submit" class="pill-btn">Create</button>
@@ -435,9 +484,9 @@
 
               <div class="term-target mono" id="term-active-label" role="status">No session attached</div>
               <form class="term-input-form" id="term-input-form">
-                <span class="accent-mint mono">$</span>
+                <span class="accent-text mono">$</span>
                 <input type="text" id="term-input" class="term-input mono" placeholder="Type a command" autocomplete="off" aria-label="Terminal command" />
-                <button type="submit" class="pill-btn pill-btn-mint">Run</button>
+                <button type="submit" class="pill-btn pill-btn-primary">Run</button>
               </form>
             </div>
           </div>
@@ -469,15 +518,15 @@
                   <option value="300">5 min</option>
                   <option value="3600">1 h</option>
                 </select>
-                <button type="button" class="pill-btn pill-btn-mint" id="clipboard-push-btn">Send</button>
+                <button type="button" class="pill-btn pill-btn-primary" id="clipboard-push-btn">Send</button>
               </div>
               <div id="clipboard-history" aria-label="Clipboard history" role="region"></div>
               <dialog id="clipboard-editor" aria-labelledby="clip-edit-title">
                 <h3 id="clip-edit-title">Edit pinned clip</h3>
-                <textarea rows="5" class="glass-input" aria-label="Edit clip text" autocomplete="off" spellcheck="false"></textarea>
+                <textarea id="clip-edit-text" rows="5" class="glass-input" aria-label="Edit clip text" autocomplete="off" spellcheck="false"></textarea>
                 <div class="clip-tools">
                   <button type="button" id="clip-cancel">Cancel</button>
-                  <button type="button" id="clip-save" class="pill-btn pill-btn-mint">Save</button>
+                  <button type="button" id="clip-save" class="pill-btn pill-btn-primary">Save</button>
                 </div>
                 <div role="alert"></div>
               </dialog>
@@ -490,11 +539,11 @@
                     <h2 class="card-h2">NodeHQ Upload</h2>
                     <p class="side-k">Chunked upload with SHA-256 verification</p>
                   </div>
-                  <span class="glass-badge badge-mint" id="upload-status-badge">Ready</span>
+                  <span class="glass-badge" id="upload-status-badge">Ready</span>
                 </div>
                 <div class="inline-form">
                   <input type="file" id="nodehq-file-input" class="glass-input" aria-label="Select file to upload" />
-                  <button type="button" class="pill-btn pill-btn-mint" id="nodehq-upload-btn">Upload</button>
+                  <button type="button" class="pill-btn pill-btn-primary" id="nodehq-upload-btn">Upload</button>
                 </div>
                 <div class="thin-bar" style="margin-top:10px"><div class="thin-bar-fill" id="upload-progress-bar" style="width:0%"></div></div>
                 <p class="side-k mono" id="upload-feedback">Choose a file up to 256 MiB.</p>
@@ -507,7 +556,7 @@
                 <div class="tx-dropzone" id="transfer-dropzone" aria-describedby="transfer-dropzone-hint">
                   <svg class="tx-drop-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4m0 0-4 4m4-4 4 4M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
                   <p class="tx-drop-title" id="transfer-dropzone-hint">Drop files here</p>
-                  <button type="button" class="pill-btn pill-btn-mint" id="transfer-pick-btn">Choose files</button>
+                  <button type="button" class="pill-btn pill-btn-primary" id="transfer-pick-btn">Choose files</button>
                   <input type="file" id="transfer-file-input" class="tx-file-input" multiple aria-label="Choose files to transfer" tabindex="-1" />
                 </div>
                 <p class="tx-notice" id="transfer-notice" role="status" hidden>Read-only demo. Transfers are off.</p>
@@ -550,7 +599,7 @@
             </div>
             <div class="hero-actions">
               <button type="button" class="pill-btn" id="screen-refresh-btn">Refresh</button>
-              <button type="button" class="pill-btn pill-btn-mint" id="screen-auto-btn" aria-pressed="true">Auto: ON</button>
+              <button type="button" class="pill-btn pill-btn-primary" id="screen-auto-btn" aria-pressed="true">Auto: ON</button>
               <a class="pill-btn hidden" id="screen-vnc-link" href="#" target="_blank" rel="noopener noreferrer">Open VNC</a>
             </div>
           </div>
@@ -570,7 +619,7 @@
             <article class="glass-card trackpad-card">
               <div class="card-head-row">
                 <h2 class="card-h2">Touch Trackpad</h2>
-                <span class="glass-badge badge-mint mono" id="trackpad-feedback" role="status">Ready</span>
+                <span class="glass-badge mono" id="trackpad-feedback" role="status">Ready</span>
               </div>
               <div class="trackpad-surface" id="trackpad-surface" tabindex="0" role="application" aria-label="Touch trackpad surface">
                 <span class="trackpad-hint">Drag to move · Tap to click</span>
@@ -602,7 +651,7 @@
                 <span class="side-k">BLENDER RENDER MONITOR · READ-ONLY</span>
                 <h2 class="card-h2" id="blender-project-title">Blender Render</h2>
               </div>
-              <span class="glass-badge badge-mint" id="blender-status-badge">—</span>
+              <span class="glass-badge badge-active" id="blender-status-badge">—</span>
             </div>
             <div class="mini-three-grid mono" style="margin:12px 0">
               <div class="sub-box"><span class="side-k">Frames</span><strong id="blender-frames">—</strong></div>
@@ -632,6 +681,26 @@
     <button type="button" class="mob-nav-btn" id="mob-bottom-search-btn" aria-haspopup="dialog" aria-controls="cmd-modal"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/></svg><span>Search</span></button>
   </nav>
 
+  <dialog id="history-sheet" aria-labelledby="history-title">
+    <div class="history-head">
+      <div>
+        <h2 id="history-title">History</h2>
+        <div id="history-device"></div>
+      </div>
+      <form method="dialog"><button autofocus>Done</button></form>
+    </div>
+    <div class="history-controls">
+      <div class="history-period" role="group" aria-label="Time window">
+        <button type="button" data-window="15m" aria-pressed="false">15m</button>
+        <button type="button" data-window="1h" aria-pressed="true">1h</button>
+        <button type="button" data-window="6h" aria-pressed="false">6h</button>
+      </div>
+      <span id="history-range"></span>
+    </div>
+    <div id="history-status" role="status"></div>
+    <div id="history-plots"></div>
+  </dialog>
+
   <!-- ⌘K Command Palette (Desktop) / Quick-Action Bottom Sheet (Mobile) -->
   <dialog class="cmd-backdrop" id="cmd-modal" aria-labelledby="cmd-dialog-title">
     <div class="cmd-sheet" id="cmd-sheet">
@@ -640,7 +709,12 @@
         <div class="cmd-device-name" id="cmd-device-name"></div>
         <div class="cmd-device-sub" id="cmd-device-sub"></div>
         <div class="cmd-device-meta mono" id="cmd-device-meta"></div>
+        <div id="cmd-device-times"></div>
       </div>
+      <section id="updates-panel" aria-labelledby="updates-title" tabindex="0" hidden>
+        <h2 id="updates-title">Updates &amp; Uptime</h2>
+        <div id="updates-body" aria-live="polite" aria-atomic="true"></div>
+      </section>
       <div class="cmd-header">
         <span id="cmd-dialog-title" class="sr-only">NodeHQ Quick Actions</span>
         <input type="text" id="cmd-filter-input" aria-controls="cmd-list" class="cmd-input" placeholder="Search quick actions" autocomplete="off" aria-label="Filter quick actions" />
@@ -656,8 +730,95 @@
     </div>
   </dialog>
 
+  <dialog id="activity-sheet" aria-labelledby="activity-title">
+    <header>
+      <h2 id="activity-title">Activity &amp; Alerts</h2>
+      <button type="button" id="activity-close" autofocus>Done</button>
+    </header>
+    <div class="activity-body">
+      <section aria-labelledby="delivery-title">
+        <h3 id="delivery-title">Alert delivery</h3>
+        <p id="activity-channels">Checking channels…</p>
+        <label class="activity-toggle">Browser notifications
+          <input type="checkbox" role="switch" id="activity-notify" aria-describedby="activity-hint" disabled />
+        </label>
+        <p id="activity-hint"></p>
+        <button type="button" id="activity-test" disabled>Send test alert</button>
+        <p id="activity-result" role="status"></p>
+      </section>
+      <section aria-labelledby="timeline-title">
+        <h3 id="timeline-title">Timeline</h3>
+        <div class="activity-filters">
+          <select id="activity-kind" aria-label="Event type">
+            <option value="">All activity</option>
+            <option value="unread">Unacknowledged</option>
+            <option value="alert">Alerts</option>
+            <option value="device">Devices</option>
+            <option value="job">Jobs</option>
+            <option value="terminal">Terminal</option>
+            <option value="transfer">Transfers</option>
+            <option value="wake">Wake</option>
+            <option value="audit">Audit</option>
+          </select>
+          <select id="activity-device" aria-label="Device"><option value="">All devices</option></select>
+        </div>
+        <p id="activity-error" role="alert"></p>
+        <p id="activity-empty" role="status">Loading activity…</p>
+        <ol id="activity-list"></ol>
+      </section>
+    </div>
+  </dialog>
+
+  <!-- Device Settings Sheet (Names, Icons & Groups) -->
+  <dialog class="settings-dialog" id="settings-dialog" aria-labelledby="settings-title" aria-describedby="settings-sub">
+    <div class="settings-head">
+      <div class="settings-title-wrap">
+        <h2 class="settings-title" id="settings-title">Device Settings</h2>
+        <p class="settings-sub" id="settings-sub">Edit display names, hardware icons, and groups without editing devices.local.json.</p>
+      </div>
+      <button type="button" class="settings-close-btn" id="settings-close-btn" aria-label="Close settings">&times;</button>
+    </div>
+
+    <div class="settings-body" id="settings-body" tabindex="0">
+      <div class="settings-banner" id="settings-demo-banner" role="status" hidden>
+        <span><strong>Demo mode preview</strong> — settings are read-only here. Switch to Live mode on your tailnet to save changes.</span>
+      </div>
+      <div class="settings-banner settings-banner-error" id="settings-error-banner" role="alert" hidden></div>
+      <div class="settings-loading" id="settings-loading" role="status" hidden>Loading device settings…</div>
+      <fieldset class="settings-list" id="settings-device-list" aria-label="Device overrides"></fieldset>
+
+      <div class="stg-add-box" id="settings-add-box" hidden>
+        <label class="stg-label" for="settings-add-key">Add device override by hostname</label>
+        <div class="stg-add-row">
+          <input type="text" id="settings-add-key" class="stg-input mono" placeholder="e.g. build-node" maxlength="128" autocomplete="off" />
+          <button type="button" class="stg-btn" id="settings-add-btn">Add Device</button>
+        </div>
+        <p class="stg-field-error" id="settings-add-error" hidden></p>
+      </div>
+    </div>
+
+    <div class="settings-foot">
+      <div class="settings-foot-left">
+        <button type="button" class="stg-btn" id="settings-reset-btn" disabled>Reset</button>
+        <button type="button" class="stg-btn" id="settings-cancel-btn">Cancel</button>
+      </div>
+      <div class="settings-foot-right">
+        <button type="button" class="stg-btn stg-btn-primary" id="settings-save-btn" disabled>Save Changes</button>
+      </div>
+    </div>
+  </dialog>
+
   <div class="deck-toast mono hidden" id="deck-toast" role="status" aria-live="polite"><span id="service-toast"></span></div>
   <div class="deck-toast mono hidden" id="wol-toast" role="status"></div>
+
+  <dialog id="stop-sheet" aria-labelledby="stop-title" aria-describedby="stop-description">
+    <h2 id="stop-title">Stop session ‘<bdi id="stop-name"></bdi>’?</h2>
+    <p id="stop-description">Commands in unshared windows may stop. Unsaved work may be lost.</p>
+    <div class="stop-actions">
+      <button type="button" id="stop-cancel" autofocus>Cancel</button>
+      <button type="button" id="stop-confirm">Stop Session</button>
+    </div>
+  </dialog>
 
   <script type="module" src="/static/app.js"></script>
 </body>

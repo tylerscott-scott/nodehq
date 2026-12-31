@@ -145,6 +145,8 @@ async function checkMap(page, expected = captions, links = null) {
     const bounds = svg.getBoundingClientRect();
     const issues = [];
     const labels = [...svg.querySelectorAll("text")];
+    if (innerWidth === 768 && labels.some(el => parseFloat(getComputedStyle(el).fontSize) * el.getScreenCTM().a < 10))
+      issues.push("tablet map text below 10px");
     const nodes = [...svg.querySelectorAll(".const-node")];
     const ids = nodes.map(n => n.dataset.nodeId);
     if (JSON.stringify(ids.sort()) !== JSON.stringify(Object.keys(expected).sort())) issues.push("wrong nodes " + ids);
@@ -172,9 +174,9 @@ async function checkMap(page, expected = captions, links = null) {
       if (hit.width < 44 || hit.height < 44) issues.push("small map target");
     }
     const connectors = svg.querySelector(".const-connectors");
-    const mask = svg.querySelector("mask#const-clearance");
-    const holes = [...svg.querySelectorAll('#const-clearance rect[fill="black"]')].map(rect => rect.getBBox());
-    const masked = el => getComputedStyle(el).maskImage.includes("#const-clearance");
+    const mask = svg.querySelector("mask#const-label-mask");
+    const holes = [...svg.querySelectorAll('#const-label-mask rect[fill="black"]')].map(rect => rect.getBBox());
+    const masked = el => getComputedStyle(el).maskImage.includes("#const-label-mask");
     if (!mask || !connectors || !masked(connectors) ||
         ![...svg.querySelectorAll(".const-pill line, .const-pulse")].every(masked))
       issues.push("unmasked connector");
@@ -395,11 +397,18 @@ async function checkKeyboard(page, trigger) {
   if (device) {
     assert.equal(await page.textContent(".cmd-item.selected .cmd-item-title"), "Wake Alienware PC (Wake-on-LAN)");
   }
+  const wrap = async key => {
+    await page.keyboard.press(key);
+    if (await page.locator("#updates-panel:focus").count()) {
+      assert.ok(device);
+      await page.keyboard.press(key);
+    }
+  };
   await input.focus();
-  await page.keyboard.press("Shift+Tab");
+  await wrap("Shift+Tab");
   assert.ok(await page.locator(".cmd-item:last-child:focus").count());
   await assertSelection(page.locator(".cmd-item:focus"));
-  await page.keyboard.press("Tab");
+  await wrap("Tab");
   assert.ok(await input.evaluate(el => el === document.activeElement));
   await assertSelection(page.locator(".cmd-item:last-child"));
   // Start a new search at the first row and retain the original arrow-wrap checks.
@@ -690,6 +699,7 @@ async function verify(page, width, origin, runRecovery) {
     for (const {id, name} of fleetData.devices) {
       const selector = '[data-device-id="' + id + '"] ';
       const actions = [".hw-star[data-star=" + id + "]", ".hw-qr", "[data-menu-device=" + id + "]"];
+      if (view === "live" && id === "studio") actions.push("[data-history]");
       if (view !== "library") actions.push(id === "studio" ? '[data-jump="terminal"]' : '[data-jump="files"]');
       if (id === "pc" && (view !== "library" || width > 640)) actions.push('[data-wol="pc"]');
       await requireControls(page, ...actions.map(action => selector + action));
@@ -714,7 +724,10 @@ async function verify(page, width, origin, runRecovery) {
       assert.ok(await page.locator(".hw-card-top").evaluateAll(rows => rows.every(row => {
         const dots = row.querySelector(".hw-dots-btn").getBoundingClientRect();
         const status = row.querySelector(".hw-status-pill").getBoundingClientRect();
-        return status.top >= dots.top && status.bottom <= dots.bottom;
+        const qr = row.querySelector(".hw-qr").getBoundingClientRect();
+        const star = row.querySelector(".hw-star").getBoundingClientRect();
+        return status.top >= dots.top && status.bottom <= dots.bottom && status.right <= dots.left &&
+          qr.right <= star.left && [qr, star].every(b => b.top >= status.bottom || b.left >= status.right);
       })), "device options wrapped");
     } else {
       await requireControls(page, '[data-wol="pc"]', '[data-device-id="studio"] [data-jump="terminal"]',
@@ -759,15 +772,15 @@ async function verify(page, width, origin, runRecovery) {
   await checkSheet(page);
   await checkLayout(page, "device menu");
   await tap('.cmd-item:has-text("Copy Address")');
-  await page.waitForSelector('#deck-toast:text-is("Copied Mac Studio address: studio.invalid")');
-  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), "studio.invalid");
+  await page.waitForSelector('#deck-toast:text-is("Copied Mac Studio address: 100.64.10.11")');
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), "100.64.10.11");
   await checkLayout(page, "toast");
   await tap("#other-nodes-toggle");
   await tap('[data-menu-device="build"]');
   await checkSheet(page);
   await tap('.cmd-item:has-text("Copy Address")');
   await page.waitForSelector('#deck-toast:text-is("No address available for Shared build workstation")');
-  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), "studio.invalid");
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), "100.64.10.11");
   await tap('[data-menu-device="build"]');
   await tap('.cmd-item:has-text("Star Shared build workstation")');
   await page.waitForSelector('#deck-toast:text-is("Starred Shared build workstation")');
@@ -1064,7 +1077,7 @@ async function checkNodeSelection(page) {
 }
 
 async function checkTerminalReflow(page, session, snapshot) {
-  const count = page.locator('.session-btn[data-session="' + session + '"] span:last-child');
+  const count = page.locator('.session-btn[data-session="' + session + '"] .session-windows');
   assert.equal(await count.textContent(), "1w");
   assert.ok(await count.evaluate(el => {
     const range = new Range();
@@ -1267,15 +1280,21 @@ async function verifyRecovery(page, sockets, tab, origin) {
   });
   const session = "project-integration-development";
   const host = "studio-sample-workstation-02.office.example.invalid";
-  let attach, snapshot;
+  const sessions = ["example", session].map((name, i) => ({
+    name, session_id: "$" + i, generation: "42-90-100", mode: "tmux", windows: 1, can_stop: true,
+  }));
+  await page.route("**/api/terminal/sessions?*", route => route.fulfill({json: {sessions}}));
+  let snapshot;
   await page.routeWebSocket("**/ws/terminal?*", ws => {
-    attach = (host, session) => {
-      ws.send(JSON.stringify({ type: "attached", session, mode: "tmux", host,
-        cwd: "/example".repeat(24), lines: ["Attached"], sessions: [{name: session, windows: 1}] }));
-      snapshot = lines => ws.send(JSON.stringify({type: "snapshot", session, lines}));
-      ws.send(JSON.stringify({ type: "snapshot", session, lines: ["Attached", "New output"] }));
-    };
-    attach("sample", "example");
+    const params = new URL(ws.url()).searchParams;
+    const entry = sessions.find(s => s.name === params.get("session"));
+    assert.equal(params.get("session_id"), entry.session_id);
+    assert.equal(params.get("generation"), entry.generation);
+    const identity = {session: entry.name, pane_id: "%3"};
+    ws.send(JSON.stringify({ type: "attached", ...entry, ...identity, host: entry.name === session ? host : "sample",
+      cwd: "/example".repeat(24), lines: ["Attached"], sessions }));
+    snapshot = lines => ws.send(JSON.stringify({type: "snapshot", ...identity, lines}));
+    snapshot(["Attached", "New output"]);
   });
   const keys = [];
   await page.route("**/api/terminal/key?*", route => {
@@ -1301,10 +1320,12 @@ async function verifyRecovery(page, sockets, tab, origin) {
     assert.ok(await page.isDisabled(id), id);
   }
   assert.deepEqual(forbidden, []);
-  await tab("terminal", '#term-output:has-text("New output")', false);
+  await tab("terminal", '.session-btn[data-session="example"]', false);
+  await page.tap('.session-btn[data-session="example"]');
+  await page.waitForSelector('#term-output:has-text("New output")');
   assert.equal(await page.textContent("#term-active-label"), "sample · example");
   await checkPrompt(page, "TMUX");
-  attach(host, session);
+  await page.tap('.session-btn[data-session="' + session + '"]');
   await page.waitForSelector('#term-active-label:text-is("' + host + ' · ' + session + '")');
   await page.waitForSelector('#term-output:has-text("New output")');
   assert.equal(await page.textContent("#term-active-label"), host + " · " + session);
@@ -1327,7 +1348,7 @@ async function verifyRecovery(page, sockets, tab, origin) {
     assert.equal((await reply).status(), 200);
     await page.waitForSelector('#term-output:has-text("Sent ' + key + '")');
   }
-  assert.deepEqual(keys, expected.map(key => ({ session, key })));
+  assert.deepEqual(keys, expected.map(key => ({ session, key, session_id: "$1", generation: "42-90-100", pane_id: "%3" })));
   assert.equal(await page.inputValue("#term-input"), "draft");
   await checkPrompt(page, "TMUX");
 }
@@ -1475,8 +1496,8 @@ async function checkStatusColors(page) {
       await tab("connections");
       await selectTheme(theme);
       const light = theme === "glacier";
-      const green = light ? "rgb(16, 185, 129)" : "rgb(74, 222, 128)";
-      const amber = light ? "rgb(166, 90, 0)" : "rgb(251, 191, 36)";
+      const green = "rgb(16, 185, 129)";
+      const amber = "rgb(245, 158, 11)";
       const gray = light ? "rgb(100, 116, 139)" : "rgb(156, 163, 175)";
       await tab("connections");
       await page.waitForSelector('#fleet-grid [data-device-id="status-offline"]', {state: "attached"});
@@ -1509,6 +1530,13 @@ async function verifyDesktop(page, origin) {
   await page.goto(origin);
   await page.waitForSelector(".hw-card");
   await page.focus("#demo-toggle");
+  await page.keyboard.press("Tab");
+  assert.ok(await page.locator("#settings-open-btn:focus").count());
+  const deck = page.locator(".deck-body");
+  if (await deck.evaluate(el => getComputedStyle(el).overflowY === "auto" && el.scrollHeight > el.clientHeight)) {
+    await page.keyboard.press("Tab");
+    assert.ok(await page.locator(".deck-body:focus").count());
+  }
   await page.keyboard.press("Tab");
   assert.ok(await page.locator(".rail-btn:focus").count());
   assert.equal(await page.evaluate(() => scrollY), 0);

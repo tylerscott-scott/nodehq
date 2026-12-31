@@ -139,6 +139,7 @@ class Settings:
     blender_total_frames: int = 240
     wol_allowlist: tuple[tuple[str, str], ...] = ()
     audit_log: Path | None = None
+    job_stall_seconds: int = 600
 
     def __post_init__(self) -> None:
         if self.allow_no_auth and not self.demo_mode:
@@ -211,6 +212,7 @@ def load_settings(dotenv_path: Path | None = None) -> Settings:
         blender_render_dir=Path(blender_dir_raw).resolve() if blender_dir_raw else None,
         blender_log_path=Path(blender_log_raw).resolve() if blender_log_raw else None,
         blender_total_frames=numeric_env("BLENDER_TOTAL_FRAMES", 240, 1),
+        job_stall_seconds=numeric_env("NODEHQ_JOB_STALL_SECONDS", 600, 1),
         wol_allowlist=() if hosted_demo else tuple(load_wol_allowlist().items()),
         local_llm_label=os.environ.get("LOCAL_LLM_LABEL", "").strip() or "Local AI",
         local_llm_configured=bool(llm_url),

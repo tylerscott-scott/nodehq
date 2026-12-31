@@ -99,7 +99,7 @@ def test_mobile_live(
     monkeypatch.delenv("NODEHQ_ALIASES", raising=False)
     monkeypatch.setattr(socket, "gethostname", lambda: "sample-studio")
     status = {
-        "Self": {"ID": "studio", "HostName": "Mac Studio", "OS": "macOS", "TailscaleIPs": ["studio.invalid"]},
+        "Self": {"ID": "studio", "HostName": "Mac Studio", "OS": "macOS", "TailscaleIPs": ["100.64.10.11"]},
         "Peer": {
             "pc": {"ID": "pc", "HostName": "Alienware PC", "Online": True, "OS": "Windows", "TailscaleIPs": ["pc.invalid"]},
             "tablet": {"ID": "tablet", "HostName": "iPad", "OS": "iPadOS", "Online": True},

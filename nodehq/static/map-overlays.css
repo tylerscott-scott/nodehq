@@ -1,0 +1,89 @@
+/* Preserve the shared frosted-glass surface; place controls in their own row. */
+#panel-constellation .constellation-card {
+  min-width: 0;
+}
+.map-overlays {
+  display: flex;
+  width: fit-content;
+  max-width: 100%;
+  overflow-x: auto;
+  margin: 0 auto 8px;
+  padding: 4px;
+  border: 1px solid white;
+  border-radius: 28px;
+  background: rgba(218, 234, 253, .78);
+  box-shadow: inset 0 1px 3px rgba(22, 58, 99, .08), 0 2px 6px rgba(22, 58, 99, .06);
+  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(16px);
+}
+.map-overlays label { position: relative; flex: none; cursor: pointer; }
+.map-overlays input { position: absolute; z-index: 1; inset: 0; margin: 0; width: 100%; height: 100%; appearance: none; background: transparent; cursor: pointer; }
+.map-overlays span {
+  display: grid;
+  place-items: center;
+  min-width: 48px;
+  min-height: 44px;
+  padding-inline: clamp(9px, 2vw, 18px);
+  border-radius: 24px;
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.map-overlays input:checked + span {
+  background: #0066d6;
+  color: white;
+  box-shadow: 0 2px 5px rgba(0, 74, 166, .2), inset 0 1px 1px rgba(255, 255, 255, .4);
+}
+.map-overlays input:focus-visible + span { outline: 2px solid #123e74; outline-offset: 1px; }
+.const-node { --label-ink: #173e69; --label-surface: #fff; --label-edge: #c2d7ef; }
+.const-node[data-latency="low"] { --label-ink: #0055b6; --label-surface: #edf6ff; --label-edge: #76b6ff; }
+.const-node[data-latency="medium"] { --label-ink: #425b76; --label-surface: #f4f8fc; --label-edge: #a8bed4; }
+.const-node[data-latency="high"] { --label-ink: #0b2d59; --label-surface: #d6e7fb; --label-edge: #0b4a99; }
+.const-node[data-latency="high"] .map-label-bg { stroke-width: 1.6; }
+.map-label-bg { fill: var(--label-surface); fill-opacity: .9; stroke: var(--label-edge); }
+.const-node-title {
+  font: 700 13px var(--font-sans);
+}
+.const-node-sub {
+  font: 400 10.5px var(--font-sans);
+}
+.map-label-value {
+  fill: var(--label-ink);
+  font: 500 11px var(--font-sans);
+  font-variant-numeric: tabular-nums;
+}
+.const-node:focus-visible .const-node-disc, .const-node-focus .const-node-disc { stroke: #0055b6; stroke-width: 4; }
+.constellation-svg.map-dense { max-height: none; }
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  #panel-constellation .constellation-card, .map-overlays {
+    background: #f0f7ff;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    box-shadow: none;
+  }
+  .map-label-bg, .const-pill-bg { fill: white; fill-opacity: 1; stroke: #425b76; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .map-overlays span { transition: background-color .2s ease-out, transform .2s ease-out; }
+  .map-overlays label:active span { transform: scale(.96); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .const-pulse { animation: none; }
+  .const-node, .map-overlays span { transition: none; }
+}
+@media (forced-colors: active) {
+  .map-overlays input:checked + span { outline: 2px solid Highlight; outline-offset: -4px; }
+  .map-label-bg { fill: Canvas; stroke: CanvasText; }
+  .const-node-title, .const-node-sub, .map-label-value { fill: CanvasText; }
+}
+
+:is(.theme-slate, .theme-dusk) .map-overlays {
+  color: var(--text);
+  background: var(--inset);
+  border-color: var(--divider);
+}
+:is(.theme-slate, .theme-dusk) .map-overlays input:focus-visible + span { outline-color: var(--accent); }
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  :is(.theme-slate, .theme-dusk) #panel-constellation .constellation-card { background: var(--sheet-bg); }
+  :is(.theme-slate, .theme-dusk) .const-pill-bg { fill: var(--inset); }
+}

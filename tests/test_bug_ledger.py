@@ -337,9 +337,11 @@ def check_ledger(text: str, root: Path, swift_tests: set[str] | None = None) -> 
         prs = fix.split(", ") if state == "fixed" else [fix]
         valid = all(re.fullmatch(r"#[1-9][0-9]*", pr) for pr in prs)
         assert valid and len(prs) == len(set(prs)), f"{bug}: invalid PR {fix}"
-        for ref in references.split(", "):
+        refs = references.split(", ")
+        assert len(refs) == len(set(refs)), f"{bug}: duplicate test reference"
+        for ref in refs:
             match = re.fullmatch(
-                r"`(scripts/smoke-wheel\.py|tests/test_\w+\.py|tests/e2e/\w+\.mjs|tests/[\w-]+\.test\.mjs|"
+                r"`(scripts/smoke-wheel\.py|tests/test_\w+\.py|tests/e2e/[\w-]+\.mjs|tests/[\w-]+\.test\.mjs|"
                 r"companion/macos-notch/Tests/\w+/\w+\.swift)::(\w+)`", ref,
             )
             assert match, f"{bug}: invalid test reference {ref}"
@@ -522,22 +524,23 @@ def test_tmux_guard_collects_without_binary(tmp_path: Path, monkeypatch: pytest.
     check_ledger(sample(f"`{file}::test_real_tmux_immediate_and_delayed_output`"), tmp_path)
 
 
-def test_rejects_uninvoked_scenario(tmp_path: Path) -> None:
+@pytest.mark.parametrize("module", ["regressions", "job-controls"])
+def test_rejects_uninvoked_scenario(tmp_path: Path, module: str) -> None:
     folder = tmp_path / "tests/e2e"
     folder.mkdir(parents=True)
     (folder / "verify.mjs").write_text(
-        'import { verifyLive } from "./regressions.mjs";\n'
+        f'import {{ verifyLive }} from "./{module}.mjs";\n'
         'async function withServer(mode, check) {\n  await check(url);\n}\n'
         '  await withServer("live", url => verifyLive(url));'
     )
-    scenarios = folder / "regressions.mjs"
+    scenarios = folder / f"{module}.mjs"
     source = """export async function verifyLive(page) {
   await verifyClipboard(page);
 }
 async function verifyClipboard(page) {
 }
 """
-    ref = sample("`tests/e2e/regressions.mjs::verifyClipboard`")
+    ref = sample(f"`tests/e2e/{module}.mjs::verifyClipboard`")
     scenarios.write_text(source)
     check_ledger(ref, tmp_path)
     runner = folder / "verify.mjs"
@@ -866,6 +869,9 @@ def test_local_demo_documentation() -> None:
     assert "read-only" not in local
     assert "simulated" in local and "can still be changed" in local
     assert "NODEHQ_HOSTED_DEMO=1" in hosted
+    compose = (ROOT / "docker-compose.yml").read_text()
+    assert "read-only preview" not in compose
+    assert compose.index("NODEHQ_DEVICES_FILE") < compose.index("simulated") < compose.index("NODEHQ_DEMO:")
 
 
 def test_security_policy_names_released_series() -> None:
@@ -987,6 +993,8 @@ def actions_during_poll() -> str:
     for (const action of ["handleModelSwitch", "runSpeedTest"]) for (const oldFirst of [true, false]) {
       const requests = [], rendered = [], feedback = [];
       const context = {
+        localHardware: () => true, startStatsRequest: () => ({}),
+        requestHardware: async load => (await load()).json(),
         state: {demo: true}, apiUrl: p => p, qs: (() => { const button = {disabled: false, dataset: {}}; return id => id === "run-speedtest-btn" ? button : null; })(), formatMetric: String,
         renderLocalAI: data => rendered.push(data.models.active_model_id),
         beginFeedback: () => ({current: () => true, show: message => feedback.push(message)}),
@@ -1020,3 +1028,9 @@ def test_switch_refresh_supersedes_pending_poll(actions_during_poll: str) -> Non
     assert [" ".join(line[:3]) for line in lines] == ["handleModelSwitch 2 new"] * 2 + ["runSpeedTest 2 new"] * 2
     assert [line[3] for line in lines[:2]] == ["Model switched"] * 2
     assert all(line[3].startswith("Avg ") for line in lines[2:])
+
+
+def test_rejects_repeated_reference_in_row(example_ledger_root: Path) -> None:
+    ref = "`tests/test_example.py::test_save`"
+    with pytest.raises(AssertionError, match="duplicate test"):
+        check_ledger(sample(f"{ref}, {ref}"), example_ledger_root)

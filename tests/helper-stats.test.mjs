@@ -4,15 +4,30 @@ import test from "node:test";
 import {setImmediate} from "node:timers/promises";
 import {runInNewContext} from "node:vm";
 import {helperStats, pauseHelpers, readFleetResponse, startStatsRequest, watchHelpers} from "../nodehq/static/helper-stats.js";
+import {fetchStats} from "../nodehq/static/stats-request.js";
 import {showDeviceQR} from "../nodehq/static/qr.js";
+import {createHostDisplay, watchHost} from "../nodehq/static/hardware-health.js";
+import {requestHardware} from "../nodehq/static/stats-request.js";
+
+function element() {
+  let children = [];
+  return {
+    append(...items) { children.push(...items); },
+    replaceChildren(...items) { children = items; },
+    setAttribute() {},
+    set textContent(value) { children = [value]; },
+    get textContent() { return children.map(item => item.textContent ?? item).join(" "); },
+  };
+}
 
 const live = (cpu_pct, timestamp, series = "first") =>
   ({state: "live", cpu_pct, timestamp, series, fresh_ms: 20000});
 
 // Exercise the real polling and expiry callbacks without a browser or network.
-function fixture(t, {legacy = false} = {}) {
+function fixture(t, {legacy = false, view = "live"} = {}) {
   globalThis.window = new EventTarget();
   globalThis.document = new EventTarget();
+  document.createElement = element;
   const timers = new Set();
   t.mock.method(globalThis, "setTimeout", (fn, ms) => {
     const timer = {fn, ms};
@@ -28,12 +43,16 @@ function fixture(t, {legacy = false} = {}) {
     return {ok: !!result, json: async () => result};
   });
   const cards = [];
+  const reload = t.mock.fn();
   const grid = {
-    dataset: {},
-    querySelector: () => cards[0],
+    dataset: {view},
+    querySelector: selector => (view === "live" && selector === ".helper-stats" ? cards.find(c => c.hasHelper) ?? null : null),
     querySelectorAll(selector) {
       if (legacy && selector.includes(":has(")) throw new SyntaxError("Unsupported selector");
-      return selector === ".helper-stats" || selector === ".hw-live" ? cards : [];
+      if (selector === ".hw-card") return cards;
+      if (view === "live" && selector === ".helper-stats") return cards.filter(c => c.hasHelper);
+      if (view === "live" && selector === ".hw-live") return cards;
+      return [];
     },
     getClientRects: () => [{}],
   };
@@ -46,31 +65,40 @@ function fixture(t, {legacy = false} = {}) {
 
   function paint(devices) {
     cards.length = 0;
-    for (const {id, helper} of devices) {
-      if (!helper) continue;
+    for (const {id, helper, is_self} of devices) {
+      if (!helper && !is_self) continue;
       const messages = [];
       const status = {
         get textContent() { return messages.at(-1) || ""; },
         set textContent(value) { messages.push(value); },
       };
       const note = {textContent: ""};
-      const values = {innerHTML: helperStats(helper)};
+      const hardware = element();
+      const values = {innerHTML: helper ? helperStats(helper) : ""};
+      const sparklines = {innerHTML: ""};
       cards.push({
-        note, values, messages,
+        dataset: {deviceId: id},
+        hasHelper: Boolean(helper),
+        note, values, messages, sparklines, hardware,
         closest: () => ({dataset: {deviceId: id}}),
+        getClientRects: () => [{}],
+        querySelectorAll: () => [],
         querySelector(selector) {
-          if (selector === ".helper-stats") return this;
+          if (selector === ".hardware-health") return hardware;
+          if (selector === ".helper-stats") return view === "live" && helper ? this : null;
           if (selector === ".helper-note") return note;
           if (selector === ".helper-values") return values;
           if (selector === '[role="status"]') return status;
+          if (selector === ".card-sparklines") return sparklines;
+          if (selector === "[data-history]") return null;
           throw new Error(selector);
         },
       });
     }
   }
-  async function render(devices, started) {
+  async function render(devices, started, fleet = {}) {
     paint(devices);
-    watchHelpers(grid, {mode: "live", devices}, undefined, started);
+    watchHelpers(grid, {mode: "live", devices, ...fleet}, reload, started);
     await setImmediate();
   }
   async function poll(result) {
@@ -79,7 +107,7 @@ function fixture(t, {legacy = false} = {}) {
     timers.delete(timer);
     await timer.fn();
   }
-  return {cards, render, responses, poll, timers, grid, paint};
+  return {cards, render, responses, poll, timers, grid, paint, reload};
 }
 
 // Run the dashboard request and rendering code without starting unrelated tabs.
@@ -92,9 +120,8 @@ function dashboard(t, hash = "") {
   document.getElementById = id => {
     if (["wol-device-btn", "other-nodes-toggle"].includes(id)) return elements.get(id) ?? null;
     if (!elements.has(id)) elements.set(id, {
-      parentElement: {}, setAttribute() {}, classList: {add() {}, remove() {}},
+      parentElement: {}, replaceChildren() {}, setAttribute() {}, classList: {add() {}, remove() {}},
       querySelectorAll: () => [], contains: () => false, focus() { document.activeElement = this; },
-      replaceChildren() {},
       showModal() { this.open = true; },
       close() { this.open = false; },
     });
@@ -106,8 +133,11 @@ function dashboard(t, hash = "") {
   const location = {hash};
   const controls = runInNewContext(source + `
     state.demo = false;
-    fetchServices = fetchLocalAI = () => {};
+    fetchLocalAI = () => {};
     ({fetchFleet, switchTab, state, openDeviceMenu, openDeviceQR, cmdState, fleetDevices});`, {
+    createPoll: () => ({refresh() {}, invalidate() {}}), initJobControls: () => ({refresh() {}}),
+    watchHost() {}, showUpdates() {}, showUpdateBadges() {}, freshLatencyMs: () => null, nextLatencyExpiryMs: () => null,
+    stampLatencyAge() {}, syncDeviceClock() {}, deviceTimesHTML: () => "",
     document, window, helperStats, pauseHelpers, readFleetResponse, startStatsRequest, setTimeout, clearTimeout, AbortController,
     showDeviceQR, matchMedia: () => ({matches: false}),
     watchHelpers(grid, fleet, ...args) {
@@ -634,15 +664,136 @@ test("late pending cannot erase a poll in the same series", async function delay
   assert.doesNotMatch(cards[0].values.innerHTML, /65%/);
 });
 
+test("only a confirmed removal reloads paired cards", async function retryHelpers(t) {
+  const {cards, render, responses, poll, reload} = fixture(t);
+  responses.push(null); // Non-OK response, including 503 while config is unreadable.
+  await render([{id: "peer", helper: live(20, 100)}]);
+  assert.equal(cards[0].note.textContent, "Helper offline");
+  assert.match(cards[0].values.innerHTML, /20%/);
+  await poll({peer: live(80, 101)});
+  assert.match(cards[0].values.innerHTML, /80%/);
+  assert.equal(reload.mock.callCount(), 0);
+  await poll({});
+  assert.equal(reload.mock.callCount(), 1);
+});
+
+test("a stale reading cannot follow a reused card ID", async function changedIdentity(t) {
+  const {render, cards, responses} = fixture(t);
+  const started = startStatsRequest();
+  responses.push({peer: live(65, 101)});
+  await render([{id: "peer", history_identity: "old", helper: live(21, 100)}]);
+  await render([{id: "peer", history_identity: "new", helper: {state: "pending", series: "new"}}], started);
+  assert.doesNotMatch(cards[0].values.innerHTML, /65%/);
+  assert.equal(cards[0].note.textContent, "Checking helper…");
+});
+
+test("an inconclusive fleet retries without helper markup", async function retryAttachment(t) {
+  const {fetchFleet, requests, timers, retry} = dashboard(t);
+  const pending = fetchFleet();
+  requests.shift().resolve(Response.json({mode: "live", devices: [], helpers_pending: true}));
+  await pending;
+  document.hidden = true;
+  retry(5000);
+  assert.equal(requests.length, 0);
+  document.hidden = false;
+  const recovered = retry(10000);
+  assert.equal(requests.length, 1);
+  requests.shift().resolve(Response.json({mode: "live", devices: []}));
+  await recovered;
+  assert.equal(timers.size, 0);
+  const demo = fetchFleet();
+  requests.shift().resolve(Response.json({mode: "demo", devices: [], helpers_pending: true}));
+  await demo;
+  assert.equal(timers.size, 0);
+});
+
+test("host History survives retries until identity or view changes", async function historyRetry(t) {
+  const {grid, render} = fixture(t);
+  const sheet = Object.assign(new EventTarget(), {
+    querySelectorAll: () => [],
+    showModal() { this.open = true; },
+    close() { this.open = false; this.dispatchEvent(new Event("close")); },
+  });
+  const plots = {replaceChildren() {}};
+  document.getElementById = id => ({"history-sheet": sheet, "history-plots": plots}[id] ?? {});
+  const button = new EventTarget();
+  button.focus = t.mock.fn();
+  const card = {dataset: {deviceId: "host"}, querySelector: () => button, getClientRects: () => []};
+  grid.querySelectorAll = selector => selector === ".hw-live[data-device-id]" ? [card] : [];
+  const host = {id: "host", name: "Host", is_self: true, history_identity: "first"};
+  const pending = {helpers_pending: true, helpers_pending: true};
+  await render([host], undefined, pending);
+  button.dispatchEvent(new Event("click"));
+  assert.equal(sheet.open, true);
+  await render([{...host}], undefined, pending);
+  await render([{...host}]);
+  assert.equal(sheet.open, true);
+  sheet.close();
+  assert.equal(button.focus.mock.callCount(), 1);
+  button.dispatchEvent(new Event("click"));
+  assert.equal(sheet.open, true);
+  const replacement = {...host, history_identity: "replacement"};
+  await render([replacement], undefined, pending);
+  assert.equal(sheet.open, false);
+  button.dispatchEvent(new Event("click"));
+  assert.equal(sheet.open, true);
+  grid.dataset.view = "library";
+  await render([replacement]);
+  assert.equal(sheet.open, false);
+});
+
+test("legacy stats requests clean up on success, timeout and cancellation", async function legacyDeadline(t) {
+  const descriptor = Object.getOwnPropertyDescriptor(AbortSignal, "any");
+  Object.defineProperty(AbortSignal, "any", {value: undefined, configurable: true});
+  t.after(() => {
+    if (descriptor) Object.defineProperty(AbortSignal, "any", descriptor);
+    else delete AbortSignal.any;
+  });
+  const parent = new AbortController();
+  let deadline;
+  t.mock.method(globalThis, "setTimeout", (fn, ms) => {
+    assert.equal(ms, 9000);
+    deadline = fn;
+    return 1;
+  });
+  t.mock.method(globalThis, "clearTimeout", () => { deadline = null; });
+  const signals = [];
+  t.mock.method(globalThis, "fetch", async (url, {signal}) => {
+    signals.push(signal);
+    return {ok: true, json: () => {
+      if (signals.length === 1) return {cpu_percent: 42};
+      return new Promise((resolve, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), {once: true});
+      });
+    }};
+  });
+  const read = () => fetchStats("/api/telemetry/host", parent.signal);
+  assert.equal((await read()).data.cpu_percent, 42);
+  assert.equal(deadline, null);
+  const slow = read();
+  await setImmediate();
+  deadline();
+  await assert.rejects(slow, {name: "AbortError"});
+  assert.equal(deadline, null);
+  assert.equal(parent.signal.aborted, false);
+  const closing = read();
+  await setImmediate();
+  parent.abort();
+  await assert.rejects(closing, {name: "AbortError"});
+  assert.equal(deadline, null);
+  assert.equal(signals[0].aborted, false, "completed request was still subscribed");
+});
+
 test("delayed fleet cannot undo a successful poll", async function newestObservation(t) {
   const {cards, render, responses} = fixture(t);
   const peer = helper => ({id: "peer", name: "Peer", helper});
   const delayed = peer(live(12, 100));
-  responses.push({peer: live(65, 101)});
+  responses.push({peer: {...live(65, 101), smart_status: "failing", smart_warnings: ["disk7 failing"]}});
   await render([peer(live(12, 100))]);
   assert.match(cards[0].values.innerHTML, /65%/);
   await render([peer(live(12, 100))]);
   assert.match(cards[0].values.innerHTML, /65%/);
+  assert.match(cards[0].hardware.textContent, /disk7 failing/);
   responses.push(null);
   await render([delayed]);
   assert.equal(delayed.helper.state, "offline");
@@ -734,6 +885,7 @@ test("Live cards poll without relational selectors or Object.hasOwn", async func
 test("announce each device's outage and recovery once", async function statusTransitions(t) {
   const {cards, render, poll, responses} = fixture(t);
   const devices = ["East", "West"].map(name => ({name, id: name, helper: live(10, 100)}));
+  assert.match(helperStats(devices[0].helper), /class="hardware-health"/);
   assert.match(helperStats(devices[0].helper), /role="status" aria-atomic="true"/);
   responses.push(null);
   await render(devices);
@@ -971,4 +1123,242 @@ test("refresh keeps the selected Options action when Wake appears", async functi
   await show({devices: [{...peer, wol_eligible: true, name: "Build"}]});
   const chosen = cmdState.filtered[cmdState.selectedIdx];
   assert.ok(!chosen || !/Wake/.test(chosen.title));
+});
+
+test("pairing replacement clears browser-side sparkline series", async function sparklinePairingReset(t) {
+  const {cards, render, responses, poll} = fixture(t);
+  const device = {
+    id: "peer", name: "Peer", status: "online",
+    helper: live(20, 100, "gen-a"),
+    sparklines: {ts: [100], cpu_percent: [20]},
+  };
+  responses.push({peer: live(20, 100, "gen-a")});
+  await render([device]);
+  assert.match(cards[0].sparklines.innerHTML, /CPU <b>20%<\/b>/);
+  await poll({peer: live(35, 105, "gen-a")});
+  assert.deepEqual(device.sparklines.ts, [100, 105]);
+  assert.match(cards[0].sparklines.innerHTML, /range 20% to 35%/);
+  await poll({peer: live(80, 110, "gen-b")});
+  assert.deepEqual(device.sparklines.ts, [110]);
+  assert.deepEqual(device.sparklines.cpu_percent, [80]);
+  assert.match(cards[0].sparklines.innerHTML, /range 80% to 80%/);
+});
+
+for (const view of ["live", "library"]) {
+  test("expired sparklines stay cleared across repeats and delayed responses on " + view, async function sparklineExpiryNoRevive(t) {
+    const {cards, render, responses, poll} = fixture(t, {view});
+    let elapsed = 0;
+    t.mock.method(Date, "now", () => 100000 + elapsed);
+    t.mock.method(performance, "now", () => elapsed);
+    const makePeer = () => ({
+      id: "peer", name: "Peer", status: "online",
+      helper: live(20, 100, "gen-a"),
+      sparklines: {ts: [100], cpu_percent: [20]},
+    });
+    responses.push({peer: live(20, 100, "gen-a")});
+    await render([makePeer()]);
+    assert.match(cards[0].sparklines.innerHTML, /CPU <b>20%<\/b>/);
+    elapsed = 21000;
+    window.dispatchEvent(new Event("pageshow"));
+    assert.equal(cards[0].sparklines.innerHTML, "");
+    // Repeating the expired sample cannot revive the sparkline.
+    await poll({peer: live(20, 100, "gen-a")});
+    assert.equal(cards[0].sparklines.innerHTML, "");
+    await render([makePeer()]);
+    assert.equal(cards[0].sparklines.innerHTML, "");
+    // A delayed fleet response started before expiry cannot revive it either.
+    const delayed = startStatsRequest();
+    elapsed += 1000;
+    await render([{
+      id: "peer", name: "Peer", status: "online",
+      helper: {...live(45, 105, "gen-a"), fresh_ms: 500},
+      sparklines: {ts: [105], cpu_percent: [45]},
+    }], delayed);
+    assert.equal(cards[0].sparklines.innerHTML, "");
+  });
+}
+
+for (const view of ["live", "library"]) {
+  test("unpaired host sparklines enforce request-start deadlines and sleep expiry on " + view, async function hostSparklineFreshness(t) {
+    const {cards, render} = fixture(t, {view});
+    let wall = 100000;
+    let mono = 100;
+    t.mock.method(Date, "now", () => wall);
+    t.mock.method(performance, "now", () => mono);
+    const makeHost = (ts, cpu, freshMs = 20000) => ({
+      id: "host", name: "Host", is_self: true, status: "online", history_identity: "h1",
+      sparklines: {ts: [ts], cpu_percent: [cpu]},
+      sparklines_fresh_ms: freshMs,
+    });
+    // An 80-second-delayed fleet response must not render an expired host chart.
+    const delayed = startStatsRequest();
+    wall += 80000;
+    mono += 80000;
+    await render([makeHost(100, 25, 20000)], delayed);
+    assert.equal(cards[0].sparklines.innerHTML, "");
+    // A fresh fleet response renders, then expires when visibility returns after sleep.
+    await render([makeHost(110, 30, 20000)]);
+    assert.match(cards[0].sparklines.innerHTML, /CPU <b>30%<\/b>/);
+    wall += 80000;
+    const event = view === "live" ? "visibilitychange" : "pageshow";
+    (event === "pageshow" ? window : document).dispatchEvent(new Event(event));
+    assert.equal(cards[0].sparklines.innerHTML, "");
+    // A wall-clock rollback and repeat cannot revive the expired host chart.
+    wall -= 90000;
+    await render([makeHost(110, 30, 20000)]);
+    assert.equal(cards[0].sparklines.innerHTML, "");
+    // A newer fresh reading restores the host sparkline.
+    await render([makeHost(120, 44, 20000)]);
+    assert.match(cards[0].sparklines.innerHTML, /CPU <b>44%<\/b>/);
+  });
+}
+
+test("sparklines deduplicate server-normalized timestamps and suppress unavailable reads", async function sparklineNormalizedTimestamps(t) {
+  const {cards, render, responses, poll} = fixture(t);
+  const device = {
+    id: "peer", name: "Peer", status: "online",
+    helper: live(20, 1000, "gen-a"),
+    sparklines: {ts: [1000], cpu_percent: [20]},
+  };
+  responses.push({peer: live(20, 1000, "gen-a")});
+  await render([device]);
+  await poll({peer: live(20, 1000, "gen-a")});
+  assert.deepEqual(device.sparklines.ts, [1000]);
+  await poll({peer: live(42, 1005, "gen-a")});
+  assert.deepEqual(device.sparklines.ts, [1000, 1005]);
+  assert.match(cards[0].sparklines.innerHTML, /CPU <b>42%<\/b>/);
+  await poll({peer: {state: "live", timestamp: 1010, series: "gen-a", fresh_ms: 20000,
+    cpu_pct: null, gpu_pct: null, ram: null, disk: null}});
+  assert.equal(cards[0].sparklines.innerHTML, "");
+});
+
+const healthy = generation => ({generation, smart_status: "healthy", fresh_ms: 30000});
+const failing = generation => ({...healthy(generation), smart_status: "failing", smart_warnings: ["disk7 failing"]});
+
+test("Live and Local AI share samples and expiry but recover separately", function hostPanels(t) {
+  fixture(t);
+  let mono = 100;
+  t.mock.method(performance, "now", () => mono);
+  t.mock.method(Date, "now", () => 100000);
+  const live = element(), local = element();
+  const showLive = createHostDisplay(live), showLocal = createHostDisplay(local);
+  showLocal(healthy(1), startStatsRequest());
+  const delayed = startStatsRequest();
+  showLive(failing(3), startStatsRequest());
+  assert.match(local.textContent, /disk7 failing/);
+  showLocal(healthy(2), delayed);
+  assert.match(local.textContent, /disk7 failing/);
+  showLocal({...failing(3), fresh_ms: 500}, startStatsRequest());
+  showLive(failing(3), startStatsRequest());
+  mono += 501;
+  window.dispatchEvent(new Event("pageshow"));
+  for (const panel of [live, local]) assert.match(panel.textContent, /unavailable/);
+
+  showLocal(healthy(4), startStatsRequest());
+  assert.match(live.textContent, /Healthy/);
+  showLocal(null, startStatsRequest());
+  showLive(failing(5), startStatsRequest());
+  assert.match(live.textContent, /disk7 failing/);
+  assert.match(local.textContent, /unavailable/);
+  showLive(null, startStatsRequest());
+  showLocal(failing(5), startStatsRequest());
+  assert.match(local.textContent, /disk7 failing/);
+  assert.match(live.textContent, /unavailable/);
+});
+
+test("a restarted host supersedes higher generations from old servers", function hostRestart(t) {
+  fixture(t);
+  const live = element(), local = element();
+  const showLive = createHostDisplay(live), showLocal = createHostDisplay(local);
+  const unseen = startStatsRequest();
+  showLocal({...healthy(100), instance_id: "before"}, startStatsRequest());
+  const delayed = startStatsRequest();
+  showLive({...failing(1), instance_id: "after"}, startStatsRequest());
+  assert.match(local.textContent, /disk7 failing/);
+  showLocal({...healthy(101), instance_id: "before"}, delayed);
+  showLive({...healthy(102), instance_id: "older"}, unseen);
+  showLocal({...healthy(103), instance_id: "before"}, startStatsRequest());
+  for (const panel of [live, local]) assert.match(panel.textContent, /disk7 failing/);
+  showLocal({instance_id: "next", pending: true}, startStatsRequest());
+  assert.match(live.textContent, /Checking host/);
+  showLive({...healthy(1), instance_id: "next"}, startStatsRequest());
+  assert.match(local.textContent, /Healthy/);
+});
+
+for (const event of ["pageshow", "visibilitychange"]) {
+  test("host expires across sleep on " + event, function hostSleep(t) {
+    fixture(t);
+    const target = element();
+    const display = createHostDisplay(target);
+    let wall = 100000;
+    t.mock.method(Date, "now", () => wall);
+    t.mock.method(performance, "now", () => 10);
+    display(healthy(1), startStatsRequest());
+    assert.match(target.textContent, /Healthy/);
+    wall += 80000;
+    (event === "pageshow" ? window : document).dispatchEvent(new Event(event));
+    assert.match(target.textContent, /unavailable/);
+    wall -= 90000;
+    display(healthy(1), startStatsRequest());
+    assert.match(target.textContent, /unavailable/);
+    display(healthy(2), startStatsRequest());
+    assert.match(target.textContent, /Healthy/);
+  });
+}
+
+test("host repeats keep the earlier deadline including transit", function hostRepeat(t) {
+  fixture(t);
+  let mono = 100;
+  t.mock.method(performance, "now", () => mono);
+  t.mock.method(Date, "now", () => 100000 - mono);
+  const target = element();
+  const display = createHostDisplay(target);
+  const delayed = startStatsRequest();
+  mono += 600;
+  display(healthy(7), startStatsRequest());
+  display({...healthy(7), fresh_ms: 500}, delayed);
+  assert.match(target.textContent, /unavailable/);
+  display(healthy(8), startStatsRequest());
+  mono += 30000;
+  window.dispatchEvent(new Event("pageshow"));
+  assert.match(target.textContent, /unavailable/);
+});
+
+test("late fleet cannot replace a newer host disk failure", async function hostOrder(t) {
+  const {responses} = fixture(t);
+  const target = element();
+  const panel = {
+    getClientRects: () => [{}],
+    querySelector: selector => selector === ".hardware-health" ? target : element(),
+  };
+  const fleet = {mode: "live", hardware: healthy(1)};
+  const delayed = startStatsRequest();
+  responses.push(failing(3));
+  watchHost(panel, fleet, true, startStatsRequest());
+  await setImmediate();
+  assert.match(target.textContent, /disk7 failing/);
+  watchHost(panel, {...fleet, hardware: healthy(2)}, true, delayed);
+  assert.match(target.textContent, /disk7 failing/);
+  responses.push(healthy(2));
+  watchHost(panel, fleet, true, startStatsRequest());
+  await setImmediate();
+  assert.match(target.textContent, /disk7 failing/);
+  watchHost(panel, fleet, false);
+});
+
+test("hardware requests bound stalled bodies and reject late responses", async function hostTimeout(t) {
+  const {timers} = fixture(t);
+  let signal;
+  const stalled = requestHardware(async s => {
+    signal = s;
+    return {ok: true, json: () => new Promise(() => {})};
+  }, startStatsRequest());
+  await setImmediate();
+  [...timers].find(timer => timer.ms === 3000).fn();
+  await assert.rejects(stalled, {name: "AbortError"});
+  assert.ok(signal.aborted);
+  await assert.rejects(requestHardware(async () => ({ok: false}), startStatsRequest()));
+  const start = startStatsRequest();
+  start.wall -= 80000;
+  await assert.rejects(requestHardware(async () => ({ok: true, json: () => healthy(1)}), start));
 });

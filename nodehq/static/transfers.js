@@ -157,7 +157,7 @@ export function initTransfers({ state, apiUrl, onDelivered }) {
         const actions = el("div", "tx-actions");
         it.pauseBtn = el("button", "pill-btn tx-btn", "Pause");
         it.pauseBtn.type = "button";
-        it.resumeBtn = el("button", "pill-btn pill-btn-mint tx-btn", "Resume");
+        it.resumeBtn = el("button", "pill-btn pill-btn-primary tx-btn", "Resume");
         it.resumeBtn.type = "button";
         it.cancelBtn = el("button", "pill-btn tx-btn tx-cancel", "Cancel");
         it.cancelBtn.type = "button";
@@ -345,8 +345,10 @@ export function initTransfers({ state, apiUrl, onDelivered }) {
     it.state = "cancelled";
     it.controller?.abort();
     if (it.id && !readOnly()) {
-      try { await call("/api/transfers/" + encodeURIComponent(it.id), { method: "DELETE" }); }
-      catch (error) {
+      try {
+        const result = await call("/api/transfers/" + encodeURIComponent(it.id), { method: "DELETE" });
+        if (result.done) { finish(it, result.path); return; }
+      } catch (error) {
         if (!(error instanceof HttpError && error.status === 404)) {
           // Keep the row so the error stays visible and Cancel can be retried.
           it.state = previous === "cancelled" ? "failed" : previous;
@@ -457,6 +459,7 @@ export function initTransfers({ state, apiUrl, onDelivered }) {
   function syncMode() {
     const ro = readOnly();
     card.classList.toggle("is-readonly", ro);
+    byId("transfer-dropzone-hint").textContent = ro ? "File transfers unavailable" : "Drop files here";
     notice.hidden = !ro;
     pick.disabled = ro;
     if (ro) pick.title = notice.textContent;

@@ -1,4 +1,4 @@
-"""Read-only NodeHQ metrics helper. Keep this package standard-library only."""
+"""Read-only NodeHQ helper. Basic counters require only the standard library."""
 
 from datetime import datetime, timezone
 from ipaddress import IPv4Address, IPv6Address, ip_address, ip_network

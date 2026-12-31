@@ -15,13 +15,14 @@ import sys
 import threading
 import time
 from collections import OrderedDict
-from http.client import HTTPException, HTTPResponse, LineTooLong
+from http.client import HTTPException, LineTooLong
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any
 
 from nodehq import __version__
 from nodehq.helper import PORT, address, allowed, current_id, listed_ips, valid_token
+from nodehq.helper.local_http import pipe_request, socket_request
 from nodehq.helper.metrics import collect
 
 
@@ -34,60 +35,19 @@ STATUS_REQUEST = (b"GET /localapi/v0/status?peers=false HTTP/1.1\r\n"
                   b"Host: local-tailscaled.sock\r\nConnection: close\r\n\r\n")
 
 
-def _read_status(connection: Any) -> dict[str, Any] | None:
-    with HTTPResponse(connection) as response:
-        response.begin()
-        if response.status != 200:
-            return None
-        data = response.read(1024 * 1024 + 1)
-        if len(data) > 1024 * 1024:
-            return None
-        status = json.loads(data)
-        return status if isinstance(status, dict) else None
-
-
-class _PipeReader:
-    """Expose a byte-mode pipe to the standard HTTP response parser."""
-
-    def __init__(self, pipe: io.FileIO) -> None:
-        self.pipe = pipe
-
-    def makefile(self, mode: str) -> io.BufferedReader:
-        return io.BufferedReader(self.pipe)
-
-
-def _windows_status() -> dict[str, Any] | None:
-    result = None
-
-    def query() -> None:
-        nonlocal result
-        try:
-            # Unbuffered duplex I/O. No seek, filesystem fallback or dev pipes.
-            with open(DAEMON_PIPE, "r+b", buffering=0) as pipe:
-                if pipe.write(STATUS_REQUEST) == len(STATUS_REQUEST):
-                    result = _read_status(_PipeReader(pipe))
-        except (OSError, HTTPException, ValueError, RecursionError):
-            return
-
-    # This is a one-shot startup check. A stalled pipe must not hang startup.
-    worker = threading.Thread(target=query, daemon=True)
-    worker.start()
-    worker.join(timeout=2)
-    return None if worker.is_alive() else result
-
-
-def _local_status() -> dict[str, Any] | None:
-    """Ask only the local daemon, without subprocesses, DNS or HTTP proxies."""
-    if sys.platform == "win32":
-        return _windows_status()
-    if os.name != "posix" or not hasattr(socket, "AF_UNIX"):
-        return None
+def _local_status(timeout: float = 2) -> dict[str, Any] | None:
+    """Query the local daemon in the caller's worker, without starting another."""
+    deadline = time.monotonic() + timeout
+    limit = 1024 * 1024
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as local:
-            local.settimeout(2)
-            local.connect(DAEMON_SOCKET)
-            local.sendall(STATUS_REQUEST)
-            return _read_status(local)
+        if sys.platform == "win32":
+            code, data = pipe_request(DAEMON_PIPE, STATUS_REQUEST, deadline, limit)
+        elif os.name == "posix" and hasattr(socket, "AF_UNIX"):
+            code, data = socket_request(DAEMON_SOCKET, STATUS_REQUEST, deadline, limit)
+        else:
+            return None
+        status = json.loads(data) if code == 200 else None
+        return status if isinstance(status, dict) else None
     except (OSError, HTTPException, ValueError, RecursionError):
         return None
 
@@ -169,7 +129,12 @@ class MetricsHandler(BaseHTTPRequestHandler):
         ):
             self.send_error(401)
             return
-        data = json.dumps(collect(deadline=self.deadline), allow_nan=False).encode("ascii")
+        # Older dashboards require the exact original v1 field set.
+        network = self.headers.get("X-NodeHQ-Network") == "1"
+        sample = collect(deadline=self.deadline, network=network,
+                         hardware=self.headers.get("X-NodeHQ-Hardware") == "1",
+                         updates=self.headers.get("X-NodeHQ-Updates") == "1")
+        data = json.dumps(sample, allow_nan=False).encode("ascii")
         self.send_response_only(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))

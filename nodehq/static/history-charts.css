@@ -1,0 +1,212 @@
+.hw-live [data-history] {
+  min-height: 44px;
+  padding: 0 14px;
+  border: 1px solid #c2ddf7;
+  border-radius: 12px;
+  background: #f1f8ff;
+  color: #0055b8;
+  font: inherit;
+  font-weight: 650;
+  cursor: pointer;
+}
+.hw-live [data-history]:hover { background: #dcecfb; }
+/* The original row measurement excludes peer-only additions. */
+.measure-live .hw-live:has(.helper-panel) [data-history] { display: none; }
+
+#history-sheet {
+  --ink: #102a48;
+  --muted: #46617c;
+  --blue: #0055b8;
+  color-scheme: light;
+  color: var(--ink);
+  background: linear-gradient(150deg, #fff, #f0f7ff 80%);
+  border: 1px solid white;
+  border-radius: var(--radius-card);
+  box-shadow: 0 20px 64px #123d6a38, inset 0 1px white;
+  margin: auto;
+  width: min(840px, 94vw);
+  max-width: none;
+  max-height: 92dvh;
+  padding: clamp(16px, 3vw, 28px);
+  overscroll-behavior: contain;
+  font-variant-numeric: tabular-nums;
+  font-size: 15px;
+}
+#history-sheet::backdrop {
+  background: rgb(28 63 102 / 26%);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+}
+.history-head, .history-controls, .history-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.history-head h2 {
+  margin: 0;
+  font-size: 22px;
+  letter-spacing: -.025em;
+}
+#history-device {
+  overflow-wrap: anywhere;
+  color: var(--muted);
+}
+#history-sheet button {
+  min-height: 44px;
+  padding: 0 16px;
+  color: var(--blue);
+  font: inherit;
+  font-weight: 600;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  cursor: pointer;
+}
+#history-sheet :focus-visible, .hw-live [data-history]:focus-visible {
+  outline: 3px solid #007aff;
+  outline-offset: 2px;
+}
+.history-controls {
+  margin: 16px 0;
+  flex-wrap: wrap;
+  color: var(--muted);
+  font-size: 13px;
+}
+.history-period {
+  display: flex;
+  padding: 3px;
+  border-radius: 999px;
+  background: #dcecfb;
+  box-shadow: inset 0 1px 3px #174e8020;
+}
+#history-sheet .history-period button { min-width: 52px; padding: 0 10px; }
+#history-sheet button[aria-pressed="true"], #history-sheet form button {
+  background: white;
+  box-shadow: 0 1px 5px #13468030;
+}
+#history-sheet button[aria-pressed="true"] { box-shadow: 0 1px 5px #13468030, inset 0 0 0 1.5px #007aff; }
+#history-sheet button:hover { background: #f5faff; }
+#history-status:not(:empty) {
+  text-align: center;
+  color: var(--muted);
+  padding: 48px 12px;
+}
+#history-plots {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  border-radius: 18px;
+  overflow: hidden;
+  background: #dbe8f4;
+}
+.history-metric {
+  --trace: #007aff;
+  padding: 18px 20px;
+  background: white;
+  color: var(--muted);
+  font-size: 13px;
+}
+.history-metric[data-metric="memory"] { --trace: #0369a1; }
+.history-metric[data-metric="disk"] { --trace: #526e91; }
+.history-metric[data-metric="gpu"] { --trace: #0068bd; }
+.history-metric h3 {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  margin: 0 0 12px;
+  color: var(--ink);
+  font-size: 15px;
+}
+.history-latest { color: var(--muted); font-size: 13px; font-weight: 500; }
+.history-metric strong { color: var(--ink); }
+.history-summary { flex-wrap: wrap; }
+.history-plot {
+  position: relative;
+  cursor: crosshair;
+  touch-action: pan-y pinch-zoom;
+  color: var(--trace);
+  height: 104px;
+  margin: 0 0 12px;
+}
+.history-plot svg { display: block; width: 100%; height: 100%; overflow: visible; }
+.history-guide { fill: none; stroke: #dce8f3; stroke-dasharray: 3 4; }
+.history-marker, .history-tip {
+  position: absolute;
+  pointer-events: none;
+  background: white;
+}
+.history-marker {
+  left: var(--at);
+  transform: translate(-50%, -50%);
+  border: 3px solid currentColor;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  box-shadow: 0 1px 4px #133e6c35;
+}
+.history-tip {
+  top: -34px;
+  right: 0;
+  color: var(--ink);
+  padding: 3px 6px;
+  border-radius: 8px;
+  box-shadow: 0 1px 6px #174e8026;
+  font-weight: 600;
+}
+@media (min-width: 741px) {
+  .history-metric:last-child:nth-child(odd) { grid-column: 1 / -1; }
+}
+@media (max-width: 740px) {
+  #history-sheet {
+    margin: auto 0 0;
+    width: 100%;
+    max-height: 96dvh;
+    padding-bottom: calc(16px + env(safe-area-inset-bottom));
+    border-radius: var(--radius-card) var(--radius-card) 0 0;
+  }
+  #history-plots { grid-template-columns: minmax(0, 1fr); }
+  .history-metric { padding: 12px 16px; }
+  .history-plot { height: clamp(60px, 7.5dvh, 80px); }
+}
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  #history-sheet { background: #fff; --muted: #1d3a55; }
+  #history-sheet::backdrop { -webkit-backdrop-filter: none; backdrop-filter: none; background: #c9dbee; }
+  #history-sheet .history-plot { color: #004b9b; }
+  #history-sheet button { border: 1px solid currentColor; }
+  #history-sheet button[aria-pressed="true"] { background: var(--blue); color: #fff; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  #history-sheet:modal { animation: history-enter 200ms ease-out; }
+  #history-sheet button, .hw-live [data-history] { transition: transform 200ms ease-out; }
+  #history-sheet button:active, .hw-live [data-history]:active { transform: scale(.96); }
+  @keyframes history-enter { from { transform: translateY(12px); opacity: 0; } }
+}
+
+:is(.theme-slate, .theme-dusk) #history-sheet {
+  --ink: var(--text);
+  --muted: var(--secondary);
+  --blue: var(--accent);
+  color-scheme: dark;
+  background: var(--sheet-bg);
+  border-color: var(--divider);
+  box-shadow: 0 20px 64px #07162e66;
+}
+:is(.theme-slate, .theme-dusk) .hw-live [data-history] {
+  color: var(--accent);
+  background: var(--raised);
+  border-color: var(--divider);
+}
+:is(.theme-slate, .theme-dusk) .hw-live [data-history]:hover,
+:is(.theme-slate, .theme-dusk) #history-sheet button[aria-pressed="true"] {
+  background: #0057c2;
+  color: white;
+}
+:is(.theme-slate, .theme-dusk) #history-sheet :is(form button, button:hover, .history-tip) {
+  background: var(--raised);
+}
+:is(.theme-slate, .theme-dusk) #history-plots { background: var(--divider); }
+:is(.theme-slate, .theme-dusk) .history-guide { stroke: var(--divider); }
+:is(.theme-slate, .theme-dusk) :is(.history-period, .history-metric) { background: var(--inset); }
+:is(.theme-slate, .theme-dusk) #history-sheet .history-plot { color: var(--accent); }
+:is(.theme-slate, .theme-dusk) #history-sheet::backdrop { background: #07162ecc; }

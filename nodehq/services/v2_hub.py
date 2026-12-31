@@ -23,13 +23,22 @@ from nodehq.config import Settings, llm_endpoint as _llama_host_port
 from nodehq.security import PathTraversalError
 from nodehq.services.clipboard import Clipboard, Kind, MAX_CLIPBOARD_BYTES as MAX_CLIPBOARD_BYTES
 from nodehq.services.demo_models import DEMO_MODELS
+from nodehq.services.job_progress import progress
 from nodehq.services.local_ai import (
     ModelId, SpeedtestResult, draft_counts, friendly_model_name, llama_model_path, measurement_order,
 )
+from nodehq.services.fleet import (
+    DEMO_PEER_TRANSPORTS,
+    _demo_fleet,
+    add_host_network,
+    parse_tailscale_status,
+)
+from nodehq.services.map_overlays import duration_ms
 from nodehq.services.v2_services import (
     STAGING_DIR_NAME,
     TRASH_DIR_NAME,
     ChunkedUploadManager,
+    UnknownDeviceError,
     inspect_render_progress,
     send_wol,
 )
@@ -39,7 +48,7 @@ HOSTED_DEMO_FILES = {
     "Welcome.txt": "Welcome to the NodeHQ read-only demo share.\nThese sample files are in memory only.\n",
     "Fleet-notes.txt": (
         "Simulated devices: Mac Studio, Workstation PC, iPhone 17 Pro, Alienware PC.\n"
-        "Addresses use the documentation range 100.64.10.x.\n"
+        "IP and MAC addresses are masked.\n"
     ),
 }
 
@@ -206,6 +215,8 @@ def apply_macos_pointer_event(event: dict[str, Any]) -> bool:
 
 
 class NodeHQV2Manager:
+    PING_BATCH_LIMIT = 6
+
     def __init__(self, settings: Settings, audit: logging.Logger | None = None) -> None:
         self.settings = settings
         self.llm_base = settings.llama_server_url.partition("?")[0].partition("#")[0].rstrip("/")
@@ -223,6 +234,9 @@ class NodeHQV2Manager:
         self._ping_lock = threading.Lock()
         self._ping_hist: dict[str, Any] = {}
         self._ping_last: dict[str, float] = {}
+        self._ping_targets: dict[str, str] = {}
+        self._active_ping_targets: dict[str, str] = {}
+        self._ping_seq: dict[str, int] = {}
         self._ping_running = False
         self._demo_share: tempfile.TemporaryDirectory | None = None
         self._uploads: dict[bool, ChunkedUploadManager] = {}
@@ -315,63 +329,59 @@ class NodeHQV2Manager:
         self.clipboard.sweep()
 
     # --- Constellation Topology ---
+    @staticmethod
+    def _map_node(device: dict[str, Any], x: int, y: int) -> dict[str, Any]:
+        return {
+            "id": device["id"], "label": device["name"], "image": device["image"],
+            "sub": device["role"] if device["is_self"] else device["status_label"],
+            "x": x, "y": y, "status": device["status"], "is_hub": device["is_self"],
+            **{key: device[key] for key in (
+                "hostname", "ip", "mac_address", "wifi_rssi_dbm", "latency_ms", "latency_updated_at"
+            )},
+        }
+
     def get_topology(self, demo: bool = False) -> dict[str, Any]:
-        if not demo:
+        if not (demo or self.settings.demo_mode or self.settings.hosted_demo):
             return self._live_topology()
+        fleet = _demo_fleet()
         t = time.time()
 
-        def _spark(base: float, amp: float, phase: float) -> list[float]:
-            return [round(max(0.4, base + amp * math.sin((t - (19 - i) * 1.2) / 3.0 + phase)), 1) for i in range(20)]
+        def _spark(base: float) -> list[float]:
+            return [round(max(0.4, base + 0.5 * math.sin((t - (19 - i) * 1.2) / 3.0)), 1)
+                    for i in range(20)]
 
+        positions = {
+            "workstation": (400, 205), "windows-pc": (670, 130), "iphone": (135, 125),
+            "ipad": (140, 300), "mini-pc": (665, 300), "gaming-pc": (400, 365),
+        }
+        subtitles = {
+            "workstation": "Local Tailscale Host", "windows-pc": "Windows 11",
+            "iphone": "iOS · Mobile", "ipad": "Desk Display",
+            "mini-pc": "Linux Build Server", "gaming-pc": "Not joined",
+        }
+        demo_latency = {
+            "windows-pc": round(2.4 + 0.4 * abs(math.sin(t / 4.0)), 1),
+            "iphone": round(17.8 + 2.1 * abs(math.cos(t / 5.0)), 1),
+            "ipad": round(23.5 + 1.6 * abs(math.sin(t / 6.0)), 1),
+            "mini-pc": round(31.2 + 3.4 * abs(math.cos(t / 4.5)), 1),
+        }
         nodes = [
-            {"id": "workstation", "image": "/static/devices/mini-pc.png", "label": "Mac Studio", "sub": "Local Tailscale Host", "x": 400, "y": 205, "status": "online", "is_hub": True},
-            {"id": "windows-pc", "image": "/static/devices/mini-pc.png", "label": "Workstation PC", "sub": "Windows 11", "x": 670, "y": 130, "status": "online", "is_hub": False},
-            {"id": "iphone", "image": "/static/devices/iphone.png", "label": "iPhone 17 Pro", "sub": "iOS · Mobile", "x": 135, "y": 125, "status": "online", "is_hub": False},
-            {"id": "ipad", "image": "/static/devices/ipad.png", "label": "iPad", "sub": "Desk Display", "x": 140, "y": 300, "status": "idle", "is_hub": False},
-            {"id": "mini-pc", "image": "/static/devices/mini-pc.png", "label": "Linux Mini PC", "sub": "Linux Build Server", "x": 665, "y": 300, "status": "online", "is_hub": False},
-            {"id": "gaming-pc", "image": "/static/devices/gaming-pc.png", "label": "Alienware PC", "sub": "Not joined", "x": 400, "y": 365, "status": "not_joined", "is_hub": False},
+            {**self._map_node(d, *positions[d["id"]]), "sub": subtitles[d["id"]]}
+            for d in fleet["devices"]
         ]
-
         links = [
             {
-                "from": "workstation",
-                "to": "windows-pc",
-                "transport": "DIRECT",
-                "relay": None,
-                "latency_ms": round(2.4 + 0.4 * abs(math.sin(t / 4.0)), 1),
-                "sparkline": _spark(2.4, 0.5, 0.2),
-            },
-            {
-                "from": "workstation",
-                "to": "iphone",
-                "transport": "DIRECT",
-                "relay": None,
-                "latency_ms": round(17.8 + 2.1 * abs(math.cos(t / 5.0)), 1),
-                "sparkline": _spark(18.0, 2.2, 1.1),
-            },
-            {
-                "from": "workstation",
-                "to": "ipad",
-                "transport": "DIRECT",
-                "relay": None,
-                "latency_ms": round(23.5 + 1.6 * abs(math.sin(t / 6.0)), 1),
-                "sparkline": _spark(23.8, 1.8, 2.0),
-            },
-            {
-                "from": "workstation",
-                "to": "mini-pc",
-                "transport": "DERP",
-                "relay": "nyc",
-                "latency_ms": round(31.2 + 3.4 * abs(math.cos(t / 4.5)), 1),
-                "sparkline": _spark(31.5, 3.2, 0.7),
-            },
+                "from": "workstation", "to": peer,
+                "transport": transport,
+                "relay": relay,
+                "latency_ms": demo_latency[peer], "latency_updated_at": t,
+                "sparkline": _spark(demo_latency[peer]),
+            }
+            for peer, (transport, relay) in DEMO_PEER_TRANSPORTS.items()
         ]
         return {
-            "mode": "demo" if demo else "live",
-            "telemetry_label": "Demo" if demo else "Live",
-            "updated_at": round(t, 2),
-            "nodes": nodes,
-            "links": links,
+            "mode": "demo", "telemetry_label": "Demo",
+            "updated_at": fleet["updated_at"], "nodes": nodes, "links": links,
         }
 
     # --- Live topology: real tailscale status + real measured pings (no simulated waves) ---
@@ -400,31 +410,58 @@ class NodeHQV2Manager:
             )
         except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
             return None, None
-        out = (proc.stdout or "") + (proc.stderr or "")
-        m = re.search(r"pong from .*? via (.+?) in ([0-9.]+)\s*(ms|s)", out)
+        out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        m = re.search(r"pong from .*? via (.+?) in (\d+(?:\.\d+)?\s*(?:ms|s|us|µs|ns))\b", out)
         if not m:
             return None, None
-        rtt = float(m.group(2)) * (1000.0 if m.group(3) == "s" else 1.0)
+        rtt = duration_ms(m[2])
+        if rtt is None:
+            return None, None
         via = m.group(1)
-        return round(rtt, 1), ("derp" if via.upper().startswith("DERP") else "direct")
+        return rtt, ("derp" if via.upper().startswith("DERP") else "direct")
 
     def _schedule_pings(self, targets: dict[str, str]) -> None:
-        import threading
         now = time.time()
         with self._ping_lock:
+            current = dict(targets)
+            self._active_ping_targets = current
+            for stale in set(self._ping_targets) | set(self._ping_last) | set(self._ping_hist) | set(self._ping_seq):
+                if stale not in current:
+                    self._ping_targets.pop(stale, None)
+                    self._ping_last.pop(stale, None)
+                    self._ping_hist.pop(stale, None)
+                    self._ping_seq.pop(stale, None)
+                elif self._ping_targets.get(stale) not in (None, current[stale]):
+                    self._ping_targets.pop(stale, None)
+                    self._ping_last.pop(stale, None)
+                    self._ping_hist.pop(stale, None)
             if self._ping_running:
                 return
-            due = {k: ip for k, ip in targets.items() if now - self._ping_last.get(k, 0) >= 5.0}
-            if not due:
+            due_keys = [
+                k for k, ip in current.items()
+                if self._ping_targets.get(k) != ip or now - self._ping_last.get(k, 0.0) >= 5.0
+            ]
+            if not due_keys:
                 return
+            due_keys.sort(key=lambda k: (self._ping_last.get(k, 0.0), self._ping_seq.get(k, 0), k))
+            batch = [(k, current[k]) for k in due_keys[:self.PING_BATCH_LIMIT]]
             self._ping_running = True
 
         def _work() -> None:
             try:
-                for key, ip in due.items():
+                for key, ip in batch:
+                    with self._ping_lock:
+                        if self._active_ping_targets.get(key) != ip:
+                            continue
                     rtt, _ = self._ping_once(ip)
                     with self._ping_lock:
+                        if self._active_ping_targets.get(key) != ip:
+                            continue
+                        if self._ping_targets.get(key) != ip:
+                            self._ping_hist.pop(key, None)
+                        self._ping_targets[key] = ip
                         self._ping_last[key] = time.time()
+                        self._ping_seq[key] = self._ping_seq.get(key, 0) + 1
                         if rtt is not None:
                             self._ping_hist.setdefault(key, deque(maxlen=20)).append(rtt)
                         else:
@@ -435,13 +472,44 @@ class NodeHQV2Manager:
 
         threading.Thread(target=_work, name="nodehq-ping", daemon=True).start()
 
-    def _live_topology(self) -> dict[str, Any]:
-        import math as _math
-        from nodehq.services.fleet import parse_tailscale_status, peer_transport
+    def peer_ping(self, device: dict[str, Any]) -> dict[str, Any]:
+        """Share the map's recent measurements with cards without starting new probes."""
+        now = time.time()
+        key = device["id"]
+        target_ip = device.get("tailscale_ip") or device.get("ip")
+        history, measured_at = [], None
+        if device["status"] == "online" and not device["is_self"] and target_ip:
+            with self._ping_lock:
+                if self._ping_targets.get(key) == target_ip:
+                    history = list(self._ping_hist.get(key, []))
+                    measured_at = self._ping_last.get(key)
+        ms = device["latency_ms"]
+        latency_updated_at = device.get("latency_updated_at")
+        status = "failed" if measured_at else "no_ping_yet"
+        if ms is not None:
+            status = "ok"
+            if latency_updated_at is None:
+                latency_updated_at = round(now, 2)
+        elif history and measured_at is not None:
+            if 0 <= now - measured_at <= 30:
+                ms, status, latency_updated_at = history[-1], "ok", round(measured_at, 2)
+            else:
+                status, latency_updated_at = "stale", None
+        else:
+            latency_updated_at = None
+        return {
+            "latency_ms": ms,
+            "latency_updated_at": latency_updated_at,
+            "ping_status": status,
+            "ping_updated_at": measured_at,
+            "sparkline": history,
+        }
 
+    def _live_topology(self) -> dict[str, Any]:
         t = time.time()
         raw = self._tailscale_status_json()
         if raw is None:
+            self._schedule_pings({})
             return {
                 "mode": "live",
                 "telemetry_label": "Live",
@@ -451,69 +519,35 @@ class NodeHQV2Manager:
                 "links": [],
             }
 
-        fleet = parse_tailscale_status(raw, wol_allowlist=self.settings.wol_allowlist)
-        raw_nodes: dict[str, dict[str, Any]] = {}
-        self_raw = raw.get("Self") if isinstance(raw.get("Self"), dict) else None
-        if self_raw:
-            raw_nodes[str(self_raw.get("ID") or "").lower()] = self_raw
-        for peer in (raw.get("Peer") or {}).values():
-            if isinstance(peer, dict):
-                raw_nodes[str(peer.get("ID") or "").lower()] = peer
+        fleet = parse_tailscale_status(
+            raw, wol_allowlist=self.settings.wol_allowlist, include_transport=True,
+        )
 
         devices = list(fleet.get("devices") or [])
         hub = next((d for d in devices if d.get("is_self")), None)
         others = [d for d in devices if d is not hub]
+        add_host_network(devices)
+        self._schedule_pings({
+            d["id"]: target_ip for d in others
+            if "_transport" in d and d["status"] == "online"
+            and d["latency_ms"] is None
+            and (target_ip := d.get("tailscale_ip") or d.get("ip"))
+        })
 
-        nodes = []
-        if hub:
-            nodes.append({
-                "id": hub["id"], "label": hub["name"], "sub": hub.get("role") or "Host",
-                "image": hub.get("image") or "/static/devices/mac-studio.png",
-                "x": 400, "y": 205, "status": hub.get("status"), "is_hub": True,
-            })
-        n = max(1, len(others))
-        for i, d in enumerate(others):
-            ang = -_math.pi / 2 + (2 * _math.pi * i / n) + (_math.pi / n if n > 1 else 0)
-            # spread around the hub, keep inside the 800x440 viewBox
-            x = 400 + 265 * _math.cos(ang)
-            y = 215 + 140 * _math.sin(ang)
-            nodes.append({
-                "id": d["id"], "label": d["name"], "image": d.get("image") or "/static/devices/mini-pc.png",
-                "sub": d.get("status_label") or d.get("status") or "",
-                "x": round(max(70, min(730, x))), "y": round(max(50, min(380, y))),
-                "status": d.get("status"), "is_hub": False,
-            })
-
-        targets: dict[str, str] = {}
-        for d in others:
-            rn = raw_nodes.get(str(d["id"]).lower())
-            ip = (d.get("ip") or "").strip()
-            if rn is not None and ip and ip != "—" and d.get("status") != "not_joined":
-                targets[d["id"]] = ip
-        self._schedule_pings(targets)
-
+        nodes = [self._map_node(hub, 400, 205)] if hub else []
         links = []
-        if hub:
-            for d in others:
-                rn = raw_nodes.get(str(d["id"]).lower())
-                if rn is None or d.get("status") == "not_joined":
-                    continue
-                with self._ping_lock:
-                    hist = list(self._ping_hist.get(d["id"], []))
-                    measured_at = self._ping_last.get(d["id"])
-                transport, relay_label = peer_transport(rn)
-                ping_status = "ok" if hist else ("failed" if measured_at else "no_ping_yet")
-                if hist and measured_at is not None and t - measured_at > 30:
-                    ping_status = "stale"
+        n = len(others)
+        for i, d in enumerate(others):
+            angle = -math.pi / 2 + (2 * math.pi * i / n) + (math.pi / n if n > 1 else 0)
+            ping = self.peer_ping(d)
+            d["latency_ms"] = ping["latency_ms"]
+            d["latency_updated_at"] = ping["latency_updated_at"]
+            nodes.append(self._map_node(d, round(400 + 265 * math.cos(angle)), round(215 + 140 * math.sin(angle))))
+            if hub and "_transport" in d and d["status"] != "not_joined":
+                transport, relay = d["_transport"]
                 links.append({
-                    "from": hub["id"],
-                    "to": d["id"],
-                    "transport": transport,
-                    "relay": relay_label,
-                    "latency_ms": hist[-1] if ping_status == "ok" else None,
-                    "ping_status": ping_status,
-                    "ping_updated_at": measured_at,
-                    "sparkline": hist,
+                    "from": hub["id"], "to": d["id"],
+                    "transport": transport, "relay": relay, **ping,
                 })
         return {
             "mode": "live",
@@ -867,6 +901,7 @@ class NodeHQV2Manager:
             sec_per_frame = 14.2
             eta_sec = int(round((total - done) * sec_per_frame))
             return {
+                **progress(t - min(4, self.settings.job_stall_seconds - 1), t, self.settings.job_stall_seconds),
                 "mode": "demo",
                 "telemetry_label": "Demo",
                 "project": "Demo Scene",
@@ -897,6 +932,7 @@ class NodeHQV2Manager:
         prog = inspect_render_progress(
             frames_dir=str(self.settings.blender_render_dir),
             total_frames=self.settings.blender_total_frames,
+            stale_after_seconds=self.settings.job_stall_seconds,
             log_file=str(self.settings.blender_log_path) if self.settings.blender_log_path else None,
         )
         eta_sec = prog.get("eta_seconds")
@@ -905,6 +941,7 @@ class NodeHQV2Manager:
             "mode": "live",
             "telemetry_label": "Live",
             "project": self.settings.blender_render_dir.name,
+            **{key: prog[key] for key in ("progress_state", "last_progress_at", "idle_seconds") if key in prog},
             "status": prog.get("status", "idle"),
             "frames_done": prog.get("frames_done", 0),
             "frames_total": prog.get("frames_total", self.settings.blender_total_frames),
@@ -952,6 +989,7 @@ class NodeHQV2Manager:
         if demo or self.settings.blender_render_dir is not None:
             services.append({
                 "id": "blender-render",
+                **{key: blender[key] for key in ("progress_state", "last_progress_at", "idle_seconds") if key in blender},
                 "name": f"Blender · {blender['project']}",
                 "status": blender["status"],
                 "metric": f"{blender['frames_done']}/{blender['frames_total']} ({blender['percent']}%) · ETA {blender['eta_human']}",
@@ -984,23 +1022,19 @@ class NodeHQV2Manager:
                 "message": "Simulated restart" if action == "restart" else service["status"]}
 
     def wake_device(self, device_id: str, demo: bool = False) -> dict[str, Any]:
+        demo = demo or self.settings.demo_mode or self.settings.hosted_demo
         if demo:
-            allowlist = {"windows-pc": "02:00:00:00:00:12"}
+            # A dry run needs neither a destination MAC nor a broadcast address.
+            if device_id != "windows-pc":
+                raise UnknownDeviceError("Unknown demo device")
+            result = {"device_id": device_id, "bytes_sent": 0}
         else:
-            allowlist = dict(self.settings.wol_allowlist)
-
-        sent_packets: list[bytes] = []
-
-        def _dry_run_sender(packet: bytes, _addr: tuple[str, int]) -> None:
-            sent_packets.append(packet)
-
-        sender = _dry_run_sender if demo else None
-        result = send_wol(device_id=device_id, allowlist=allowlist, sender=sender)
+            result = send_wol(device_id=device_id, allowlist=dict(self.settings.wol_allowlist))
         return {
             "ok": True,
             "mode": "demo" if demo else "live",
             "device_id": device_id,
-            "packet_bytes": len(sent_packets[0]) if sent_packets else 102,
+            "packet_bytes": 6 + 16 * 6 if demo else result["bytes_sent"],
             "detail": result,
             "message": f"Magic packet dispatched to {device_id}" + (" (Demo dry-run)" if demo else ""),
         }

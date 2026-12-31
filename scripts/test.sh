@@ -17,11 +17,27 @@ fi
 "$python" -m pytest -q
 
 node --check nodehq/static/app.js
+node --check nodehq/static/card-sparklines.js
+node --check nodehq/static/device-times.js
+node --check nodehq/static/job-controls.js
+node --check nodehq/static/alerts-timeline.js
+node --check nodehq/static/alert-worker.js
+node --test tests/alert-ui.test.mjs
+node --check nodehq/static/settings-sheet.js
+node --check tests/e2e/settings.mjs
+node --check nodehq/static/map-overlays.js
 node --check nodehq/static/clipboard.js
+node --check nodehq/static/helper-stats.js
+node --check nodehq/static/history-charts.js
+node --check nodehq/static/hardware-health.js
+node --check nodehq/static/stats-observation.js
+node --check nodehq/static/stats-request.js
+node --check nodehq/static/updates-panel.js
 node --check nodehq/static/transfers.js
 node --check nodehq/static/sha256.js
 node --check nodehq/static/qr.js
 node --test tests/helper-stats.test.mjs
+node --test tests/updates-panel.test.mjs
 node --test tests/screen-refresh.test.mjs
 node --test tests/constellation-layout.test.mjs
 node --test tests/demo-terminal.test.mjs

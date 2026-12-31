@@ -18,6 +18,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+from nodehq.services.updates import demo_updates
+
 try:
     import psutil
 except ImportError:  # pragma: no cover
@@ -297,12 +299,15 @@ def collect_telemetry(
 def get_windows_telemetry(demo: bool = False, hostname: str = DEFAULT_HOSTNAME) -> dict[str, Any]:
     """Return clearly labeled Demo Windows telemetry or live collector snapshot."""
     if demo:
+        # Never echo a configured private hostname in demo responses.
+        safe_hostname = DEFAULT_HOSTNAME
+        updates = demo_updates("windows-pc")
         now = time.time()
         wave = math.sin(now / 9.0)
         demo_providers = Providers(
-            hostname=lambda: hostname,
+            hostname=lambda: safe_hostname,
             os_version=lambda: "Windows 11",
-            uptime_seconds=lambda: 412800,
+            uptime_seconds=lambda: updates["uptime_seconds"],
             cpu_percent=lambda: round(21.4 + 4.5 * wave, 1),
             cpu_count=lambda: 16,
             memory=lambda: (round(12.6 + 0.5 * abs(wave), 2), 32.0),
@@ -314,8 +319,8 @@ def get_windows_telemetry(demo: bool = False, hostname: str = DEFAULT_HOSTNAME) 
                 {"pid": 5210, "name": "python.exe", "cpu_percent": 3.8, "memory_mb": 420.0},
             ],
         )
-        snap = collect_telemetry(demo_providers, default_hostname=hostname)
-        snap.update(mode="demo", platform="Windows", source_host=hostname)
+        snap = collect_telemetry(demo_providers, default_hostname=safe_hostname)
+        snap.update(mode="demo", platform="Windows", source_host=safe_hostname, updates=updates)
         snap["telemetry_label"] = "Demo"
         return snap
 

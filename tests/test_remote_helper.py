@@ -7,7 +7,6 @@ from dataclasses import replace
 import json
 import os
 import secrets
-import sys
 from threading import Event, Thread
 import time
 from unittest.mock import ANY, AsyncMock, Mock
@@ -16,8 +15,8 @@ from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
 import pytest
 
+from helper_network import ControlledDeadlines, authorized, network, reply, sample
 from nodehq.helper.__main__ import MetricsServer
-from nodehq.helper.metrics import Providers, collect
 from nodehq.main import create_app
 from nodehq.services import remote_helper as remote
 
@@ -40,10 +39,28 @@ def paired(monkeypatch, tmp_path):
     return configure
 
 
-def sample():
-    return collect(Providers(lambda: 20, lambda: (8, 16), lambda: None, lambda: (10, 100)))
+def test_apply_restores_pair_generations_after_suspension():
+    stats = remote.HelperStats()
+    stats.names = {"peer": ("peer",), "new": ("new",)}
+    stats._apply({"peer": None})
+    previous = stats._pair_generations["peer"]
+    series = stats.samples["peer"]["series"]
+    stats._apply(None)
+    assert stats.suspended and not stats._pair_generations
+
+    entries = {"peer": None, "new": None}
+    stats._apply(entries)
+    assert not stats.suspended
+    assert stats.samples["peer"]["series"] == series
+    assert stats.samples["new"]["state"] == "pending"
+    restored = stats._pair_generations.copy()
+    assert restored.keys() == entries.keys()
+    assert restored["peer"] is not previous
+    stats._apply(entries)
+    assert stats._pair_generations == restored
 
 
+@pytest.mark.usefixtures("inventory_deadlines")
 def test_real_token_poll_and_unpaired_card(client, paired, monkeypatch, caplog):
     # Transport must ignore proxy environment settings.
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
@@ -61,6 +78,8 @@ def test_real_token_poll_and_unpaired_card(client, paired, monkeypatch, caplog):
             stats = client.get("/api/fleet/helpers")
             assert stats.json()["peer"]["state"] == "live"
             assert stats.json()["peer"]["disk"]["total"] > 0
+            assert stats.json()["peer"]["smart_status"] in {"healthy", "warning", "failing", "unknown"}
+            assert "gpu_temp_c" in stats.json()["peer"]
             cached = client.get("/api/fleet")
             current = cached.json()["devices"][1]["helper"]
             original = stats.json()["peer"]
@@ -91,6 +110,7 @@ def test_real_token_poll_and_unpaired_card(client, paired, monkeypatch, caplog):
     "http://127.0.0.1:65536", "http://127.0.0.1/elsewhere", "http://127.0.0.1/?x=1",
     "http://127.0.0.1/#foo", "https://127.0.0.1", "file:///etc", "http://127.0.0.1\n",
 ])
+@pytest.mark.usefixtures("inventory_deadlines")
 def test_invalid_pair_never_contacts_network(client, paired, monkeypatch, url):
     send = AsyncMock()
     monkeypatch.setattr(asyncio, "open_connection", send)
@@ -124,75 +144,12 @@ def test_demo_never_polls(monkeypatch, settings, paired, mode):
         send.assert_not_called()
 
 
-def reply(body=None, headers=None, status=200):
-    if body is None:
-        body = json.dumps(sample()).encode()
-    fields = {"Content-Type": "application/json", **(headers or {})}
-    lines = [f"HTTP/1.1 {status} Test", *(f"{k}: {v}" for k, v in fields.items())]
-    return ("\r\n".join(lines) + "\r\n\r\n").encode() + body
-
-
-def network(monkeypatch, respond=None, *, connected=None, source=None, peer=None):
-    """Exercise the real HTTP framing and record the first socket write separately."""
-    writes = []
-
-    async def connect(host, port, **kwargs):
-        if connected:
-            await connected()
-        reader = asyncio.StreamReader()
-        writer = Mock()
-        sock = writer.get_extra_info.return_value
-        local = "fd7a:115c:a1e0::2" if ":" in host else "100.64.10.11"
-        sock.getsockname.return_value = source if source is not None else (local, 49152)
-        sock.getpeername.return_value = peer if peer is not None else (host, port)
-        writer.write.side_effect = lambda data: writes.append(host)
-
-        async def drain():
-            data = writer.write.call_args.args[0]
-            assert data.startswith(b"GET /metrics HTTP/1.1\r\n")
-            reader.feed_data(await respond(host, data) if respond else reply())
-            reader.feed_eof()
-
-        writer.drain = drain
-        return reader, writer
-
-    monkeypatch.setattr(asyncio, "open_connection", connect)
-    return writes
-
-
-def authorized(data, token):
-    return f"Authorization: Bearer {token}".encode() in data.split(b"\r\n")
-
-
-class _RecoveryRequestDeadlines:
-    """Let the recovery test expire a request without racing real elapsed time."""
-
-    def __init__(self):
-        self.current = None
-        self.expired = 0
-
-    def __getattr__(self, name):
-        return getattr(asyncio, name)
-
-    def timeout(self, delay):
-        caller = sys._getframe(1)
-        if caller.f_code is remote.HelperStats._request.__code__:
-            assert delay == remote.TIMEOUT and delay > 0
-            self.current = asyncio.timeout(None)
-            return self.current
-        return asyncio.timeout(delay)
-
-    def expire(self):
-        assert self.current is not None
-        self.expired += 1
-        self.current.reschedule(asyncio.get_running_loop().time())
-
-
 @pytest.mark.parametrize("failure", [
     "stale", "future", "unauthorized", "timeout", "offline", "redirect", "media", "size", "length",
     "compression", "invalid-json", "leaked-field", "out-of-range", "bad-type", "bad-total", "nan",
     "reason", "version", "missing",
 ])
+@pytest.mark.usefixtures("inventory_deadlines")
 def test_preserve_previous_and_recover(client, paired, monkeypatch, failure):
     token = paired()
     calls = []
@@ -246,13 +203,13 @@ def test_preserve_previous_and_recover(client, paired, monkeypatch, failure):
         return reply(json.dumps(data).encode(), headers)
 
     network(monkeypatch, send)
-    # Exercise the production deadline setting without depending on runner speed.
-    deadlines = _RecoveryRequestDeadlines()
-    monkeypatch.setattr(remote, "asyncio", deadlines)
     # Expire the poll throttle without changing asyncio's monotonic clock.
     clock = type("Clock", (), {"monotonic": lambda: 3 * len(calls), "time": time.time})
     monkeypatch.setattr(remote, "time", clock)
     assert client.get("/api/fleet").status_code == 200 and not calls
+    # Switch from the inventory timer to the request timer only after discovery.
+    deadlines = ControlledDeadlines()
+    monkeypatch.setattr(remote, "asyncio", deadlines)
     previous = client.get("/api/fleet/helpers").json()["peer"]
     assert previous["state"] == "live"
     assert 0 < previous.pop("fresh_ms") <= 30000
@@ -268,6 +225,7 @@ def test_preserve_previous_and_recover(client, paired, monkeypatch, failure):
     assert deadlines.expired == (1 if failure == "timeout" else 0)
 
 
+@pytest.mark.usefixtures("inventory_deadlines")
 def test_recovery_survives_delayed_connected_authorization(client, paired, monkeypatch):
     original_poll = remote.HelperStats.poll
     original_verify = remote.HelperStats._verify
@@ -363,6 +321,7 @@ async def test_only_current_device_addresses_receive_auth(monkeypatch, device_id
     async def send(host, request):
         requests.append(host)
         assert authorized(request, config[device_id]["token"])
+        assert request.lower().split(b"\r\n").count(b"x-nodehq-hardware: 1") == 1
         return reply()
 
     network(monkeypatch, send)
@@ -385,6 +344,7 @@ async def test_only_current_device_addresses_receive_auth(monkeypatch, device_id
         assert requests == [host.strip("[]")]
 
 
+@pytest.mark.usefixtures("inventory_deadlines")
 def test_lan_placeholder_never_contacts_unlisted_ip(client, paired, monkeypatch, tmp_path):
     import nodehq.services.tailscale as tailscale
 
@@ -403,12 +363,14 @@ def test_lan_placeholder_never_contacts_unlisted_ip(client, paired, monkeypatch,
 
 
 @pytest.mark.anyio
-async def test_queued_helper_gets_full_timeout(monkeypatch):
-    keys = [f"box-{i}" for i in range(17)]
+@pytest.mark.parametrize("queued", [1, 2])
+async def test_queued_helper_gets_full_timeout(monkeypatch, queued):
+    keys = [f"box-{i}" for i in range(16 + queued)]
     config = _config(monkeypatch, keys)
     stats = remote.HelperStats()
     await stats.attach([{"id": key, "hostname": key} for key in keys])
-    pool = asyncio.Semaphore(16)
+    deadlines = ControlledDeadlines()
+    monkeypatch.setattr(remote, "asyncio", deadlines)
     peak = active = 0
 
     async def send(host, request):
@@ -416,22 +378,29 @@ async def test_queued_helper_gets_full_timeout(monkeypatch):
         active += 1
         peak = max(active, peak)
         try:
-            async with pool:
-                if not authorized(request, config[keys[-1]]["token"]):
-                    await asyncio.Event().wait()
+            if any(authorized(request, config[key]["token"]) for key in keys[16:]):
+                # No queued helper may start its deadline with the first batch.
+                assert deadlines.expired == 16
                 await asyncio.sleep(0.01)
                 return reply()
+            if active == 16:
+                assert len(deadlines.requests) == 16
+                deadlines.expire_batch(deadlines.requests)
+            await asyncio.Event().wait()
         finally:
             active -= 1
 
     network(monkeypatch, send)
-    monkeypatch.setattr(remote, "TIMEOUT", 0.1)
     samples = await stats.poll()
-    assert samples[keys[-1]]["state"] == "live"
     assert peak == 16
-    assert all(samples[key]["state"] == "offline" for key in keys[:-1])
+    assert len(deadlines.requests) == len(keys)
+    assert all(deadline.expired() for deadline in deadlines.requests[:16])
+    assert all(deadline.when() is not None and not deadline.expired() for deadline in deadlines.requests[16:])
+    assert all(samples[key]["state"] == "live" for key in keys[16:])
+    assert all(samples[key]["state"] == "offline" for key in keys[:16])
 
 
+@pytest.mark.usefixtures("inventory_deadlines")
 def test_reflected_auth_never_logged(client, paired, caplog):
     import logging
     from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -501,7 +470,12 @@ async def test_superseded_discovery_cannot_suspend_or_unpair(settings, monkeypat
         older = asyncio.create_task(client.get("/api/fleet"))
         try:
             assert await asyncio.to_thread(entered.wait, 1)
-            newer = (await client.get("/api/fleet")).json()
+            # Browser and alert monitor use the same serialized status read.
+            # Queue the next discovery before releasing the older read.
+            request = asyncio.create_task(client.get("/api/fleet"))
+            await asyncio.sleep(0)
+            release.set()
+            newer = (await request).json()
             pending = newer["devices"][1]["helper"]
         finally:
             release.set()
@@ -540,6 +514,7 @@ async def test_discovery_superseded_during_config_read(monkeypatch):
     assert devices[0]["helper"]["series"] == previous["series"]
 
 
+@pytest.mark.usefixtures("inventory_deadlines")
 def test_initial_outage_signals_only_configured_helpers(client, monkeypatch, tmp_path):
     path = tmp_path / "devices.local.json"
     monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(path))
@@ -562,6 +537,7 @@ def test_initial_outage_signals_only_configured_helpers(client, monkeypatch, tmp
     assert "helper" in local["devices"][0] and not local.get("discovery_pending")
 
 
+@pytest.mark.usefixtures("inventory_deadlines")
 def test_poll_recovers_discovery_after_other_browser_closes(client, monkeypatch, tmp_path):
     path = tmp_path / "devices.local.json"
     monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(path))
@@ -618,8 +594,62 @@ async def test_late_poll_discovery_cannot_restore_removed_peer(monkeypatch):
     assert await polling == {} and not writes
 
 
+@pytest.mark.anyio
 @pytest.mark.parametrize("available", [True, False])
-def test_lan_inventory_retries_same_file_after_read_failure(client, monkeypatch, tmp_path, available):
+async def test_display_timeout_recovers_on_same_inventory(settings, tmp_path, monkeypatch, available):
+    """Exercise the real display deadline with the same loop across HTTP requests."""
+    path = tmp_path / "devices.local.json"
+    monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(path))
+    device = "peer" if available else "box"
+    host = "100.64.10.12" if available else "127.0.0.1"
+    pair = {"url": f"http://{host}:8841", "token": secrets.token_urlsafe(32)}
+    path.write_text(json.dumps({"lan_devices": [{"id": "box"}], "helpers": {device: pair}}))
+    monkeypatch.setattr("nodehq.services.fleet.read_status", network_status if available else lambda: None)
+    entered, release = asyncio.Event(), asyncio.Event()
+    display = remote.HelperStats._display_read
+    reads = []
+
+    async def held(self, snapshot):
+        reads.append(asyncio.current_task())
+        entered.set()
+        await release.wait()
+        return await display(self, snapshot)
+
+    monkeypatch.setattr(remote.HelperStats, "_display_read", held)
+    app = create_app(settings)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://localhost",
+                           headers={"X-API-Token": settings.api_token}) as api:
+        try:
+            async with asyncio.timeout(3):
+                pending = (await api.get("/api/fleet")).json()
+            assert entered.is_set() and pending["helpers_pending"] and pending["helpers_unavailable"]
+            assert all("helper" not in d for d in pending["devices"])
+            assert len(reads) == 1 and not reads[0].done()
+        finally:
+            release.set()
+        await asyncio.wait_for(asyncio.shield(reads[0]), 2)
+        # Reusing the finished read starts a separate generation check. Its
+        # worker can also outlast the display budget, even with a warm cache.
+        recovery = ControlledDeadlines(remote.HelperStats.attach)
+        monkeypatch.setattr(remote, "asyncio", recovery)
+        ready = (await api.get("/api/fleet")).json()
+        assert len(recovery.requests) == 1 and not recovery.requests[0].expired()
+        assert not ready.get("helpers_pending") and not ready.get("discovery_pending")
+        assert next(d for d in ready["devices"] if d["id"] == device)["helper"]["state"] == "pending"
+        assert len(reads) == 1
+        if available:
+            # A recovered peer must be ready to poll and record exactly one sample.
+            request = AsyncMock(return_value=sample())
+            monkeypatch.setattr(remote.HelperStats, "_request", request)
+            result = await api.get("/api/fleet/helpers")
+            assert result.status_code == 200 and result.json()[device]["state"] == "live"
+            history = await api.get(f"/api/fleet/{device}/history?window=15m")
+            assert history.status_code == 200 and len(history.json()["points"]) == 1
+            request.assert_awaited_once()
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_lan_inventory_retries_same_file_after_read_failure(client, monkeypatch, tmp_path, available, inventory_deadlines):
     from nodehq import devices
 
     path = tmp_path / "devices.local.json"
@@ -638,6 +668,7 @@ def test_lan_inventory_retries_same_file_after_read_failure(client, monkeypatch,
         box = next(d for d in recovered["devices"] if d["id"] == "box")
         assert box["helper"]["state"] == "pending"
     assert read.call_count == 2
+    assert len(inventory_deadlines.requests) == 2
 
 
 @pytest.mark.anyio
@@ -661,7 +692,7 @@ async def test_fallback_and_retained_device_share_one_pairing(monkeypatch, key):
     assert stable["helper"]["series"] == series
 
 
-def test_discovery_outage_preserves_only_unchanged_pairings(client, monkeypatch, tmp_path):
+def test_discovery_outage_preserves_only_unchanged_pairings(client, monkeypatch, tmp_path, inventory_deadlines):
     path = tmp_path / "devices.local.json"
     monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(path))
     pair = {"url": "http://100.64.10.12:8841", "token": secrets.token_urlsafe(32)}
@@ -670,7 +701,9 @@ def test_discovery_outage_preserves_only_unchanged_pairings(client, monkeypatch,
     monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: status)
     monkeypatch.setattr(remote.tailscale, "read_status", network_status)
     writes = network(monkeypatch)
-    client.get("/api/fleet")
+    initial = client.get("/api/fleet").json()
+    assert not initial.get("helpers_pending")
+    assert next(d for d in initial["devices"] if d["id"] == "peer")["helper"]["state"] == "pending"
     previous = client.get("/api/fleet/helpers").json()["peer"]
     assert previous["state"] == "live"
     previous.pop("fresh_ms")
@@ -1222,22 +1255,44 @@ async def test_attachment_retains_slow_metadata_validation(monkeypatch):
     config = _config(monkeypatch, ["peer"])
     stats = remote.HelperStats()
     devices = [{"id": "peer", "hostname": "box"}]
-    generation = remote._generation
-
-    def slow_metadata():
-        time.sleep(0.3)
-        return generation()
-
-    metadata = Mock(side_effect=slow_metadata)
+    metadata = Mock(wraps=remote._generation)
     monkeypatch.setattr(remote, "_generation", metadata)
+    config_call = stats.config_call
+    resume = asyncio.Event()
+
+    async def held(fn, *args, **kwargs):
+        # Expire the display request while its read or validation is in flight.
+        # Keep the independent authorization deadline and real worker calls.
+        if fn == stats._load or fn is metadata:
+            deadlines.expire()
+            await resume.wait()
+        return await config_call(fn, *args, **kwargs)
+
     try:
         async with asyncio.timeout(3):
-            for _ in range(6):
+            with monkeypatch.context() as stalled:
+                stalled.setattr(stats, "config_call", held)
+                for step in ("_reading", "_validation"):
+                    deadlines = ControlledDeadlines(remote.HelperStats.attach)
+                    stalled.setattr(remote, "asyncio", deadlines)
+                    resume.clear()
+                    assert (await stats.attach(devices))["helpers_pending"]
+                    assert "helper" not in devices[0] and deadlines.expired == 1
+                    task = getattr(stats, step)
+                    assert task is not None and not task.done()
+                    if step == "_reading":
+                        resume.set()
+                        await asyncio.shield(task)
+
+                # Resume only after the retry starts waiting on the same validation.
+                # A completed validation would require a fresh inventory observation.
+                deadlines = ControlledDeadlines(remote.HelperStats.attach)
+                stalled.setattr(remote, "asyncio", deadlines)
+                asyncio.get_running_loop().call_soon(resume.set)
                 result = await stats.attach(devices)
-                if not result.get("helpers_pending"):
-                    break
-            assert devices[0]["helper"]["state"] == "pending"
-            assert metadata.call_count == 3
+                assert not result.get("helpers_pending") and deadlines.expired == 0
+                assert devices[0]["helper"]["state"] == "pending"
+                assert metadata.call_count == 3
         # The display check is never sufficient to authorize a connection.
         config.clear()
         connect = AsyncMock(side_effect=ConnectionError)
@@ -1258,7 +1313,7 @@ async def test_completed_validation_must_match_current_inventory(settings, monke
     paired = json.dumps({"helpers": {"peer": pair}})
     path.write_text("{}" if adding else paired)
     stats = remote.HelperStats()
-    monkeypatch.setattr("nodehq.main.HelperStats", lambda *args: stats)
+    monkeypatch.setattr("nodehq.main.HelperStats", lambda *args, **kwargs: stats)
     generation = remote._generation
 
     def slow():
@@ -1440,6 +1495,7 @@ async def test_current_sample_resets_series_after_clock_rollback(monkeypatch):
     assert (await poll(1002, 999))["timestamp"] == 1001
 
 
+@pytest.mark.usefixtures("inventory_deadlines")
 def test_fleet_flags_inconclusive_config_until_confirmed(client, paired, monkeypatch, tmp_path):
     paired()
     network(monkeypatch)
@@ -1737,3 +1793,24 @@ async def test_cancelled_config_calls_keep_slots_until_threads_finish() -> None:
     finally:
         release.set()
         await stats.close()
+
+
+@pytest.mark.usefixtures("inventory_deadlines")
+def test_updates_reject_inconclusive_inventory(client, paired, monkeypatch, tmp_path):
+    paired()
+    network(monkeypatch)
+    url = "/api/fleet/peer/updates"
+    previous = client.get(url).json()["helper"]
+    assert previous["state"] == "live"
+    path = tmp_path / "devices.local.json"
+    original = path.read_bytes()
+    path.write_text("{")
+    response = client.get(url)
+    assert response.status_code == 503 and response.headers["retry-after"] == "5"
+    path.write_bytes(original)
+    assert client.get(url).json()["helper"]["series"] == previous["series"]
+    with monkeypatch.context() as outage:
+        outage.setattr("nodehq.services.fleet.read_status", lambda: None)
+        assert client.get(url).status_code == 503
+    path.write_text("{}")
+    assert client.get(url).json()["helper"] is None

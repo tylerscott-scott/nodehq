@@ -121,7 +121,8 @@ def test_extract_draft_acceptance_from_slot_timings_fallback() -> None:
     assert tot == 200
 
 
-def test_local_ai_live_snapshot_parses_endpoints_and_honest_gpu() -> None:
+def test_local_ai_live_snapshot_parses_endpoints_and_honest_gpu(monkeypatch) -> None:
+    monkeypatch.setattr("nodehq.helper.gpu.gpu_details", lambda: {})
     svc = LocalAITelemetryService("http://127.0.0.1:8080")
     snap = svc.build_live_snapshot(
         health={"status": "ok"},
@@ -138,7 +139,7 @@ def test_local_ai_live_snapshot_parses_endpoints_and_honest_gpu() -> None:
     assert snap["performance"]["draft_accept_pct"] == pytest.approx(82.0)
     assert snap["slots"]["active"] == 1
     assert snap["hardware"]["gpu_load_pct"] is None
-    assert "powermetrics" in snap["hardware"]["gpu_status"]
+    assert snap["hardware"]["gpu_status"] == "Unavailable"
 
 
 def test_local_ai_demo_snapshot_clearly_labeled_demo(client: TestClient) -> None:
@@ -155,7 +156,46 @@ def test_local_ai_demo_snapshot_clearly_labeled_demo(client: TestClient) -> None
 
 
 @pytest.mark.anyio
-async def test_local_ai_unreachable_live_degrades_gracefully() -> None:
+async def test_local_ai_fallback_shares_poll_deadline(monkeypatch):
+    paths = []
+
+    async def stalled(request):
+        paths.append(request.url.path)
+        if request.url.path == "/health":
+            await asyncio.sleep(1.5)
+            raise httpx.ReadTimeout("health timed out")
+        await asyncio.Event().wait()
+
+    service = LocalAITelemetryService("http://localhost:8080")
+    monkeypatch.setattr(service, "_hardware", lambda: {"smart_status": "failing"})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(stalled)) as http:
+        async with asyncio.timeout(2.75):
+            snap = await service.get_snapshot(client=http)
+    assert paths == ["/health", "/api/tags"]
+    assert snap["status"] == "unreachable" and not snap["reachable"]
+    assert snap["performance"]["gen_tps"] is None
+    assert snap["hardware"]["smart_status"] == "failing"
+
+
+def test_local_ai_snapshot_does_not_reprobe_unknown_model(client, monkeypatch):
+    paths = []
+
+    def backend(request):
+        paths.append(request.url.path)
+        return httpx.Response(200, json={})
+
+    factory = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: factory(transport=httpx.MockTransport(backend), **kw))
+    monkeypatch.setattr("nodehq.services.telemetry.collect_host_telemetry", lambda: {"smart_status": "healthy"})
+    snap = client.get("/api/local-ai").json()
+    assert snap["reachable"] and not snap["models"]["models"]
+    assert paths.count("/props") == 1 and "/api/ps" not in paths
+    assert snap["hardware"]["instance_id"] == client.get("/api/telemetry/hardware").json()["instance_id"]
+
+
+@pytest.mark.anyio
+async def test_local_ai_unreachable_live_degrades_gracefully(monkeypatch) -> None:
+    monkeypatch.setattr("nodehq.helper.gpu.gpu_details", lambda: {})
     def _fail(_request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("connection refused")
 
@@ -170,7 +210,8 @@ async def test_local_ai_unreachable_live_degrades_gracefully() -> None:
     assert snap["hardware"]["gpu_load_pct"] is None
 
 
-def test_macos_non_root_telemetry_parsers() -> None:
+def test_macos_non_root_telemetry_parsers(monkeypatch) -> None:
+    monkeypatch.setattr("nodehq.helper.gpu.gpu_details", lambda: {"gpu_pct": 26})
     vm_sample = """Mach Virtual Memory Statistics: (page size of 16384 bytes)
 Pages free:                               102400.
 Pages active:                             800000.
@@ -194,8 +235,8 @@ Pages occupied by compressor:             100000.
     assert cpu["used_pct"] == pytest.approx(31.0)
 
     host = collect_host_telemetry()
-    assert host["gpu_load_pct"] is None
-    assert "powermetrics" in host["gpu_status"]
+    assert host["gpu_load_pct"] == 26
+    assert host["gpu_status"] == "Measured"
 
 def test_unmeasured_live_performance_and_slots_stay_unknown():
     service = LocalAITelemetryService("http://localhost:8080")
@@ -265,3 +306,142 @@ def test_llamacpp_speedtest_counts_final_empty_stop_event(settings, monkeypatch)
     assert benchmark["tokens_generated"] == 3
     assert benchmark["samples"]
     assert benchmark["peak_tps"] is not None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("load", [0, 42.5, None])
+async def test_measured_gpu_history_on_both_backends(monkeypatch, load):
+    service = LocalAITelemetryService("http://localhost:8080")
+    hardware = {"gpu_load_pct": load}
+    llama = service.build_live_snapshot({}, {}, [], None, host_telemetry=hardware)
+    assert llama["history"][-1]["gpu_pct"] == load
+
+    monkeypatch.setattr(service, "_hardware", lambda: hardware)
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json={"models": []}))
+    async with httpx.AsyncClient(transport=transport) as http:
+        ollama = await service._ollama_snapshot(http)
+    assert len(ollama["history"]) == 2
+    assert ollama["history"][-1]["gpu_pct"] == load
+@pytest.mark.parametrize("shape", ["object", "array", "flat"])
+@pytest.mark.parametrize("past", [None, 1024])
+def test_decoded_growth_refreshes_slot_and_aggregate(shape, past):
+    service = LocalAITelemetryService("", job_stall_seconds=5)
+
+    def sample(now, count):
+        decoded = {"n_decoded": count}
+        slot = {"id": 0, "n_past": past, "is_processing": True}
+        if shape == "flat":
+            slot.update(decoded)
+        else:
+            slot["next_token"] = decoded if shape == "object" else [decoded]
+        return service.build_live_snapshot({}, {}, [slot], "", host_telemetry={}, now=now)
+
+    sample(10, 1)
+    assert sample(15, 1)["progress_state"] == "stalled"
+    snap = sample(16, 136)
+    item, = snap["slots"]["items"]
+    assert item["tokens_used"] == (past or 136)
+    assert snap["idle_seconds"] == item["idle_seconds"] == 0
+    assert sample(21, 136)["progress_state"] == "stalled"
+
+
+def test_prefill_growth_refreshes_only_processing_slot_and_aggregate():
+    service = LocalAITelemetryService("", job_stall_seconds=5)
+
+    def sample(now, processed):
+        slot = {"id": 0, "n_past": 0, "next_token": [{"n_decoded": 0}]}
+        if processed is not None:
+            slot["n_prompt_tokens_processed"] = processed
+        slots = {"active": [slot, {"id": 1, "n_prompt_tokens_processed": 128}]}
+        return service.build_live_snapshot({}, {}, slots, "", host_telemetry={}, now=now)
+
+    sample(10, 128)
+    assert sample(15, None)["progress_state"] == "stalled"
+    snap = sample(16, 4096)
+    first, second = snap["slots"]["items"]
+    assert snap["progress_state"] == first["progress_state"] == "working"
+    assert snap["idle_seconds"] == first["idle_seconds"] == 0
+    assert second["progress_state"] == "stalled" and second["idle_seconds"] == 6
+    flat = sample(21, 4096)
+    assert flat["progress_state"] == flat["slots"]["items"][0]["progress_state"] == "stalled"
+
+
+def test_unavailable_props_preserve_clocks_until_model_change():
+    service = LocalAITelemetryService("", job_stall_seconds=5)
+
+    def sample(now, props):
+        slots = [{"id": 1, "n_past": 10, "is_processing": True}]
+        snap = service.build_live_snapshot({}, props, slots, "", host_telemetry={}, now=now)
+        return snap["idle_seconds"], snap["slots"]["items"][0]["idle_seconds"]
+
+    model = {"model_path": "sample-a.gguf"}
+    assert sample(10, model) == (0, 0)
+    assert sample(15, None) == (5, 5)
+    assert sample(16, model) == (6, 6)
+    assert sample(17, {"model_path": "sample-b.gguf"}) == (0, 0)
+
+
+def test_new_task_resets_only_its_slot_and_aggregate():
+    service = LocalAITelemetryService("", job_stall_seconds=5)
+
+    def sample(now, task):
+        slots = {"active": [{"id": 0, "id_task": task, "n_past": 4},
+                            {"id": 1, "id_task": 7, "n_past": 12}]}
+        return service.build_live_snapshot({}, {}, slots, "", host_telemetry={}, now=now)
+
+    sample(10, 0)
+    assert sample(15, None)["progress_state"] == "stalled"
+    assert sample(16, 0)["progress_state"] == "stalled"
+    snap = sample(17, 8)
+    first, second = snap["slots"]["items"]
+    assert first["id_task"] == 8
+    assert snap["idle_seconds"] == first["idle_seconds"] == 0
+    assert second["idle_seconds"] == 7 and second["progress_state"] == "stalled"
+
+
+@pytest.mark.anyio
+async def test_delayed_slots_cannot_roll_back_newer_reading(monkeypatch):
+    from unittest.mock import Mock
+
+    service = LocalAITelemetryService("http://localhost:8080", job_stall_seconds=5)
+    monkeypatch.setattr("nodehq.services.local_ai.collect_host_telemetry", lambda: {})
+    clock = Mock()
+    monkeypatch.setattr("nodehq.services.local_ai.time", clock)
+    started, release = asyncio.Event(), asyncio.Event()
+    counts = iter([1, 136, 136, 136])
+
+    async def backend(request):
+        if request.url.path != "/slots":
+            return httpx.Response(200, json={})
+        count = next(counts)
+        if count == 1:
+            started.set()
+            await release.wait()
+        return httpx.Response(200, json=[{"id": 0, "is_processing": True, "n_past": count}])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(backend)) as client, asyncio.timeout(5):
+        clock.time.return_value = 10
+        older = asyncio.create_task(service.get_snapshot(client=client))
+        try:
+            await started.wait()
+            clock.time.return_value = 11
+            newer = await service.get_snapshot(client=client)
+            assert newer["idle_seconds"] == 0
+            clock.time.return_value = 16
+            latest = await service.get_snapshot(client=client)
+            assert latest["progress_state"] == latest["slots"]["items"][0]["progress_state"] == "stalled"
+        finally:
+            clock.time.return_value = 17
+            release.set()
+            snap = await older
+        assert snap == latest
+        assert snap["slots"]["items"][0]["tokens_used"] == 136
+        assert snap["idle_seconds"] == snap["slots"]["items"][0]["idle_seconds"] == 5
+        assert [point["ctx_used"] for point in snap["history"]] == [136, 136]
+        snap["slots"]["items"][0]["tokens_used"] = 0
+        assert latest["slots"]["items"][0]["tokens_used"] == 136
+        assert service.build_live_snapshot({}, {}, [], "", host_telemetry={}, now=12) == latest
+        clock.time.return_value = 18
+        following = await service.get_snapshot(client=client)
+        assert following["idle_seconds"] == following["slots"]["items"][0]["idle_seconds"] == 7
+        assert [point["ctx_used"] for point in following["history"]] == [136, 136, 136]

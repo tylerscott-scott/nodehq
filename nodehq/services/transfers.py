@@ -9,7 +9,7 @@ import shutil
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from nodehq.security import check_upload_destination
 from nodehq.services.v2_services import InvalidFilenameError, sanitize_filename
@@ -277,7 +277,7 @@ class TransferStore:
             counter += 1
         return candidate
 
-    def complete(self, transfer_id: str, sha256: Any) -> dict[str, Any]:
+    def complete(self, transfer_id: str, sha256: Any, *, on_complete: Callable[[], None] | None = None) -> dict[str, Any]:
         expected = normalize_sha256(sha256)
         with self._lock:
             directory = self._dir(transfer_id)
@@ -354,11 +354,18 @@ class TransferStore:
             manifest.update({"state": "complete", "sha256": server_sha, "path": destination.name,
                              "completed": time.time()})
             self._write_manifest(directory, manifest)
+            if on_complete:
+                on_complete()
             return {"ok": True, "delivered": "queued", "id": transfer_id, "path": destination.name,
                     "size": size, "sha256": server_sha}
 
-    def cancel(self, transfer_id: str) -> dict[str, Any]:
+    def cancel(self, transfer_id: str, *, on_cancel: Callable[[], None] | None = None) -> dict[str, Any]:
         with self._lock:
             directory = self._dir(transfer_id)
+            manifest = self._read_manifest(directory)
+            if manifest.get("state") == "complete":
+                return {"ok": True, "done": True, "path": manifest["path"]}
             shutil.rmtree(directory)
+            if on_cancel:
+                on_cancel()
         return {"ok": True}

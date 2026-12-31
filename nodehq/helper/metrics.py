@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes as ct
+import math
 import os
 import shutil
 import sys
@@ -15,7 +16,46 @@ from pathlib import Path
 from queue import Queue
 from typing import Any
 
-from nodehq.helper.gpu import gpu_percent
+from nodehq.helper.updates import collect_updates
+from nodehq.helper import gpu, sensors, smart
+from nodehq.helper.readings import empty_health, validate_health
+
+NETWORK_FIELDS = ("net_rx_bps", "net_tx_bps")
+
+
+def rate(value: Any) -> float | None:
+    if type(value) in (int, float) and 0 <= value <= sys.float_info.max:
+        return float(value)
+    return None
+
+
+class NetworkRates:
+    """One process-local baseline, accessed serially by the network worker."""
+
+    def __init__(self) -> None:
+        self.previous: tuple[float, int, int] | None = None
+
+    def __call__(self) -> tuple[float | None, float | None]:
+        previous, self.previous = self.previous, None
+        try:
+            import psutil  # Optional, including on standalone helpers.
+
+            counters = psutil.net_io_counters(nowrap=False)
+            rx, tx = counters.bytes_recv, counters.bytes_sent
+            now = time.monotonic()
+        except (ImportError, OSError, AttributeError, NotImplementedError):
+            return None, None
+        if (not math.isfinite(now) or type(rx) is not int or type(tx) is not int
+                or not 0 <= rx < 2**64 or not 0 <= tx < 2**64):
+            return None, None
+        self.previous = now, rx, tx
+        if previous is None:
+            return None, None
+        elapsed = now - previous[0]
+        if elapsed <= 0 or not math.isfinite(elapsed):
+            return None, None
+        # A reset invalidates just that direction for one interval.
+        return rate((rx - previous[1]) / elapsed), rate((tx - previous[2]) / elapsed)
 
 
 def _mach_stats(flavor: int) -> list[int]:
@@ -104,7 +144,7 @@ def _disk() -> tuple[int, int]:
 class Providers:
     cpu_pct: Callable[[], float] = _cpu
     ram: Callable[[], tuple[int, int]] = _memory
-    gpu_pct: Callable[[], float | None] = gpu_percent
+    gpu_pct: Callable[[], float | None] = gpu.gpu_percent
     disk: Callable[[], tuple[int, int]] = _disk
 
 
@@ -150,14 +190,66 @@ class _Worker:
 
 
 _workers = {name: _Worker() for name in vars(Providers())}
+_network_worker = _Worker()
+_network = NetworkRates()
 
 
-def collect(providers: Providers = Providers(), *, deadline: float = float("inf")) -> dict[str, Any]:
+def collect_network(*, deadline: float = float("inf")) -> dict[str, float | None]:
+    job, expires = _network_worker.submit(_network)
+    try:
+        values = job.result(timeout=max(0, min(deadline, expires) - time.monotonic()))
+    except TimeoutError:
+        values = None
+    return dict(zip(NETWORK_FIELDS, values or (None, None)))
+
+
+_health_workers = {name: _Worker() for name in (
+    "cpu_pct", "ram", "disk", "gpu", "temps", "swap", "smart", "chip", "thermal", "pressure",
+)}
+
+
+def _details() -> dict[str, Callable[[], dict[str, Any]]]:
+    reads = {"gpu": gpu.gpu_details, "temps": sensors.temperatures,
+             "swap": sensors.swap, "smart": smart.collect_smart}
+    if sys.platform == "darwin":
+        reads.update(chip=sensors.mac_chip, thermal=sensors.mac_thermal, pressure=sensors.mac_memory)
+    return reads
+
+
+def collect(providers: Providers | None = None, *, deadline: float = float("inf"),
+            hardware: bool | None = None, network: bool = True, updates: bool = True) -> dict[str, Any]:
+    # A caller supplying the four original providers never triggers additional
+    # host reads by default. The HTTP handler explicitly negotiates details.
+    if hardware is None:
+        hardware = providers is None
     # Launch together. Concurrent requests share only the in-flight call and
     # its original deadline, never a backlog of stale work or replacement threads.
-    jobs = {key: _workers[key].submit(read) for key, read in vars(providers).items()}
+    deadline = min(deadline, time.monotonic() + PROVIDER_TIMEOUT)
+    workers = _health_workers if hardware else _workers
+    jobs = {key: workers[key].submit(read) for key, read in vars(providers or Providers()).items()
+            if key != "gpu_pct" or not hardware}
     reasons: dict[str, str] = {}
     result: dict[str, Any] = {"version": 1, "reasons": reasons}
+    if hardware:
+        details = {key: _health_workers[key].submit(read) for key, read in _details().items()}
+    if providers is None and updates:
+        result["updates"] = collect_updates(max(0, min(0.1, deadline - time.monotonic())))
+    if network:
+        result.update(collect_network(deadline=deadline))
+    if hardware:
+        result.update(empty_health())
+        result["gpu_pct"] = None
+        for job, expires in details.values():
+            try:
+                fields = job.result(timeout=max(0, min(deadline, expires) - time.monotonic()))
+                if fields:
+                    result.update(validate_health(result | fields))
+                    if valid_value("gpu_pct", fields.get("gpu_pct")):
+                        result["gpu_pct"] = fields["gpu_pct"]
+            except (TimeoutError, ValueError, TypeError):
+                continue
+        if result["gpu_pct"] is None:
+            reasons["gpu_pct"] = "unavailable"
     for key, (job, expires) in jobs.items():
         try:
             value = job.result(timeout=max(0, min(deadline, expires) - time.monotonic()))

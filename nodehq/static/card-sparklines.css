@@ -1,0 +1,91 @@
+.card-sparklines {
+  --spark-blue: #007AFF;
+  --spark-slate: #526c89;
+  container-type: inline-size;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px 12px;
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 14px;
+  background: linear-gradient(150deg, rgb(255 255 255 / 97%), rgb(232 244 255 / 94%));
+  box-shadow: inset 0 1px white, inset 0 0 0 1px rgb(0 122 255 / 10%);
+  color: #435d78;
+  font-size: 13px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.25;
+}
+.hw-live .card-sparklines { margin: 0 0 10px; }
+/* The inset supplies the host percentages. Keep capacity meters on helper cards. */
+.hw-live:has(.spark-cpu) .hw-metrics:not(.helper-baseline) [data-counter="cpu"],
+.hw-live:has(.spark-ram) .hw-metrics:not(.helper-baseline) [data-counter="memory"] { display: none; }
+.card-sparklines:empty,
+.measure-live .hw-live:has(.helper-panel) .card-sparklines { display: none; }
+.card-spark:only-child, .spark-net,
+.card-spark:first-child:has(+ .spark-net) { grid-column: 1 / -1; }
+.card-spark > div, .card-spark span {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  column-gap: 4px;
+}
+.card-spark span { flex: 1; }
+.card-spark b { color: #173958; font-weight: 650; overflow-wrap: anywhere; }
+.card-spark svg { display: block; width: 100%; height: 21px; }
+.spark-fill { fill: rgb(0 122 255 / 9%); }
+.spark-line {
+  fill: none;
+  stroke: var(--spark-blue);
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.spark-line.tx { stroke: var(--spark-slate); stroke-dasharray: 3 3; }
+.spark-net > div { column-gap: 12px; }
+.spark-net svg { margin-block: 6px; }
+.spark-net span { flex: 0 1 auto; align-items: center; justify-content: flex-start; }
+.spark-net span::before {
+  content: "";
+  width: 10px;
+  border-top: 2px solid var(--spark-blue);
+}
+.spark-net .tx::before { border-top: 2px dashed var(--spark-slate); }
+@container (max-width: 215px) {
+  .spark-net span { flex-basis: 100%; }
+  .spark-net b { margin-left: auto; }
+}
+@container (max-width: 145px) {
+  .card-spark:not(.spark-net) span { justify-content: center; }
+  .card-spark:not(.spark-net) b { width: 100%; text-align: center; }
+}
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  body .hw-card:has(.card-sparklines:not(:empty)) {
+    transition-property: border-color, transform;
+    background: var(--sheet-bg);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  .card-sparklines {
+    --spark-blue: #0055b8;
+    --spark-slate: #294966;
+    background: white;
+    color: #173958;
+    box-shadow: none;
+    border: 1px solid rgb(23 57 88 / 28%);
+  }
+  .spark-fill { fill: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  body .hw-card:has(.card-sparklines:not(:empty)) { transition: none; transform: none; }
+}
+
+:is(.theme-slate, .theme-dusk) .card-sparklines {
+  --spark-blue: var(--accent);
+  --spark-slate: var(--secondary);
+  color: var(--secondary);
+  background: var(--inset);
+  box-shadow: inset 0 0 0 1px var(--glass-border);
+}
+:is(.theme-slate, .theme-dusk) .card-spark b { color: var(--text); }

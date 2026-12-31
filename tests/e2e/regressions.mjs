@@ -394,6 +394,28 @@ export async function verifyReadOnly(browser, url) {
         const overflow = await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth + 1);
         assert.equal(overflow, false, `Horizontal overflow on read-only terminal (${label})`);
       }
+      if (tab === "local-ai") {
+        await visibleText(page, "#speedtest-headline", /^Throughput test$/);
+        await visibleText(page, "#speedtest-badge", "Read-only");
+        await visibleText(page, "#speedtest-meta", /off in the read-only demo/);
+        assert.ok(await page.isDisabled("#run-speedtest-btn"));
+      }
+      if (tab === "screen") {
+        await visibleText(page, "#trackpad-feedback", "Read-only");
+        await visibleText(page, ".trackpad-hint", /off in the read-only demo/);
+        assert.equal(await page.getAttribute("#trackpad-surface", "aria-disabled"), "true");
+        for (const id of ["tp-left-btn", "tp-right-btn", "tp-scroll-up", "tp-scroll-down"]) {
+          assert.ok(await page.isDisabled("#" + id), id);
+        }
+        assert.ok(await page.isEnabled("#screen-auto-btn"));
+        assert.ok(await page.isEnabled(mobile ? "#mob-screen-refresh-btn" : "#screen-refresh-btn"));
+      }
+      if (tab === "files") {
+        await visibleText(page, "#upload-status-badge", "Read-only");
+        await visibleText(page, "#transfer-dropzone-hint", "File transfers unavailable");
+        await visibleText(page, "#upload-feedback", /off in the read-only demo/);
+        assert.ok(await page.isDisabled("#nodehq-upload-btn"));
+      }
       if (tab === "files" && !mobile) {
         for (const id of ["quick-upload-btn", "nodehq-upload-btn", "clipboard-push-btn", "clipboard-pull-btn",
           "run-speedtest-btn", "side-speedtest-btn", "wol-device-btn", "clipboard-paste", "transfer-pick-btn"]) {
@@ -410,6 +432,35 @@ export async function verifyReadOnly(browser, url) {
     assert.deepEqual(badResponses, [], `HTTP error responses in read-only demo (${label}): ${badResponses.join("; ")}`);
     await context.close();
   }
+  const page = await browser.newPage();
+  await page.clock.install();
+  await page.goto(url);
+  await visibleText(page, "#mode-label", "Read-only demo");
+  const badge = page.locator("#fleet-grid .device-key-warning");
+  await badge.click();
+  await page.clock.fastForward(3 * 3600000);
+  assert.equal(await page.textContent("#fleet-grid .device-last-seen"), "Last seen 3h ago");
+  await page.clock.fastForward(4 * 86400000);
+  assert.equal(await page.textContent("#fleet-grid .device-last-seen"), "Last seen 4d ago");
+  assert.equal(await badge.textContent(), "Key expired");
+  assert.equal(await page.textContent("#cmd-device-times .device-key-warning"), "Key expired — re-authenticate on device");
+  await page.click("#cmd-close-btn");
+  await page.click("#activity-open");
+  await page.waitForSelector("#activity-list li");
+  assert.ok(await page.isDisabled("#activity-test"));
+  assert.ok(await page.isDisabled("#activity-notify"));
+  assert.equal(await page.locator("[data-ack]").count(), 0);
+  await page.selectOption("#activity-kind", "device");
+  await page.selectOption("#activity-device", "mini-pc");
+  assert.equal(await page.locator("#activity-list li").count(), 1);
+  await page.click("#activity-close");
+  await page.click("#tab-btn-files");
+  for (const id of ["quick-upload-btn", "nodehq-upload-btn", "clipboard-push-btn", "clipboard-pull-btn",
+    "run-speedtest-btn", "side-speedtest-btn", "wol-device-btn", "clipboard-paste", "transfer-pick-btn"]) {
+    assert.ok(await page.isDisabled("#" + id), id);
+    assert.match(await page.getAttribute("#" + id, "title") || "", /read-only demo/i, id);
+  }
+  await page.close();
   console.log("Hosted read-only controls and clean demo tabs passed.");
 }
 
@@ -480,6 +531,7 @@ async function verifyClipboard(page, completed) {
 
 async function verifyTransfers(page, completed) {
   const file = name => ({name, mimeType: "text/plain", buffer: Buffer.from("sample text")});
+  await visibleText(page, "#transfer-dropzone-hint", "Drop files here");
   assert.ok(await page.locator("#transfer-dropzone").evaluate(el => el.tabIndex < 0));
   assert.equal(await page.locator('#transfer-dropzone[role=button]').count(), 0);
   assert.equal(await page.getAttribute("#transfer-list", "aria-live"), null);
@@ -519,6 +571,20 @@ async function verifyTransfers(page, completed) {
   assert.equal(retried.id, failed.id);
   assert.ok(retried.response.ok());
   await retry.waitFor({state: "detached"});
+
+  // Publish a second copy, but hide the successful response from the uploader.
+  await page.route("**/api/transfers/*/complete?*", async route => {
+    const published = await route.fetch();
+    assert.ok(published.ok());
+    await fixtureFailure(400, "Confirmation unavailable")(route);
+  }, {times: 1});
+  await page.setInputFiles("#transfer-file-input", file("sample.txt"));
+  await visibleText(page, "#transfer-live", "sample.txt failed");
+  const late = page.locator(".tx-row").filter({hasText: "Confirmation unavailable"});
+  await late.getByText("Cancel", {exact: true}).click();
+  await visibleText(page, "#transfer-live", "sample.txt completed");
+  await visibleText(page, '.tx-row[data-state="done"]', "Saved as sample (2).txt");
+  await page.locator(".file-row").getByText("sample (2).txt").waitFor();
   completed.add(verifyTransfers);
 }
 
@@ -545,6 +611,264 @@ async function verifyPreview(page, completed) {
   assert.ok(await page.isVisible("#preview-download"));
   assert.match(await page.getAttribute("#preview-download", "href"), /path=sample\.txt/);
   completed.add(verifyPreview);
+}
+
+async function verifyLiveKeyWindow(browser, url, days, screenshot, checkWidth) {
+  const mobile = days === 0;
+  const page = await browser.newPage({
+    viewport: mobile ? {width: 390, height: 844} : {width: 1440, height: 900},
+    hasTouch: mobile, isMobile: mobile, timezoneId: "America/Denver",
+    extraHTTPHeaders: {"Tailscale-User-Login": "operator@example.test"},
+  });
+  const start = Date.parse("2026-06-01T12:00:00Z");
+  const iso = seconds => new Date(start + seconds * 1000).toISOString();
+  // The browser is three minutes fast. Only the server can decide when
+  // the warning window opens, and its clock advances between snapshots.
+  await page.clock.install({time: new Date(start + 180000)});
+  let elapsed = 0;
+  await page.route("**/api/fleet?demo=0", route => route.fulfill({json: {
+    mode: "live", updated_at: start / 1000 + elapsed,
+    devices: [
+      {id: "lab", name: "Lab", status: elapsed >= 60 ? "online" : "offline",
+        last_seen: iso(-890), key_expiry: iso(elapsed >= 60 ? 90 * 86400 : 30 + days * 86400),
+        key_expiry_warning: elapsed === 30, key_expired: days === 0 && elapsed === 30},
+      {id: "soon", name: "Soon", status: "online", key_expiry: iso(120), key_expiry_warning: days > 0},
+      {id: "expired", name: "Expired", status: "online", key_expiry: null,
+        key_expired: true, key_expiry_warning: true},
+    ],
+  }}));
+  await page.goto(url);
+  const lab = '[data-device-id="lab"]';
+  await visibleText(page, lab + " .device-last-seen", "Last seen 14m ago");
+  if (days > 0) {
+    assert.equal(await page.textContent('[data-device-id="soon"] .device-key-warning'), "Key expires in under an hour");
+  }
+  const warning = lab + " .device-key-warning";
+  const detail = "#cmd-device-times .device-key-warning";
+  assert.equal(await page.locator(warning).count(), 0);
+  if (mobile) await page.tap(lab + " .hw-name");
+  else await page.locator(lab + " [data-menu-device]").press("Enter");
+  await page.waitForSelector("#cmd-device-times .device-key-schedule");
+  assert.equal(await page.locator(detail).count(), 0);
+  await page.fill("#cmd-filter-input", "copy");
+  await page.clock.fastForward(15000);
+  assert.equal(await page.textContent("#cmd-device-times .device-last-seen"), "Last seen 15m ago");
+  elapsed = 30;
+  await page.clock.fastForward(15000);
+  const expected = days ? "Key expires in 7 days" : "Key expired";
+  await visibleText(page, warning, expected);
+  await visibleText(page, detail, days ? expected : "Key expired — re-authenticate on device");
+  assert.equal(await page.inputValue("#cmd-filter-input"), "copy");
+  assert.equal(await page.locator("#cmd-device-times .device-time-absolute").count(), 2);
+  await checkWidth(page, "key warning window " + days);
+  await screenshot(page, "live-key-window-" + days + ".png");
+  // The peer comes back online with a renewed key while details are open.
+  elapsed = 60;
+  await page.clock.fastForward(30000);
+  await page.waitForSelector("#cmd-device-times .device-key-schedule");
+  assert.equal(await page.locator(warning).count(), 0);
+  assert.equal(await page.locator(detail).count(), 0);
+  assert.equal(await page.locator(".device-last-seen").count(), 0);
+  await page.click("#cmd-close-btn");
+  await page.click('[data-device-id="expired"] .device-key-warning');
+  await page.clock.fastForward(15000);
+  assert.equal(await page.textContent(detail), "Key expired — re-authenticate on device");
+  assert.equal(await page.locator("#cmd-device-times .device-time-absolute").count(), 0);
+  if (!mobile) {
+    await page.click("#cmd-close-btn");
+    const qr = page.locator(lab + " .hw-qr");
+    await qr.press("Enter");
+    await page.waitForSelector(".qr-sheet[open]");
+    await page.clock.fastForward(30000);
+    await page.keyboard.press("Escape");
+    await page.waitForSelector(".qr-sheet", {state: "hidden"});
+    assert.ok(await qr.evaluate(el => document.activeElement === el));
+  }
+  await page.close();
+}
+
+async function verifyActivityDenial(browser, url) {
+  const page = await browser.newPage({extraHTTPHeaders: {"Tailscale-User-Login": "operator@example.test"}});
+  const event = {kind: "alert", message: "Disk nearly full", time: 1700000000, id: "fixture", device_id: "lab"};
+  await page.route("**/api/alerts?*", r => r.fulfill({json: {mode: "live", config: {}, alerts: [event]}}));
+  await page.route("**/api/timeline?*", r => r.fulfill({json: {events: [event]}}));
+  await page.goto(url);
+  await page.click("#activity-open");
+  await visibleText(page, "#activity-list", event.message);
+  await page.keyboard.press("Escape");
+  await page.route("**/api/timeline?*", r => r.fulfill({status: 403, json: {}}));
+  await page.click("#activity-open");
+  await visibleText(page, "#activity-error", "refresh");
+  await page.selectOption("#activity-kind", "unread");
+  assert.equal(await page.locator("#activity-list li").count(), 0);
+  assert.equal(await page.locator("#activity-device option").count(), 1);
+  assert.ok(await page.isHidden("#activity-badge"));
+  await page.close();
+}
+
+async function verifyFleetRefresh(browser, url) {
+  const page = await browser.newPage({
+    viewport: {width: 1440, height: 900},
+    extraHTTPHeaders: {"Tailscale-User-Login": "operator@example.test"},
+  });
+  await page.clock.install();
+  const fleet = "**/api/fleet?demo=0";
+  const device = {id: "lab", name: "Lab", status: "online", ip: "192.0.2.1"};
+  let snapshots = 0;
+  await page.route(fleet, route => route.fulfill({json: {
+    mode: "live", updated_at: 1780315200 + snapshots,
+    devices: [{...device, name: "Lab " + ++snapshots}],
+  }}));
+  let wakes = 0;
+  await page.route("**/api/fleet/wol?*", route => {
+    wakes++;
+    return route.fulfill({json: {ok: true}});
+  });
+  await page.goto(url);
+  await visibleText(page, ".hw-name", "Lab 1");
+  const poll = async () => {
+    const next = snapshots + 1;
+    await page.clock.fastForward(30000);
+    await visibleText(page, ".hw-name", "Lab " + next);
+  };
+
+  // A new wake action takes the old first slot. Keep the map selected.
+  await page.locator('[data-menu-device="lab"]').press("Enter");
+  const selected = page.locator("#cmd-list .selected .cmd-item-title");
+  assert.equal(await selected.textContent(), "View on Tailnet Constellation");
+  device.wol_eligible = true;
+  device.wol_id = "desk";
+  await poll();
+  assert.match(await page.locator("#cmd-list .cmd-item-title").first().textContent(), /^Wake Lab/);
+  assert.equal(await selected.textContent(), "View on Tailnet Constellation");
+  await page.keyboard.press("ArrowDown");
+  assert.equal(await selected.textContent(), "Copy SSH");
+  delete device.ip;
+  await poll();
+  assert.equal(await selected.count(), 0);
+  await page.keyboard.press("Enter");
+  assert.ok(await page.isVisible("#cmd-modal"));
+  await page.keyboard.press("ArrowDown");
+  assert.match(await selected.textContent(), /^Wake Lab/);
+  device.wol_id = "other";
+  await poll();
+  assert.equal(await selected.count(), 0);
+  await page.keyboard.press("Enter");
+  assert.ok(await page.isVisible("#cmd-modal"));
+  assert.equal(wakes, 0);
+  await page.keyboard.press("Escape");
+
+  // Quick Actions must also drop a revoked wake target, even with a filter active.
+  await page.click("#cmd-open-btn");
+  await page.fill("#cmd-filter-input", "wake");
+  assert.match(await selected.textContent(), /^Wake Lab/);
+  device.wol_eligible = false;
+  await poll();
+  assert.equal(await page.locator("#cmd-list .cmd-item").count(), 0);
+  device.wol_eligible = true;
+  await poll();
+  assert.equal(await selected.count(), 0);
+  await page.keyboard.press("Enter");
+  assert.ok(await page.isVisible("#cmd-modal"));
+  assert.equal(wakes, 0);
+  await page.keyboard.press("Escape");
+
+  // Only an abort can settle the next fleet request.
+  const stallNextFleet = () => page.evaluate(() => {
+    const original = window.fetch;
+    window.fetch = (url, options) => {
+      if (!String(url).startsWith("/api/fleet?")) return original(url, options);
+      window.fetch = original;
+      return new Promise((resolve, reject) => {
+        options?.signal?.addEventListener("abort", () => reject(options.signal.reason), {once: true});
+      });
+    };
+  });
+  await stallNextFleet();
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await page.clock.fastForward(12500);
+  await visibleText(page, "#connection-error", "Fleet data unavailable");
+  const next = snapshots + 1;
+  await page.click("#refresh-btn");
+  await visibleText(page, ".hw-name", "Lab " + next);
+  assert.ok(await page.isHidden("#connection-error"));
+  await poll();
+
+  // Fail an already pending poll while the native dialog owns focus.
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  await page.route(fleet, async route => {
+    await pending;
+    await route.fulfill({status: 503, json: {detail: "Fleet offline"}});
+  }, {times: 1});
+  const started = page.waitForRequest(fleet);
+  await page.clock.fastForward(30000);
+  await started;
+  const trigger = await page.locator(".hw-qr").elementHandle();
+  try {
+    await trigger.press("Enter");
+    await page.waitForSelector(".qr-sheet[open]");
+  } finally { release(); }
+  await visibleText(page, "#connection-error", "Fleet data unavailable");
+  await page.keyboard.press("Escape");
+  await page.waitForSelector(".qr-sheet", {state: "hidden"});
+  assert.ok(await trigger.evaluate(el => el.isConnected && document.activeElement === el));
+  await poll();
+  assert.ok(await page.isHidden("#connection-error"));
+
+  // A manual refresh can time out after the user opens the QR dialog.
+  await stallNextFleet();
+  await page.click("#refresh-btn");
+  const manualTrigger = await page.locator(".hw-qr").elementHandle();
+  await manualTrigger.press("Enter");
+  await page.waitForSelector(".qr-sheet[open]");
+  await page.clock.fastForward(12500);
+  await visibleText(page, "#connection-error", "Fleet data unavailable");
+  await page.keyboard.press("Escape");
+  await page.waitForSelector(".qr-sheet", {state: "hidden"});
+  assert.ok(await manualTrigger.evaluate(el => el.isConnected && document.activeElement === el));
+  await poll();
+  assert.ok(await page.isHidden("#connection-error"));
+  await page.close();
+}
+
+async function verifyDeepAlertFocus(page, width, screenshot) {
+  const events = Array.from({length: 50}, (_, index) => ({
+    id: "fixture-" + index, time: 1700000000 - index, device_id: "lab",
+    kind: "alert", message: "Disk nearly full", acked: false,
+  }));
+  const routes = /\/api\/(alerts|timeline)(\/|\?|$)/;
+  const respond = route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path.endsWith("/ack")) {
+      const event = events.find(item => item.id === path.split("/")[3]);
+      event.acked = true;
+      return route.fulfill({json: {alert: event}});
+    }
+    return route.fulfill({json: path.endsWith("/alerts")
+      ? {mode: "live", config: {}, alerts: events} : {mode: "live", events}});
+  };
+  await page.route(routes, respond);
+  try {
+    await page.click("#activity-open");
+    await page.selectOption("#activity-kind", "unread");
+    const button = index => page.locator('[data-ack="fixture-' + index + '"]');
+    for (const [current, next] of [[38, 39], [49, 48]]) {
+      await button(current).focus();
+      await page.keyboard.press("Enter");
+      await page.waitForSelector('[data-ack="fixture-' + next + '"]:focus');
+      assert.ok(await button(next).evaluate(el => {
+        const viewport = el.closest(".activity-body").getBoundingClientRect();
+        const rect = el.getBoundingClientRect();
+        return rect.top >= viewport.top && rect.bottom <= viewport.bottom;
+      }), "Focused acknowledgement must remain visible");
+    }
+    await screenshot(page, "activity-scrolled-" + width + ".png");
+    await page.keyboard.press("Escape");
+    await page.waitForSelector("#activity-open:focus");
+  } finally {
+    await page.unroute(routes, respond);
+  }
 }
 
 const expectedFailure = {"X-Fixture-Failure": "expected"};
@@ -833,6 +1157,21 @@ export async function verifyLiveCommand(page) {
 export async function verifyLive(browser, url, screenshot, checkWidth) {
   const completed = new Set();
   await verifySetup(url);
+  for (const days of [7, 0]) await verifyLiveKeyWindow(browser, url, days, screenshot, checkWidth);
+  await verifyFleetRefresh(browser, url);
+  await verifyActivityDenial(browser, url);
+  const preview = await browser.newPage({extraHTTPHeaders: {"Tailscale-User-Login": "operator@example.test"}});
+  for (const query of ["demo=true", "demo=0&demo=1", "demo=1&demo=0"]) {
+    const activity = endpoint => preview.waitForResponse(res => new URL(res.url()).pathname === "/api/" + endpoint);
+    const [alerts] = await Promise.all([activity("alerts"), preview.goto(url + "/?" + query)]);
+    const [timeline] = await Promise.all([activity("timeline"), preview.click("#activity-open")]);
+    for (const response of [alerts, timeline]) {
+      assert.deepEqual(new URL(response.url()).searchParams.getAll("demo"), ["1"], query);
+      assert.equal((await response.json()).mode, "demo", query);
+    }
+    assert.ok(await preview.isDisabled("#activity-test"));
+  }
+  await preview.close();
   for (const width of [1440, 390]) {
     const mobile = width === 390;
     const page = await browser.newPage({
@@ -854,6 +1193,22 @@ export async function verifyLive(browser, url, screenshot, checkWidth) {
       errors.push(response.status() + " " + path);
     });
     const tab = name => page.click(mobile ? '.mobile-bottom-nav [data-tab="' + name + '"]' : "#tab-btn-" + name);
+    // Exercise opt-in and delivery without displaying a real system notification.
+    await page.addInitScript(() => {
+      window.alertProof = { prompts: 0, messages: [] };
+      Object.defineProperty(window, "Notification", {value: {
+        permission: "default",
+        async requestPermission() {
+          window.alertProof.prompts++;
+          return this.permission = "granted";
+        },
+      }});
+      Object.defineProperty(navigator, "serviceWorker", {value: {
+        async register() {
+          return { active: true, showNotification: (_, options) => window.alertProof.messages.push(options.body) };
+        },
+      }});
+    });
     const [meta] = await Promise.all([
       page.waitForResponse(res => new URL(res.url()).pathname === "/api/meta"),
       page.goto(url),
@@ -869,6 +1224,28 @@ export async function verifyLive(browser, url, screenshot, checkWidth) {
     await page.waitForSelector('[data-device-id="lab"].device-deeplink:focus');
     // The card can receive focus before its artwork has decoded.
     await verifyLinkedRefresh(page, width, screenshot, checkWidth);
+    await page.click("#activity-open");
+    assert.equal(await page.evaluate(() => window.alertProof.prompts), 0);
+    assert.ok(!await page.isChecked("#activity-notify"));
+    await page.check("#activity-notify");
+    await page.click("#activity-test");
+    await visibleText(page, "#activity-result", "Test alert added to the local feed.");
+    await page.waitForFunction(() => window.alertProof.messages.length > 0);
+    assert.deepEqual(await page.evaluate(() => window.alertProof), { prompts: 1, messages: ["NodeHQ test alert"] });
+    await page.selectOption("#activity-kind", "unread");
+    const testRow = page.locator("#activity-list li").filter({hasText: "NodeHQ test alert"});
+    await testRow.getByRole("button").waitFor();
+    assert.ok(await page.isVisible("#activity-badge"));
+    assert.ok(await page.locator("#activity-sheet").evaluate(el =>
+      el.matches(":modal") && el.scrollWidth <= el.clientWidth &&
+      el.querySelector(".activity-body").scrollWidth <= el.clientWidth));
+    await checkWidth(page, "activity " + width);
+    await screenshot(page, "activity-" + width + ".png");
+    await testRow.getByRole("button").click();
+    await testRow.waitFor({state: "detached"});
+    await page.keyboard.press("Escape");
+    await page.waitForSelector("#activity-open:focus");
+    await verifyDeepAlertFocus(page, width, screenshot);
     await tab("files");
     if (!mobile) {
       await verifyLiveFiles(page, completed);
@@ -908,6 +1285,40 @@ export async function verifyLive(browser, url, screenshot, checkWidth) {
   assert.deepEqual(completed, new Set([verifyClipboard, verifyTransfers, verifyPreview]));
 }
 
+async function verifyOpaqueLiveCards(page) {
+  const session = await page.context().newCDPSession(page);
+  try {
+    await session.send("Emulation.setEmulatedMedia", {
+      features: [{name: "prefers-reduced-transparency", value: "reduce"}],
+    });
+    await page.waitForFunction(() => matchMedia("(prefers-reduced-transparency: reduce)").matches);
+    const cards = page.locator(".hw-live:has([data-history])");
+    assert.equal(await cards.count(), 2);
+    for (const card of await cards.all()) {
+      const styles = await card.evaluate(el => {
+        const css = getComputedStyle(el);
+        return [css.backgroundColor, css.backgroundImage, css.backdropFilter,
+          css.getPropertyValue("-webkit-backdrop-filter") || "none"];
+      });
+      assert.deepEqual(styles, ["rgb(248, 251, 255)", "none", "none", "none"]);
+    }
+    // Unpaired Library host cards containing sparklines must also stay opaque.
+    await page.click('.view-switch-btn[data-view="library"]');
+    await page.waitForSelector(".hw-card:not(.hw-live)");
+    const sparkCards = page.locator(".hw-card:has(.card-sparklines:not(:empty))");
+    assert.equal(await sparkCards.count(), 1);
+    const libStyles = await sparkCards.first().evaluate(el => {
+      const css = getComputedStyle(el);
+      return [css.backgroundColor, css.backgroundImage, css.backdropFilter,
+        css.getPropertyValue("-webkit-backdrop-filter") || "none"];
+    });
+    assert.deepEqual(libStyles, ["rgb(248, 251, 255)", "none", "none", "none"]);
+  } finally {
+    await session.send("Emulation.setEmulatedMedia", {features: []});
+    await session.detach();
+  }
+}
+
 // Use a mixed fleet without exposing the browser to any pairing configuration.
 export async function verifyHelperCards(browser, url, screenshot, checkWidth) {
   for (const width of [1440, 390]) {
@@ -915,15 +1326,26 @@ export async function verifyHelperCards(browser, url, screenshot, checkWidth) {
       viewport: {width, height: width === 390 ? 844 : 900},
       extraHTTPHeaders: {"Tailscale-User-Login": "operator@example.test"},
     });
-    const sample = {state: "live", fresh_ms: 20000, cpu_pct: 23, gpu_pct: 10, ram: {used: 2 ** 30, total: 2 ** 32}, disk: {used: 2 ** 36, total: 2 ** 38}};
+    const sample = {state: "live", fresh_ms: 20000, cpu_pct: 23, gpu_pct: 10, net_rx_bps: 0, net_tx_bps: null,
+      ram: {used: 2 ** 30, total: 2 ** 32}, disk: {used: 2 ** 36, total: 2 ** 38}};
+    // Hold host readings fixed so a new counter cannot change the layout mid-comparison.
+    let hostTs = 50000;
+    await page.route("**/api/telemetry/host", route => route.fulfill({json: {
+      ts: ++hostTs, cpu_percent: 24, memory_percent: 50, disk_percent: 60,
+    }}));
     let paired = false;
     await page.route("**/api/fleet?*", async route => {
       const response = await route.fetch();
       const fleet = await response.json();
-      const box = {...fleet.devices[0], tier: "primary"};
+      const latest = ++hostTs;
+      const box = {...fleet.devices[0], tier: "primary",
+        sparklines: {ts: [latest - 10, latest], cpu_percent: [18, 24], memory_percent: [48, 50]},
+        sparklines_fresh_ms: 20000};
       const peer = {...box, id: "peer", is_self: false, name: "Peer", hostname: "peer", os: "linux",
         role: "Tailnet Peer", ip: "100.64.10.12", image: "/static/devices/mini-pc.png"};
       // The server says the reading is ten seconds old. The browser is 45s ahead.
+      delete peer.sparklines;
+      delete peer.sparklines_fresh_ms;
       if (paired) peer.helper = {...sample, timestamp: Date.now() / 1000 - 55};
       await route.fulfill({json: {...fleet, devices: [box, peer]}});
     });
@@ -988,6 +1410,10 @@ export async function verifyHelperCards(browser, url, screenshot, checkWidth) {
     assert.equal(await cpu.getAttribute("value"), "23");
     await page.clock.fastForward(5100);
     await page.waitForSelector('meter[aria-label="CPU usage"][value="41"]', {timeout: 2000});
+    const trends = page.locator('[data-device-id="peer"] .card-sparklines');
+    assert.equal(await trends.locator(".rx b").textContent(), "0 B/s");
+    assert.equal(await trends.locator(".tx").count(), 0);
+    assert.match(await trends.locator(".spark-line.rx").getAttribute("d"), /h0$/);
     assert.equal(await page.textContent(".helper-note"), "");
     assert.equal(await page.textContent('.helper-stats [role="status"]'), "Peer. Helper live");
     assert.deepEqual((await measure(false))[0], before[0]);
@@ -996,13 +1422,16 @@ export async function verifyHelperCards(browser, url, screenshot, checkWidth) {
     assert.equal(await page.textContent(".helper-note"), "");
     await page.clock.fastForward(2000);
     assert.equal(await page.textContent(".helper-note"), "Stale");
+    assert.equal(await trends.locator("svg").count(), 0);
     await page.locator("#fleet-grid").evaluate(grid => { grid.hidden = false; });
     await page.clock.fastForward(5100);
     assert.equal(await page.textContent(".helper-note"), "Stale", "A repeat extended an expired sample");
+    assert.equal(await trends.locator("svg").count(), 0);
     await page.clock.fastForward(5100);
     await page.clock.fastForward(8000);
     await page.waitForSelector('meter[aria-label="CPU usage"][value="42"]', {timeout: 2000});
     assert.equal(await page.textContent(".helper-note"), "Stale", "Time in transit revived a reading");
+    assert.equal(await trends.locator("svg").count(), 0);
     // A full fleet refresh also carries cached samples. Hold its response
     // until well past expiry and leave the following poll outstanding.
     await page.evaluate(() => {
@@ -1043,6 +1472,9 @@ export async function verifyHelperCards(browser, url, screenshot, checkWidth) {
       await page.getByRole("heading", {name}).waitFor({timeout: 2000});
       assert.ok(await options.evaluate(button => button === document.activeElement), "Lost focus at " + width);
     }
+    assert.equal(await trends.locator("svg").count(), 0);
+    await verifyOpaqueLiveCards(page);
+    await verifyHostExpiry(page);
     await page.close();
     console.log("Mixed cards, timed-out poll, recovery and delayed responses passed at " + width + "px.");
   }
@@ -1105,7 +1537,7 @@ export async function verifyLiveRecovery(page, BASE_URL, touch = false) {
   } }));
   await tab("services");
   await page.waitForFunction(() => document.querySelector("#services-grid").textContent.includes("unreachable"));
-  assert.equal(await page.locator("#services-grid .badge-mint").count(), 0);
+  assert.equal(await page.locator("#services-grid .badge-active").count(), 0);
   await visibleText(page, "#services-grid", "not configured");
   assert.ok(await page.isHidden("#connection-error"));
   await page.route("**/api/files/list?*", fixtureFailure(500, "Directory unavailable"));
@@ -1151,10 +1583,13 @@ export async function verifyLiveRecovery(page, BASE_URL, touch = false) {
   await page.route("**/api/meta", route => route.fulfill({ json: {
     demo_mode: false, terminal_mode: "tmux", local_ai_configured: false, screen_control_enabled: false
   } }));
+  const sessions = [{ name: "example", session_id: "$4", generation: "42-90-100", mode: "tmux", can_stop: true, windows: 1 }];
+  await page.route("**/api/terminal/sessions?*", route => route.fulfill({ json: { sessions } }));
   await page.routeWebSocket("**/ws/terminal?*", ws => {
-    ws.send(JSON.stringify({ type: "attached", session: "example", mode: "tmux", host: "localhost" }));
+    ws.send(JSON.stringify({ type: "attached", session: "example", session_id: "$4", generation: "42-90-100", pane_id: "%3", sessions,
+      mode: "tmux", host: "localhost" }));
     for (const lines of [["immediate"], ["immediate", "late-output-marker"]]) {
-      ws.send(JSON.stringify({ type: "snapshot", session: "example", lines }));
+      ws.send(JSON.stringify({ type: "snapshot", session: "example", pane_id: "%3", lines }));
     }
   });
   const sentKeys = [];
@@ -1195,6 +1630,7 @@ export async function verifyLiveRecovery(page, BASE_URL, touch = false) {
   await tab("terminal");
   await page.waitForSelector("#panel-terminal.active");
   await visibleText(page, "#connection-error", /403.*Forbidden identity/);
+  await page.click('.session-btn[data-session="example"]');
   await page.waitForFunction(() => document.querySelector("#term-mode-badge").textContent === "TMUX");
   await page.waitForFunction(() => document.querySelector("#term-output").textContent.includes("late-output-marker"));
   assert.equal(await page.textContent("#term-output"), "immediate\nlate-output-marker");
@@ -1320,6 +1756,509 @@ export async function verifyConstellationLayout(page, label) {
     return found;
   }, label);
   assert.deepEqual(issues, [], issues.join("; "));
+}
+
+// Run under the mixed fleet's controlled clock, at desktop and phone widths.
+async function verifyHostExpiry(page) {
+  const host = "#live-hardware .hardware-health";
+  const view = name => page.click(`.view-switch-btn[data-view="${name}"]`);
+  await view("library");
+  await page.evaluate(() => {
+    const fetch = window.fetch;
+    let polls = 0;
+    window.fetch = async (url, options) => {
+      if (url !== "/api/telemetry/hardware") return fetch(url, options);
+      polls++;
+      if (polls === 2) return new Response(null, {status: 503});
+      if (polls === 3) return new Promise((resolve, reject) =>
+        options.signal.addEventListener("abort", () => reject(options.signal.reason), {once: true}));
+      return Response.json({source: "live", instance_id: "expiry", generation: polls,
+        smart_status: "healthy", fresh_ms: polls === 1 ? 30000 : 2000});
+    };
+  });
+  await view("live");
+  await visibleText(page, host, /Healthy/);
+  await page.clock.fastForward(5100);
+  await visibleText(page, host, /Host readings unavailable/);
+  await view("compact");
+  await view("live");
+  assert.doesNotMatch(await page.innerText(host), /Healthy/, "Reopened Live revived a failed sample");
+  await page.clock.fastForward(3100);
+  await page.clock.fastForward(5100);
+  await visibleText(page, host, /Healthy/);
+  await page.clock.fastForward(2100);
+  await visibleText(page, host, /Host readings unavailable/);
+}
+
+// Exercise the real Local AI poller, including recovery after an ignored abort.
+export async function verifyLocalHardware(browser, url) {
+  const page = await browser.newPage();
+  await page.clock.install();
+  await page.addInitScript(() => {
+    const fetch = window.fetch;
+    window.scenario = "healthy";
+    let generation = 0;
+    window.fetch = async (path, options) => {
+      if (!String(path).startsWith("/api/local-ai?")) return fetch(path, options);
+      if (window.scenario === "failed") return new Response(null, {status: 502});
+      if (window.scenario === "stalled") {
+        window.stalledSignal = options.signal;
+        return {ok: true, json: () => new Promise(() => {})};
+      }
+      return Response.json({
+        mode: "live", configured: true, reachable: true, model: {name: "Lab model"},
+        performance: {gen_tps: 31.5, prompt_tps: 101, draft_accept_pct: 75},
+        hardware: {source: "live", instance_id: "local", generation: ++generation, smart_status: "healthy",
+          fresh_ms: window.scenario === "short" ? 1000 : 30000},
+      });
+    };
+  });
+  await page.goto(url);
+  await page.click("#tab-btn-local-ai");
+  const healthy = () => visibleText(page, "#hw-metrics", /Healthy/);
+  const unavailable = () => visibleText(page, "#hw-metrics", /Host readings unavailable/);
+  const checkAI = async reachable => {
+    await visibleText(page, "#local-ai-status-badge", reachable ? /^Healthy$/ : /^Unreachable$/);
+    assert.equal(await page.textContent("#kpi-gen-tps"), reachable ? "31.5" : "—");
+    assert.equal(await page.textContent("#side-gen-tps"), reachable ? "31.5 tok/s" : "—");
+    assert.equal(await page.textContent("#kpi-prompt-tps"), reachable ? "101.0" : "—");
+    assert.equal(await page.textContent("#kpi-draft-pct"), reachable ? "75.0%" : "N/A");
+  };
+  const poll = async scenario => {
+    await page.evaluate(value => { window.scenario = value; }, scenario);
+    await page.clock.fastForward(2600);
+  };
+  await healthy();
+  await checkAI(true);
+  await poll("failed");
+  await unavailable();
+  await checkAI(false);
+  await poll("short");
+  await healthy();
+  await page.clock.fastForward(1100);
+  await unavailable();
+  await checkAI(true);
+  await poll("healthy");
+  await healthy();
+  await poll("stalled");
+  await page.waitForFunction(() => !!window.stalledSignal);
+  await page.clock.fastForward(3100);
+  await unavailable();
+  await checkAI(false);
+  assert.ok(await page.evaluate(() => window.stalledSignal.aborted));
+  await poll("healthy");
+  await healthy();
+  await checkAI(true);
+}
+
+export async function verifyUpdateBadges(browser, url) {
+  const page = await browser.newPage({
+    viewport: {width: 1440, height: 900},
+    extraHTTPHeaders: {"Tailscale-User-Login": "operator@example.test"},
+  });
+  await page.clock.install();
+  const client = {version: "1.78.1", update_available: true};
+  const reading = (timestamp, pending, version = "1.80.2") => ({
+    state: "live", timestamp, fresh_ms: 5000,
+    updates: {os: {name: "Ubuntu", pending_updates: pending}, tailscale: {version, update_available: null}},
+  });
+  let sample = reading(10, 6);
+  let newerPoll = false;
+  let duplicate = false;
+  let polls = 0;
+  await page.route("**/api/fleet?*", async route => {
+    const peer = {id: "peer", name: "Peer", hostname: "peer", status: "online", os: "linux",
+      tailscale: client, helper: sample, update_count: 6, actions: []};
+    const devices = duplicate ? [{...peer, update_count: 1}, peer] : [peer];
+    await route.fulfill({json: {mode: "live", devices}});
+  });
+  await page.route("**/api/fleet/helpers", route => {
+    polls++;
+    return route.fulfill({json: {peer: newerPoll ? reading(13, 2, client.version) : sample}});
+  });
+  const badge = page.locator("#fleet-grid .update-count");
+  await page.goto(url);
+  await visibleText(page, ".update-count", "6 updates");
+  await page.clock.fastForward(5500);
+  assert.equal(await badge.textContent(), "1 update", "Library kept expired helper updates");
+  sample = reading(11, 6);
+  await page.click("#refresh-btn");
+  await visibleText(page, ".update-count", "6 updates");
+  await page.clock.fastForward(3000);
+  await page.click('.view-switch-btn[data-view="compact"]');
+  assert.equal(await badge.textContent(), "6 updates", "New client inherited old version advice");
+  await page.clock.fastForward(2500);
+  assert.equal(await badge.textContent(), "1 update", "Compact restarted the expiry clock");
+  assert.ok(polls > 0, "Library refreshes paired sparklines");
+  newerPoll = true;
+
+  // Keep a detail response in flight while the Live view receives a later sample.
+  await page.evaluate(() => {
+    const fetch = window.fetch;
+    window.fetch = async (path, options) => {
+      if (!String(path).startsWith("/api/fleet/peer/updates?")) return fetch(path, options);
+      return new Promise(resolve => { window.finishDetail = info => resolve(Response.json(info)); });
+    };
+  });
+  await page.click('[data-menu-device="peer"]');
+  await page.waitForFunction(() => !!window.finishDetail);
+  await page.evaluate(() => document.querySelector('.view-switch-btn[data-view="live"]').click());
+  await visibleText(page, ".update-count", "3 updates");
+  const older = reading(12, 4);
+  await page.evaluate(info => window.finishDetail(info), {
+    device_id: "peer", helper: older, update_count: 4, ...older.updates,
+  });
+  await page.waitForFunction(() => !document.querySelector("#updates-body").textContent.includes("Checking"));
+  assert.equal(await badge.textContent(), "3 updates", "Late detail replaced a newer poll");
+  await page.click("#cmd-close-btn");
+  await page.click('.view-switch-btn[data-view="library"]');
+  await page.evaluate(() => { delete window.finishDetail; });
+  await page.click('[data-menu-device="peer"]');
+  await page.waitForFunction(() => !!window.finishDetail);
+  const newer = reading(14, 5);
+  await page.evaluate(info => window.finishDetail(info), {
+    device_id: "peer", helper: newer, update_count: 5, ...newer.updates,
+  });
+  await visibleText(page, ".update-count", "5 updates");
+  await page.clock.fastForward(5500);
+  assert.equal(await badge.textContent(), "1 update", "Fresh detail escaped expiry");
+  await page.click("#cmd-close-btn");
+  duplicate = true;
+  await page.click("#refresh-btn");
+  await page.waitForFunction(() => document.querySelectorAll('[data-device-id="peer"]').length === 2);
+  assert.equal(await badge.count(), 0, "Duplicate IDs shared a badge");
+  await page.close();
+}
+
+function makeDenseTopology(peerCount, nowSec) {
+  const nodes = [{
+    id: "hub", label: "Studio Hub", hostname: "studio.example.test", ip: "100.64.x.1",
+    mac_address: "xx:xx:xx:xx:xx:01", wifi_rssi_dbm: -48, latency_ms: null, latency_updated_at: null,
+    sub: "Local Tailscale Host", status: "online", is_hub: true, image: "/static/devices/mac-studio.png",
+  }];
+  const links = [];
+  for (let i = 1; i <= peerCount; i++) {
+    const id = "peer-" + i;
+    nodes.push({
+      id, label: "Peer " + i, hostname: "peer-" + i + ".example.test", ip: "100.64.x." + (10 + i),
+      mac_address: "xx:xx:xx:xx:xx:" + String(10 + i).padStart(2, "0"),
+      wifi_rssi_dbm: null, latency_ms: i % 3 === 0 ? 95 : 18, latency_updated_at: nowSec,
+      sub: "Direct", status: "online", is_hub: false, image: "/static/devices/mini-pc.png",
+    });
+    links.push({
+      from: "hub", to: id, transport: i % 4 === 0 ? "DERP" : "DIRECT", relay: i % 4 === 0 ? "nyc" : null,
+      latency_ms: i % 3 === 0 ? 95 : 18, latency_updated_at: nowSec, ping_status: "ok", sparkline: [18, 19],
+    });
+  }
+  return { mode: "live", telemetry_label: "Live", updated_at: nowSec, nodes, links };
+}
+
+export async function verifyMapOverlayHardening(browser, baseUrl, checkWidth) {
+  // 1. Dense-fleet connector routing (9 peers on desktop 1440px, 16 peers on mobile 390px)
+  for (const [width, height, mobile, peerCount] of [[1440, 900, false, 9], [390, 844, true, 16]]) {
+    const ctx = await browser.newContext({ viewport: { width, height }, hasTouch: mobile, isMobile: mobile });
+    const page = await ctx.newPage();
+    const errors = [];
+    page.on("pageerror", e => errors.push(e.message));
+    await page.route("**/api/fleet/topology?*", route => route.fulfill({
+      json: makeDenseTopology(peerCount, Math.floor(Date.now() / 1000)),
+    }));
+    await page.goto(baseUrl + "/", { waitUntil: "networkidle" });
+    await page.click(mobile ? '.mobile-bottom-nav [data-tab="constellation"]' : "#tab-btn-constellation");
+    await page.waitForFunction(n => document.querySelectorAll("#constellation-svg .const-node").length === n, peerCount + 1);
+    await checkWidth(page, `dense-map-${peerCount}-${width}`);
+    const crossings = await page.evaluate(() => {
+      const circles = [...document.querySelectorAll("#constellation-svg .const-node")].map(g => {
+        const c = g.querySelector(".const-node-disc");
+        return { id: g.dataset.nodeId, x: Number(c.getAttribute("cx")), y: Number(c.getAttribute("cy")), r: Number(c.getAttribute("r")) };
+      });
+      let hits = 0;
+      for (const path of document.querySelectorAll("#constellation-svg .const-link")) {
+        const from = path.dataset.linkFrom;
+        const to = path.dataset.linkTo;
+        const total = path.getTotalLength();
+        const steps = Math.max(24, Math.ceil(total / 6));
+        for (let i = 0; i <= steps; i++) {
+          const pt = path.getPointAtLength((total * i) / steps);
+          for (const c of circles) {
+            if (c.id === from || c.id === to) continue;
+            if ((pt.x - c.x) ** 2 + (pt.y - c.y) ** 2 < (c.r + 2) ** 2) { hits++; break; }
+          }
+        }
+      }
+      return hits;
+    });
+    assert.equal(crossings, 0, `Dense ${peerCount}-peer map at ${width}px had ${crossings} circle crossings`);
+    assert.deepEqual(errors, []);
+    await ctx.close();
+  }
+
+  // 2. Auth failure clears cached topology/details & rejects late earlier responses;
+  //    30s latency expiry works on Connections and during failed Map refreshes;
+  //    IPv6-only compute peers keep Copy SSH while Map IP overlay stays blank.
+  const ctx = await browser.newContext({
+    viewport: { width: 1440, height: 900 },
+    permissions: ["clipboard-read", "clipboard-write"],
+  });
+  const page = await ctx.newPage();
+  const errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  await page.clock.install();
+  const baseSec = Math.floor(await page.evaluate(() => Date.now()) / 1000);
+
+  await page.route("**/api/meta", route => route.fulfill({
+    json: { demo_mode: false, local_ai_configured: false, screen_control_enabled: false, read_only: false },
+  }));
+  // The inventory refreshes every 30s, but its last measured ping does not.
+  await page.route("**/api/fleet?*", async route => route.fulfill({
+    json: {
+      mode: "live", tailnet: "example.test", updated_at: await page.evaluate(() => Date.now() / 1000),
+      devices: [
+        { id: "self", name: "Host", hostname: "host.example.test", ip: "100.64.x.1", tailscale_ip: "100.64.x.1",
+          role: "Local Tailscale Host", os: "macOS", status: "online", status_label: "This host",
+          image: "/static/devices/mac-studio.png", is_self: true, latency_ms: null, latency_updated_at: null, tier: "primary" },
+        { id: "v6peer", name: "IPv6 Box", hostname: null, ip: null, tailscale_ip: "fd00::2",
+          role: "Tailnet Peer", os: "linux", status: "online", status_label: "Direct",
+          image: "/static/devices/mini-pc.png", is_self: false, latency_ms: 17, latency_updated_at: baseSec, tier: "primary" },
+      ],
+    },
+  }));
+
+  let topoCall = 0;
+  let releaseLate;
+  let markLateStarted;
+  const latePending = new Promise(resolve => { releaseLate = resolve; });
+  const lateStarted = new Promise(resolve => { markLateStarted = resolve; });
+  await page.route("**/api/fleet/topology?*", async route => {
+    topoCall++;
+    if (topoCall === 1) {
+      return route.fulfill({
+        json: {
+          mode: "live", updated_at: baseSec,
+          nodes: [
+            { id: "self", label: "Host", hostname: "host.example.test", ip: "100.64.x.1", mac_address: "xx:xx:xx:xx:xx:11",
+              wifi_rssi_dbm: null, latency_ms: null, latency_updated_at: null, sub: "Local Tailscale Host", status: "online", is_hub: true, image: "/static/devices/mac-studio.png" },
+            { id: "v6peer", label: "IPv6 Box", hostname: null, ip: null, mac_address: "xx:xx:xx:xx:xx:22",
+              wifi_rssi_dbm: null, latency_ms: 17, latency_updated_at: baseSec, sub: "Direct", status: "online", is_hub: false, image: "/static/devices/mini-pc.png" },
+          ],
+          links: [{ from: "self", to: "v6peer", transport: "DIRECT", relay: null, latency_ms: 17, latency_updated_at: baseSec, ping_status: "ok", sparkline: [17] }],
+        },
+      });
+    }
+    if (topoCall === 2) {
+      // Transient 500 during which displayed latency must still expire after 30s.
+      return route.fulfill({ status: 500, json: { detail: "Temporary error" } });
+    }
+    if (topoCall === 3) {
+      // Slow earlier authorized response that resolves AFTER the 401 response below.
+      markLateStarted();
+      await latePending;
+      return route.fulfill({
+        json: {
+          mode: "live", updated_at: baseSec + 40,
+          nodes: [
+            { id: "self", label: "Stale Host", hostname: "stale.example.test", ip: "100.64.x.99", mac_address: "xx:xx:xx:xx:xx:99",
+              wifi_rssi_dbm: null, latency_ms: null, latency_updated_at: null, sub: "Local", status: "online", is_hub: true, image: "/static/devices/mac-studio.png" },
+          ],
+          links: [],
+        },
+      });
+    }
+    return route.fulfill({ status: 401, json: { detail: "Unauthorized" } });
+  });
+
+  await page.goto(baseUrl + "/");
+  await page.waitForSelector('[data-device-id="v6peer"]');
+  await page.click('.view-switch-btn[data-view="live"]');
+  await page.waitForSelector('[data-copy-ssh="v6peer"]');
+  await visibleText(page, '[data-device-id="v6peer"]', "17 ms");
+
+  // Open Map, confirm IP overlay stays blank for IPv6-only peer, then leave Latency active.
+  await page.click("#tab-btn-constellation");
+  await page.waitForSelector('.const-node[data-node-id="v6peer"]');
+  await page.click('.const-node[data-node-id="v6peer"]');
+  assert.equal(await page.textContent("#focus-node-title"), "IPv6 Box");
+  const radio = name => page.getByRole("radiogroup", { name: "Map labels" }).getByRole("radio", { name, exact: true });
+  await radio("IP").check();
+  assert.deepEqual(await page.locator("#constellation-svg .map-label-value").allTextContents(), ["100.64.x.1"]);
+  assert.deepEqual(await page.locator("#constellation-svg .const-node-title").allTextContents(), ["Host", "IPv6 Box"]);
+  await radio("Latency").check();
+  assert.deepEqual(await page.locator("#constellation-svg .map-label-value").allTextContents(), ["17 ms"]);
+  assert.equal(await page.locator('#constellation-svg [data-node-id="v6peer"]').getAttribute("data-latency"), "low");
+
+  // Return to Connections and advance 31 seconds -> latency expires to "—".
+  await Promise.all([
+    page.waitForResponse(res => new URL(res.url()).pathname === "/api/fleet" && res.ok()),
+    page.click("#tab-btn-connections"),
+  ]);
+  await page.clock.runFor(31000);
+  const cardText = await page.textContent('[data-device-id="v6peer"]');
+  assert.ok(!cardText.includes("17 ms"), "Stale fleet latency stayed visible after 30s");
+
+  // Return to Map -> topoCall 2 fails with 500; cached SVG and link list must immediately redraw expired.
+  await Promise.all([
+    page.waitForResponse(res => new URL(res.url()).pathname === "/api/fleet/topology" && res.status() === 500),
+    page.click("#tab-btn-constellation"),
+  ]);
+  assert.equal(await page.locator("#constellation-svg .map-label-value").count(), 0);
+  assert.deepEqual(await page.locator("#constellation-svg .const-node-title").allTextContents(), ["Host", "IPv6 Box"]);
+  assert.match(await page.textContent("#constellation-links-list"), /Ping expired/);
+
+  // Trigger topoCall 3 (slow 200) and then topoCall 4 (401); 401 must clear both caches, sidebar, and reject late 200 & its error clear.
+  // Emulate a transport that delivers a stale response even after cancellation.
+  await page.evaluate(() => {
+    const send = window.fetch;
+    window.fetch = (url, options) => String(url).startsWith("/api/fleet/topology?")
+      ? send(url, {...options, signal: undefined}) : send(url, options);
+  });
+  await Promise.all([lateStarted, page.click("#tab-btn-constellation")]);
+  await Promise.all([
+    page.waitForResponse(res => new URL(res.url()).pathname === "/api/fleet/topology" && res.status() === 401),
+    page.click("#tab-btn-constellation"),
+  ]);
+  await page.waitForSelector("#constellation-empty:not([hidden])");
+  assert.equal(await page.locator("#constellation-svg .const-node").count(), 0);
+  assert.equal(await page.textContent("#focus-node-title"), "Select a node");
+  assert.equal(await page.textContent("#side-tailnet-meta"), "Disconnected");
+  assert.equal(await page.locator("#fleet-grid [data-device-id]").count(), 0);
+  assert.ok(await page.locator("#connection-error").isVisible());
+  assert.match(await page.textContent("#connection-error"), /401/);
+  await radio("MAC").check();
+  assert.equal(await page.locator("#constellation-svg .const-node-title").count(), 0);
+  const lateReply = page.waitForResponse(res => new URL(res.url()).pathname === "/api/fleet/topology" && res.ok());
+  releaseLate();
+  await lateReply;
+  await page.evaluate(() => new Promise(resolve => queueMicrotask(resolve)));
+  assert.equal(await page.locator("#constellation-svg .const-node").count(), 0);
+  assert.ok(!((await page.textContent("#panel-constellation")) || "").includes("xx:xx:xx:xx:xx:99"));
+  assert.ok(await page.locator("#connection-error").isVisible());
+  assert.match(await page.textContent("#connection-error"), /401/);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+
+  // 3. Duplicate peer names focus exact ID; slow >2.5s topology 401 is not discarded by polling;
+  //    fleet 401 clears cached topology & device details.
+  const ctx3 = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const page3 = await ctx3.newPage();
+  const errors3 = [];
+  page3.on("pageerror", e => errors3.push(e.message));
+  await page3.clock.install();
+  const sec3 = Math.floor(await page3.evaluate(() => Date.now()) / 1000);
+  let fleetMode = "ok";
+  let topoMode = "ok";
+  let slowTopoCount = 0;
+  let releaseSlow401;
+  let markSlow401Started;
+  const slow401Pending = new Promise(resolve => { releaseSlow401 = resolve; });
+  const slow401Started = new Promise(resolve => { markSlow401Started = resolve; });
+
+  await page3.route("**/api/meta", route => route.fulfill({
+    json: { demo_mode: false, local_ai_configured: false, screen_control_enabled: false, read_only: false },
+  }));
+  await page3.route("**/api/fleet?*", route => {
+    if (fleetMode === "401") return route.fulfill({ status: 401, json: { detail: "Unauthorized" } });
+    return route.fulfill({
+      json: {
+        mode: "live", tailnet: "example.test", updated_at: sec3,
+        devices: [
+          { id: "self", name: "Host", hostname: "host.example.test", ip: "100.64.x.1", tailscale_ip: "100.64.x.1",
+            role: "Local Tailscale Host", os: "macOS", status: "online", status_label: "This host",
+            image: "/static/devices/mac-studio.png", is_self: true, latency_ms: null, latency_updated_at: null, tier: "primary" },
+          { id: "nodekey:aaa", name: "worker", hostname: "worker-a.example.test", ip: "100.64.x.2", tailscale_ip: "100.64.x.2",
+            role: "Tailnet Peer", os: "linux", status: "online", status_label: "Direct",
+            image: "/static/devices/mini-pc.png", is_self: false, latency_ms: null, latency_updated_at: null, tier: "primary" },
+          { id: "nodekey:bbb", name: "worker", hostname: "worker-b.example.test", ip: "100.64.x.3", tailscale_ip: "100.64.x.3",
+            role: "Tailnet Peer", os: "linux", status: "online", status_label: "DERP nyc",
+            image: "/static/devices/mini-pc.png", is_self: false, latency_ms: null, latency_updated_at: null, tier: "primary" },
+        ],
+      },
+    });
+  });
+  await page3.route("**/api/fleet/topology?*", async route => {
+    if (topoMode === "slow401") {
+      slowTopoCount++;
+      markSlow401Started();
+      await slow401Pending;
+      return route.fulfill({ status: 401, json: { detail: "Session expired" } });
+    }
+    if (topoMode === "500") return route.fulfill({ status: 500, json: { detail: "Temporary error" } });
+    return route.fulfill({
+      json: {
+        mode: "live", updated_at: sec3,
+        nodes: [
+          { id: "self", label: "Host", hostname: "host.example.test", ip: "100.64.x.1", mac_address: "xx:xx:xx:xx:xx:11",
+            wifi_rssi_dbm: null, latency_ms: null, latency_updated_at: null, sub: "Local Tailscale Host", status: "online", is_hub: true, image: "/static/devices/mac-studio.png" },
+          { id: "nodekey:aaa", label: "worker", hostname: "worker-a.example.test", ip: "100.64.x.2", mac_address: "xx:xx:xx:xx:xx:22",
+            wifi_rssi_dbm: null, latency_ms: null, latency_updated_at: null, sub: "Direct", status: "online", is_hub: false, image: "/static/devices/mini-pc.png" },
+          { id: "nodekey:bbb", label: "worker", hostname: "worker-b.example.test", ip: "100.64.x.3", mac_address: "xx:xx:xx:xx:xx:33",
+            wifi_rssi_dbm: null, latency_ms: null, latency_updated_at: null, sub: "DERP nyc", status: "online", is_hub: false, image: "/static/devices/mini-pc.png" },
+        ],
+        links: [
+          { from: "self", to: "nodekey:aaa", transport: "DIRECT", relay: null, latency_ms: null, latency_updated_at: null, ping_status: "no_ping_yet", sparkline: [] },
+          { from: "self", to: "nodekey:bbb", transport: "DERP", relay: "nyc", latency_ms: null, latency_updated_at: null, ping_status: "no_ping_yet", sparkline: [] },
+        ],
+      },
+    });
+  });
+
+  await page3.goto(baseUrl + "/");
+  await page3.waitForSelector('[data-device-id="nodekey:bbb"]');
+  // Access to one folder says nothing about access to the next topology.
+  await page3.route("**/api/files/list?*", fixtureFailure(403, "Folder denied"));
+  await page3.click("#tab-btn-files");
+  await visibleText(page3, "#connection-error", /403.*Folder denied/);
+  await page3.click("#tab-btn-connections");
+  await page3.waitForSelector('[data-device-id="nodekey:bbb"]');
+  await page3.click('[data-device-id="nodekey:bbb"] [data-menu-device="nodekey:bbb"]');
+  await page3.waitForSelector('#cmd-list .cmd-item');
+  await Promise.all([
+    page3.waitForResponse(res => new URL(res.url()).pathname === "/api/fleet/topology" && res.ok()),
+    page3.getByRole("button", { name: /View on Tailnet Constellation/ }).click(),
+  ]);
+  await page3.clock.runFor(450);
+  await page3.waitForSelector('.const-node[data-node-id="nodekey:bbb"].const-node-focus');
+  assert.equal(await page3.locator('.const-node[data-node-id="nodekey:aaa"].const-node-focus').count(), 0);
+  assert.match(await page3.textContent("#focus-node-sub"), /DERP nyc/);
+
+  // Slow >2.5s topology request must not be overlapped by polling and must still apply its 401.
+  topoMode = "slow401";
+  await Promise.all([slow401Started, page3.click("#tab-btn-constellation")]);
+  await page3.clock.runFor(3500);
+  assert.equal(slowTopoCount, 1, "Periodic polling overlapped an in-flight topology request");
+  const slow401Reply = page3.waitForResponse(res => new URL(res.url()).pathname === "/api/fleet/topology" && res.status() === 401);
+  releaseSlow401();
+  await slow401Reply;
+  await page3.waitForSelector("#constellation-empty:not([hidden])");
+  assert.equal(await page3.locator("#constellation-svg .const-node").count(), 0);
+  assert.equal(await page3.textContent("#side-tailnet-meta"), "Disconnected");
+  assert.equal(await page3.locator("#fleet-grid [data-device-id]").count(), 0);
+
+  // Repopulate caches, then trigger /api/fleet 401 and prove cached topology is cleared too.
+  topoMode = "ok";
+  await Promise.all([
+    page3.waitForResponse(res => new URL(res.url()).pathname === "/api/fleet/topology" && res.ok()),
+    page3.click("#tab-btn-constellation"),
+  ]);
+  await page3.waitForSelector('.const-node[data-node-id="nodekey:bbb"]');
+  fleetMode = "401";
+  await Promise.all([
+    page3.waitForResponse(res => new URL(res.url()).pathname === "/api/fleet" && res.status() === 401),
+    page3.click("#tab-btn-connections"),
+  ]);
+  assert.equal(await page3.locator("#constellation-svg .const-node").count(), 0);
+  assert.equal(await page3.textContent("#side-tailnet-meta"), "Disconnected");
+  topoMode = "500";
+  await Promise.all([
+    page3.waitForResponse(res => new URL(res.url()).pathname === "/api/fleet/topology" && res.status() === 500),
+    page3.click("#tab-btn-constellation"),
+  ]);
+  const radio3 = name => page3.getByRole("radiogroup", { name: "Map labels" }).getByRole("radio", { name, exact: true });
+  await radio3("MAC").check();
+  assert.equal(await page3.locator("#constellation-svg .const-node").count(), 0);
+  assert.equal(await page3.locator("#constellation-svg .const-node-title").count(), 0);
+  assert.deepEqual(errors3, []);
+  await ctx3.close();
+  console.log("Map overlay hardening (dense routing, 401 clear, 30s expiry, IPv6 SSH) passed.");
 }
 
 export async function verifyMobileLandscape(browser, BASE_URL) {

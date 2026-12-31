@@ -123,21 +123,22 @@ def test_tmux_operations_use_resolved_executable(monkeypatch, tmp_path):
 
     def record(argv, **kwargs):
         calls.append(argv)
-        output = "sample|1|0" if argv[1] == "list-sessions" else "ready"
+        output = {"list-sessions": "sample|1|0|$1|42-90-100|%2|100 100", "new-session": "$1|42-90-100", "if-shell": "nodehq-ok\nready"}.get(argv[1], "ready")
         return subprocess.CompletedProcess(argv, 0, stdout=output)
 
     monkeypatch.setattr(subprocess, "run", record)
     manager = terminal.TerminalManager(mode="tmux", allowlist_configured=True)
     assert manager.list_sessions()[0]["name"] == "sample"
     assert manager.create_session("sample")["mode"] == "tmux"
-    manager.send_key("sample", "Tab")
-    assert manager.execute_command("sample", "echo ready", demo=False) == ["ready"]
-    assert manager.capture_pane("sample") == ["ready"]
-    assert [args[1] for args in calls[:5]] == [
-        "list-sessions", "new-session", "send-keys", "send-keys", "send-keys",
-    ]
-    assert [args[-1] for args in calls[2:5]] == ["Tab", "echo ready", "C-m"]
-    assert calls[5:] and all(args[1] == "capture-pane" for args in calls[5:])
+    pane = terminal.LivePane("$1", "42-90-100", "%2")
+    manager.send_key("sample", "Tab", pane.session_id, pane.generation, pane.pane_id)
+    assert manager.execute_command("sample", "echo ready", demo=False, pane=pane) == ["ready"]
+    assert manager.capture_pane(pane) == ["ready"]
+    commands = [args[-1] for args in calls if args[1] == "if-shell"]
+    assert commands[0].endswith("send-keys -t '%2' Tab")
+    assert commands[1].endswith("-H " + b"echo ready".hex(" "))
+    assert commands[2].endswith("-H 0d")
+    assert all("capture-pane" in cmd for cmd in commands[3:])
     assert all(args[0] == str(executable) for args in calls)
 
 

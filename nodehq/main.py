@@ -14,7 +14,7 @@ from collections.abc import Iterator
 from contextlib import ExitStack, asynccontextmanager, contextmanager, suppress
 from urllib.parse import quote
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Annotated, Any, BinaryIO
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
@@ -22,6 +22,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.exception_handlers import request_validation_exception_handler
 from pydantic import BaseModel, Field, StrictBool, StrictInt, StrictStr
 from starlette.background import BackgroundTask
+from starlette.convertors import PathConvertor, register_url_convertor
 from starlette.requests import HTTPConnection
 from starlette.staticfiles import NotModifiedResponse, StaticFiles
 from starlette.types import Receive, Scope, Send
@@ -29,26 +30,47 @@ from starlette.types import Receive, Scope, Send
 from nodehq import __version__
 from nodehq.audit import configure_audit, record
 from nodehq.config import Settings, enabled, load_settings, validate_bind
+from nodehq.helper.updates import collect_updates
 from nodehq.security import PathTraversalError, is_denied_path_segment, verify_host, verify_mutating_origin, verify_request_access, verify_ws_access
+from nodehq.services import updates
+from nodehq.services.activity import Activity, ActivityHandler, LIMIT
+from nodehq.services.alerts import AlertConfig, Alerts
 from nodehq.services.clipboard import ClipNotFound, Kind
 from nodehq.services.files import list_directory, open_asset, open_shared_file, preview_file
+from nodehq.services.device_settings import (
+    DeviceSettingsConflictError,
+    DeviceSettingsValidationError,
+    get_device_settings,
+    save_device_settings,
+)
 from nodehq.services.fleet import get_fleet_status
 from nodehq.services.local_ai import LocalAITelemetryService
+from nodehq.services.metrics_history import MAX_SPARK_POINTS, MetricsHistory, WINDOWS, valid_id
 from nodehq.services.remote_helper import HelperStats
 from nodehq.services.screen import capture_live_screen, get_screen_info, render_demo_snapshot_png
-from nodehq.services.terminal import TerminalManager
+from nodehq.services.telemetry import HostReadings, demo_hardware, collect_host_stats
+from nodehq.services.terminal import LivePane, TerminalManager, TmuxListingError
 from nodehq.services.transfers import TransferError, TransferStore
 from nodehq.services.token_store import TokenUsageStore
 from nodehq.services.v2_hub import ScreenRateLimitError, SpeedtestBusyError, SpeedtestUnavailableError, NodeHQV2Manager
 from nodehq.services.v2_services import NodeHQError, UnknownDeviceError
-from nodehq.services.windows_telemetry import get_windows_telemetry
+from nodehq.services.windows_telemetry import DEFAULT_HOSTNAME, get_windows_telemetry
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 CLIPBOARD_SWEEP_SECONDS = 60
 TRANSFER_SWEEP_SECONDS = 3600
+SETTINGS_MAX_BYTES = 256 * 1024
 TERMINAL_MAX_BYTES = 16 * 1024
 TERMINAL_MESSAGES_PER_SECOND = 30
 DOCS_PAGES = {"/docs", "/docs/oauth2-redirect", "/redoc"}
+
+
+class SessionNameConvertor(PathConvertor):
+    # Route decoded line breaks to the same strict name validation as other input.
+    regex = r"[\s\S]*"
+
+
+register_url_convertor("nodehq_session", SessionNameConvertor())
 
 
 class ClipboardPush(BaseModel):
@@ -89,6 +111,9 @@ class TransferComplete(BaseModel):
 class TerminalKey(BaseModel):
     session: StrictStr
     key: StrictStr
+    session_id: StrictStr | None = None
+    generation: StrictStr | None = None
+    pane_id: StrictStr | None = None
 
 
 def _parse_range(header: str, size: int) -> tuple[int, int] | None:
@@ -259,7 +284,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # Only the launcher controls both the actual listener and proxy-header handling.
         raise ValueError("Launch the no-auth preview with python -m nodehq or nodehq")
     docs = enabled("NODEHQ_ENABLE_DOCS")
+    demo_alerts = Alerts(Activity.demo(), AlertConfig())
+    alerts = demo_alerts if cfg.demo_mode or cfg.hosted_demo else Alerts(Activity.live(cfg), AlertConfig.from_env())
     audit = configure_audit(cfg)
+    if not cfg.demo_mode:
+        audit.addHandler(ActivityHandler(alerts.activity))
 
     async def sweep_transfers() -> None:
         while True:
@@ -284,11 +313,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(app):
         sweep = asyncio.create_task(sweep_clipboards())
         transfer_sweep = asyncio.create_task(sweep_transfers())
+        monitor = asyncio.create_task(alerts.monitor(cfg))
         try:
-            yield
+            async with alerts.deliveries.running():
+                yield
         finally:
             await helpers.close()
-            for task in (sweep, transfer_sweep):
+            for task in (sweep, transfer_sweep, monitor):
                 task.cancel()
                 with suppress(asyncio.CancelledError):
                     await task
@@ -299,18 +330,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                   redoc_url="/redoc" if docs else None, openapi_url="/openapi.json" if docs else None,
                   lifespan=lifespan)
     app.state.audit = audit
+    app.state.alerts = alerts
     app.state.settings = cfg
-    app.state.token_store = TokenUsageStore(":memory:" if cfg.demo_mode else cfg.fleet_db_path)
+    app.state.token_store = None if cfg.demo_mode or cfg.hosted_demo else TokenUsageStore(cfg.fleet_db_path)
+    host_readings = HostReadings()
     app.state.local_ai = LocalAITelemetryService(
         cfg.llama_server_url,
+        host_readings=host_readings,
         token_store=app.state.token_store,
         cloud_input_usd_per_1m=cfg.cloud_input_usd_per_1m,
         cloud_output_usd_per_1m=cfg.cloud_output_usd_per_1m,
+        job_stall_seconds=cfg.job_stall_seconds,
     )
     app.state.terminal = TerminalManager(
         "sandbox" if cfg.demo_mode else cfg.terminal_mode,
         allowlist_configured=bool(cfg.tailscale_allowed_users),
         local_ai_configured=cfg.local_llm_configured,
+        job_stall_seconds=cfg.job_stall_seconds,
     )
     app.state.v2 = NodeHQV2Manager(cfg, audit)
     # Demo servers never get a spool, so no transfer route can touch disk there.
@@ -321,16 +357,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except OSError:
             logging.getLogger(__name__).warning("Transfer spool cleanup failed")
 
+    def requested_demo(conn: HTTPConnection) -> bool:
+        return any(value.lower() in {"1", "true", "yes", "on", "t", "y"}
+                   for value in conn.query_params.getlist("demo"))
+
     @app.middleware("http")
     async def http_boundary(request: Request, call_next):
         path = request.scope["path"]
         is_docs_page = docs and path in DOCS_PAGES
         is_doc = is_docs_page or (docs and path == "/openapi.json")
         mutating = request.method not in {"GET", "HEAD", "OPTIONS"}
-        # Enforce read-only before body validation, including an empty PUT.
-        # Keep the original collection POST available to the local demo.
-        readonly_clip = mutating and path.startswith("/api/clipboard/") and _is_demo(
-            any(v.lower() in {"1", "true", "yes", "on", "t", "y"} for v in request.query_params.getlist("demo"))
+        # FastAPI binds scalar parameters to the last occurrence. A trailing
+        # false must never undo a demo request on the way to a live adapter.
+        query_demo = requested_demo(request)
+        if query_demo and len(request.query_params.getlist("demo")) > 1:
+            request.scope["query_string"] += b"&demo=1"
+        # Reject live-only operations before parsing their request bodies.
+        # The local demo still supports simulated clipboard posts and uploads.
+        readonly_demo = mutating and _is_demo(query_demo) and (
+            path.startswith(("/api/clipboard/", "/api/transfers/"))
+            or path in {"/api/settings/devices", "/api/terminal/key", "/api/transfers"}
         )
         try:
             expected = verify_host(request, cfg)
@@ -342,11 +388,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 request.state.actor = verify_request_access(request, cfg)
                 if mutating:
                     verify_mutating_origin(request, cfg, expected)
-                    if readonly_clip:
+                    if readonly_demo:
+                        if path == "/api/terminal/key":
+                            raise HTTPException(403, "Terminal keys require live tmux")
                         raise HTTPException(403, "Read-only demo")
         except HTTPException as exc:
             error = {"detail": exc.detail}
-            if readonly_clip and exc.status_code == 403:
+            if readonly_demo and exc.status_code == 403:
                 error["error"] = "demo_readonly"
             response = JSONResponse(error, status_code=exc.status_code)
         else:
@@ -393,34 +441,212 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "screen_control_enabled": cfg.screen_control_enabled and not cfg.allow_no_auth and not cfg.hosted_demo,
                 "read_only": cfg.hosted_demo}
 
+    @app.get("/api/alerts")
+    def api_alerts(demo: bool = False):
+        feed = demo_alerts if _is_demo(demo) else alerts
+        return {"mode": "demo" if _is_demo(demo) else "live", **feed.summary()}
+
+    @app.post("/api/alerts/test")
+    async def api_alert_test(demo: bool = False):
+        if _is_demo(demo):
+            raise HTTPException(403, "Read-only demo")
+        return await alerts.send_test()
+
+    @app.post("/api/alerts/{id}/ack")
+    def api_alert_ack(id: str, demo: bool = False):
+        if _is_demo(demo):
+            raise HTTPException(403, "Read-only demo")
+        alert = alerts.activity.acknowledge(id)
+        if alert is None:
+            raise HTTPException(404, "Alert not found")
+        return {"alert": alert}
+
+    @app.get("/api/timeline")
+    def api_timeline(limit: int = Query(100, ge=1, le=LIMIT), kind: str | None = None,
+                     device_id: str | None = None, demo: bool = False):
+        feed = demo_alerts if _is_demo(demo) else alerts
+        return {"mode": "demo" if _is_demo(demo) else "live",
+                "events": feed.timeline(limit, kind or None, device_id or None)}
+    # --- Device Settings (names, icons, primary/groups) ---
+    @app.get("/api/settings/devices")
+    async def api_settings_devices_get(demo: bool | None = Query(default=None)) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            get_device_settings,
+            demo=_is_demo(demo),
+            windows_hostname=app.state.settings.windows_agent_hostname,
+            wol_allowlist=cfg.wol_allowlist,
+        )
+
+    @app.put("/api/settings/devices")
+    async def api_settings_devices_put(request: Request, demo: bool | None = Query(default=None)):
+        blocked = _demo_readonly(bool(demo))
+        if blocked is not None:
+            return blocked
+        actor = getattr(request.state, "actor", None)
+        if cfg.allow_no_auth or not actor or actor in {"no-auth", "hosted-demo"}:
+            raise HTTPException(403, "Authenticated admin access required")
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > SETTINGS_MAX_BYTES:
+                record(request, "settings.devices.save", "rejected")
+                raise HTTPException(413, "Device settings payload too large")
+            body.extend(chunk)
+        try:
+            payload = json.loads(body)
+        except (ValueError, RecursionError):
+            record(request, "settings.devices.save", "rejected")
+            raise HTTPException(400, "Invalid JSON payload") from None
+        try:
+            await asyncio.to_thread(save_device_settings, payload)
+        except DeviceSettingsValidationError as exc:
+            record(request, "settings.devices.save", "rejected")
+            raise HTTPException(400, str(exc)) from exc
+        except DeviceSettingsConflictError as exc:
+            record(request, "settings.devices.save", "failed")
+            raise HTTPException(409, str(exc)) from exc
+        except OSError:
+            record(request, "settings.devices.save", "failed")
+            raise HTTPException(500, "Could not save device settings") from None
+        record(request, "settings.devices.save", "ok")
+        result = await asyncio.to_thread(
+            get_device_settings,
+            demo=False,
+            windows_hostname=app.state.settings.windows_agent_hostname,
+            wol_allowlist=cfg.wol_allowlist,
+        )
+        return {"ok": True, "saved": True, **result}
+
     # --- Fleet & Constellation & WoL ---
-    helpers = HelperStats(cfg.file_browser_root, STATIC_DIR)
+    history = MetricsHistory()
+    helpers = HelperStats(cfg.file_browser_root, STATIC_DIR, history=history)
+    last_fleet_start = 0
+    discovery_retry = asyncio.Lock()
 
     @app.get("/api/fleet")
-    async def api_fleet(demo: bool | None = Query(default=None)) -> dict[str, Any]:
+    async def api_fleet(
+        demo: Annotated[bool | None, Query()] = None,
+        points: Annotated[int, Query(ge=1, le=MAX_SPARK_POINTS)] = 24,
+    ) -> dict[str, Any]:
+        return await load_fleet(demo, points)
+
+    async def load_fleet(
+        demo: bool | None, points: int = 24, *, counts: bool = True,
+    ) -> dict[str, Any]:
+        nonlocal last_fleet_start
+        started = time.monotonic_ns()
         simulated = _is_demo(demo)
         discovery = None if simulated else helpers.begin_discovery()
         try:
             # Leave time for the client to handle a failure before its 12s deadline.
             async with asyncio.timeout(10):
-                fleet, snapshot = await helpers.config_call(
-                    get_fleet_status,
-                    demo=simulated,
-                    windows_hostname=app.state.settings.windows_agent_hostname,
-                    wol_allowlist=cfg.wol_allowlist,
-                )
+                if simulated:
+                    fleet, snapshot = get_fleet_status(demo=True)
+                else:
+                    fleet, snapshot, _ = await helpers.config_call(alerts.collect_fleet, cfg)
         except TimeoutError:
             raise HTTPException(status_code=503, detail="Fleet data unavailable") from None
-        if discovery is not None and snapshot is not None:
-            fleet.update(await helpers.attach(
-                fleet["devices"], discovery_available=fleet.get("tailnet") != "unavailable",
-                discovery=discovery, snapshot=snapshot,
-            ))
+        if simulated:
+            updates.attach_counts(fleet["devices"], demo=True)
+            history.attach_sparklines(fleet["devices"], points, demo=True)
+            return fleet
+        fleet["hardware"] = host_readings.snapshot()
+        for device in fleet["devices"]:
+            if "latency_ms" in device:
+                ping = app.state.v2.peer_ping(device)
+                device["latency_ms"] = ping["latency_ms"]
+                device["latency_updated_at"] = ping["latency_updated_at"]
+        # A delayed status lookup must not restore an older fleet after a
+        # newer request has suspended or replaced its associations.
+        if started < last_fleet_start:
+            fleet["helpers_unavailable"] = True
+            for device in fleet["devices"]:
+                device.pop("_stable_id", None)
+            return fleet
+        last_fleet_start = started
+        available = not fleet.get("fleet_unavailable") and fleet.get("tailnet") != "unavailable"
+        if not available:
+            fleet["helpers_unavailable"] = True
+            history.suspend()
+        elif snapshot is None:
+            helpers.invalidate_changed_devices(fleet["devices"])
+        if snapshot is not None:
+            fleet.update(await helpers.attach(fleet["devices"], discovery_available=available,
+                                              discovery=discovery, snapshot=snapshot))
+        if fleet.get("helpers_pending"):
+            history.suspend()
+            fleet["helpers_unavailable"] = True
+        for device in fleet["devices"]:
+            device.pop("_stable_id", None)
+        if helpers.suspended or started != last_fleet_start:
+            fleet["helpers_unavailable"] = True
+        if available and started == last_fleet_start and not fleet.get("helpers_pending"):
+            host_id = next((device["id"] for device in fleet["devices"]
+                            if device.get("is_self") and device.get("history_available", True)), None)
+            history.set_host_id(host_id, resume=not helpers.suspended)
+            if not helpers.suspended:
+                history.attach_sparklines(fleet["devices"], points, demo=False)
+        if counts:
+            await asyncio.to_thread(updates.attach_counts, fleet["devices"], demo=False)
         return fleet
 
+    async def retry_discovery() -> None:
+        # A different client may have suspended discovery. Existing Live tabs
+        # only poll helpers or host counters. Share one retry per five seconds.
+        if (helpers.discovery_available or discovery_retry.locked()
+                or time.monotonic_ns() - last_fleet_start < 5_000_000_000):
+            return
+        async with discovery_retry:
+            await api_fleet(demo=False)
+
+    @app.get("/api/fleet/{device_id}/updates")
+    async def api_device_updates(device_id: str, demo: bool | None = Query(default=None)) -> dict[str, Any]:
+        simulated = _is_demo(demo)
+        fleet = await load_fleet(simulated, counts=False)
+
+        def require_inventory() -> None:
+            # A missing helper is an unpairing only after a conclusive discovery.
+            if not simulated and (fleet.get("helpers_unavailable") or fleet.get("helpers_pending")
+                                  or helpers.suspended or not helpers.discovery_available):
+                raise HTTPException(503, "Fleet data unavailable", headers={"Retry-After": "5"})
+
+        require_inventory()
+        matches = [d for d in fleet["devices"] if d["id"] == device_id]
+        if len(matches) != 1:
+            raise HTTPException(404, "Device unavailable")
+        device = matches[0]
+        if not simulated and not device.get("is_self") and "helper" in device:
+            # Library and compact views don't run the Live card polling loop.
+            if device["helper"]["state"] != "live":
+                device["helper"] = (await helpers.poll()).get(device_id, {})
+        info = await asyncio.to_thread(updates.for_device, device, demo=simulated, timeout=1.5)
+        require_inventory()
+        helper = device.get("helper", {}) if not simulated and not device.get("is_self") else {}
+        freshness = {key: helper[key] for key in ("state", "series", "timestamp", "fresh_ms") if key in helper}
+        return {"mode": fleet["mode"], "device_id": device_id,
+                "helper": freshness or None, "update_count": updates.update_count(info), **info}
+
     @app.get("/api/fleet/helpers")
-    async def api_helpers(demo: bool | None = Query(default=None)) -> dict[str, Any]:
-        return {} if _is_demo(demo) else await helpers.poll()
+    async def api_helpers(response: Response, demo: bool | None = Query(default=None)) -> dict[str, Any]:
+        if _is_demo(demo):
+            return {}
+        await retry_discovery()
+        samples = await helpers.poll()
+        if helpers.suspended or not helpers.discovery_available:
+            # Only a successful empty response confirms removal to Live cards.
+            response.status_code = 503
+            response.headers["Retry-After"] = "5"
+        return samples
+
+    @app.get("/api/fleet/{device_id}/history")
+    def api_history(device_id: str, response: Response, window: str = "1h",
+                    demo: bool | None = Query(default=None)) -> dict[str, Any]:
+        if not valid_id(device_id) or window not in WINDOWS:
+            raise HTTPException(400, "Invalid device or history window")
+        simulated = _is_demo(demo)
+        end = history.demo_end if simulated else time.time()
+        # The chart's time axis must not depend on the browser clock.
+        response.headers["X-History-End"] = str(end)
+        return history.read(device_id, window, demo=simulated, now=end)
 
     @app.get("/api/fleet/topology")
     def api_fleet_topology(demo: bool | None = Query(default=None)) -> dict[str, Any]:
@@ -430,16 +656,37 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def api_fleet_wol(payload: dict[str, Any], demo: bool | None = Query(default=None)) -> dict[str, Any]:
         device_id = str(payload.get("device_id", "")).strip()
         try:
-            return app.state.v2.wake_device(device_id=device_id, demo=_is_demo(demo))
+            result = app.state.v2.wake_device(device_id=device_id, demo=_is_demo(demo))
+            if not _is_demo(demo):
+                alerts.activity.add("wake.sent", alerts.wake_id(device_id))
+            return result
         except (UnknownDeviceError, NodeHQError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/telemetry/windows")
     def api_windows_telemetry(demo: bool | None = Query(default=None)) -> dict[str, Any]:
-        return get_windows_telemetry(
-            demo=_is_demo(demo),
-            hostname=app.state.settings.windows_agent_hostname,
+        simulated = _is_demo(demo)
+        snapshot = get_windows_telemetry(
+            demo=simulated,
+            hostname=DEFAULT_HOSTNAME if simulated else app.state.settings.windows_agent_hostname,
         )
+        if not simulated:
+            snapshot["updates"] = collect_updates()
+            history.record_host(snapshot)
+        return snapshot
+
+    @app.get("/api/telemetry/hardware")
+    def api_hardware(demo: bool | None = Query(default=None)) -> dict[str, Any]:
+        return demo_hardware() if _is_demo(demo) else host_readings.snapshot(wait=True)
+
+    @app.get("/api/telemetry/host")
+    async def api_host_stats(demo: bool | None = Query(default=None)) -> dict[str, Any]:
+        if _is_demo(demo):
+            return history.read("workstation", "15m", demo=True)["points"][-1]
+        await retry_discovery()
+        point = await asyncio.to_thread(collect_host_stats)
+        history.record(None, point)
+        return point._asdict()
 
     # --- Local AI + Models + Throughput Test + 24h Tokens ---
     _PLACEHOLDER_MODELS = {"Not connected", "Not configured", "No model loaded", "Unknown model", "llama-server model", ""}
@@ -449,13 +696,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         block = app.state.v2.get_models(effective_demo)
         if effective_demo or block.get("models"):
             return block
-        name = ""
-        if snap is not None:
+        if snap is None:
+            name = str(await app.state.local_ai.active_model_name() or "").strip()
+        else:
+            # The snapshot already probed the backend within the dashboard deadline.
             if not snap.get("reachable"):
                 return block
             name = str((snap.get("model") or {}).get("name") or "").strip()
-        if name in _PLACEHOLDER_MODELS:
-            name = str(await app.state.local_ai.active_model_name() or "").strip()
         if name in _PLACEHOLDER_MODELS:
             return block
         return {
@@ -472,21 +719,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         snap = await app.state.local_ai.get_snapshot(
             demo=effective, demo_model=app.state.v2.demo_model() if effective else None
         )
+        if not effective and snap.get("hardware"):
+            history.record_host(snap["hardware"])
         snap["models"] = await _models_with_active(effective, snap)
-        snap["configured"] = bool(app.state.settings.local_llm_configured)
+        snap["configured"] = cfg.hosted_demo or bool(cfg.local_llm_configured)
         snap["label"] = "Local AI" if effective else cfg.local_llm_label
         return snap
 
     @app.get("/api/local-ai/tokens-24h")
     def api_local_ai_tokens_24h(demo: bool | None = Query(default=None)) -> dict[str, Any]:
         mode = "demo" if _is_demo(demo) else "live"
-        if mode == "demo":
-            app.state.token_store.ensure_demo_seed()
-        return app.state.token_store.get_24h_summary(
-            mode=mode,
-            input_usd_per_1m=app.state.settings.cloud_input_usd_per_1m,
-            output_usd_per_1m=app.state.settings.cloud_output_usd_per_1m,
-        )
+        return app.state.local_ai.token_summary(mode, time.time())
 
     @app.get("/api/local-ai/models")
     async def api_local_ai_models(demo: bool = False) -> dict[str, Any]:
@@ -511,8 +754,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except SpeedtestBusyError as exc:
             raise HTTPException(409, str(exc)) from exc
         except SpeedtestUnavailableError as exc:
+            if not is_demo:
+                await asyncio.to_thread(alerts.activity.add, "job.failed")
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         if not is_demo and result.get("ok"):
+            await asyncio.to_thread(alerts.activity.add, "job.speedtest")
             app.state.local_ai.record_speedtest(result)
         return result
 
@@ -638,7 +884,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def api_upload_complete(payload: UploadComplete, demo: bool = False):
         manager = app.state.v2.uploads(_is_demo(demo))
         try:
-            return manager.complete(payload.upload_id, payload.sha256)
+            result = manager.complete(payload.upload_id, payload.sha256)
+            if not _is_demo(demo):
+                alerts.activity.add("transfer.complete")
+            return result
         except PathTraversalError:
             raise
         except ValueError as exc:
@@ -673,7 +922,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         store = _transfer_store(demo)
         if isinstance(store, JSONResponse):
             return store
-        return store.init(payload.name, payload.size, payload.sha256)
+        result = store.init(payload.name, payload.size, payload.sha256)
+        alerts.activity.add("transfer.started")
+        return result
 
     @app.get("/api/transfers/{transfer_id}")
     def api_transfer_status(transfer_id: str, demo: bool = False):
@@ -705,14 +956,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         store = _transfer_store(demo)
         if isinstance(store, JSONResponse):
             return store
-        return store.complete(transfer_id, payload.sha256)
+        return store.complete(transfer_id, payload.sha256, on_complete=lambda: alerts.activity.add("transfer.complete"))
 
     @app.delete("/api/transfers/{transfer_id}")
     def api_transfer_cancel(transfer_id: str, demo: bool = False):
         store = _transfer_store(demo)
         if isinstance(store, JSONResponse):
             return store
-        return store.cancel(transfer_id)
+        return store.cancel(transfer_id, on_cancel=lambda: alerts.activity.add("transfer.canceled"))
 
     @app.exception_handler(ClipNotFound)
     async def clip_not_found(request, exc):
@@ -762,6 +1013,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def tmux_action(conn: HTTPConnection, event: str, demo: bool):
         if demo or terminal.mode != "tmux":
             yield
+            if not demo:
+                alerts.activity.add_terminal(event.replace("tmux.", "terminal."))
             return
         try:
             yield
@@ -771,10 +1024,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         else:
             record(conn, event, "ok")
 
+    def session_listing(demo: bool):
+        try:
+            return terminal.list_sessions(demo)
+        except TmuxListingError as exc:
+            raise HTTPException(503, "Could not list tmux sessions") from exc
+
     @app.get("/api/terminal/sessions")
     def api_terminal_sessions(demo: bool = False):
         effective = _is_demo(demo)
-        return {"mode": "demo" if effective else terminal.mode, "sessions": terminal.list_sessions(effective)}
+        return {"mode": "demo" if effective else terminal.mode, "sessions": session_listing(effective)}
 
     @app.post("/api/terminal/sessions")
     def api_terminal_create(request: Request, payload: dict[str, Any], demo: bool = False):
@@ -784,7 +1043,34 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 created = terminal.create_session(str(payload.get("name", "")), demo=effective)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
-        return {"session": created, "sessions": terminal.list_sessions(effective)}
+        try:
+            sessions = terminal.list_sessions(effective)
+        except TmuxListingError:
+            # Creation was confirmed and audited. The client can retry the GET.
+            return {"session": created, "sessions": None}
+        current = next((s for s in sessions if s["name"] == created["name"]
+                        and s.get("session_id") == created.get("session_id")
+                        and s.get("generation") == created.get("generation")), created)
+        return {"session": current, "sessions": sessions}
+
+    @app.post("/api/terminal/sessions/{session_name:nodehq_session}/stop")
+    def api_terminal_stop(request: Request, session_name: str, demo: bool = False,
+                          session_id: str | None = None, generation: str | None = None):
+        if _is_demo(demo) or any(v.lower() in {"1", "true", "yes", "on", "t", "y"}
+                                 for v in request.query_params.getlist("demo")):
+            raise HTTPException(403, "Read-only demo")
+        if cfg.allow_no_auth or terminal.mode != "tmux":
+            raise HTTPException(403, "Stopping sessions requires live tmux")
+        try:
+            with tmux_action(request, "tmux.stop", False):
+                terminal.stop_session(session_name, expected_id=session_id, generation=generation)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(404, "Session not found") from exc
+        except RuntimeError as exc:
+            raise HTTPException(503, "Could not confirm the session stopped") from exc
+        return {"ok": True, "session": session_name, "stopped": True}
 
     @app.post("/api/terminal/key")
     def api_terminal_key(request: Request, payload: TerminalKey, demo: bool = False):
@@ -792,7 +1078,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(403, "Terminal keys require live tmux")
         try:
             with tmux_action(request, "tmux.key", False):
-                terminal.send_key(payload.session, payload.key)
+                terminal.send_key(payload.session, payload.key, payload.session_id, payload.generation, payload.pane_id)
+        except TmuxListingError as exc:
+            raise HTTPException(503, "Could not list tmux sessions") from exc
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         return {"ok": True}
@@ -804,35 +1092,46 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             await websocket.close(code=code, reason=reason)
             return
         await websocket.accept()
-        effective = _is_demo(demo)
+        effective = _is_demo(demo or requested_demo(websocket))
         received = deque()
         default_session = terminal.default_session(effective)
         live_tmux = not effective and terminal.mode == "tmux"
 
-        async def attach(name):
+        def run_action(event, action, *args, **kwargs):
+            with tmux_action(websocket, event, effective):
+                return action(*args, demo=effective, **kwargs)
+
+        async def attach(name, expected_id=None, generation=None):
             if cfg.hosted_demo:
                 known = {item["name"] for item in terminal.list_sessions(True)}
                 clean = "".join(ch for ch in str(name).strip() if ch.isalnum() or ch in {"-", "_"})[:32]
                 if clean not in known:
                     name = default_session
-            with tmux_action(websocket, "tmux.attach", effective):
-                attached = await asyncio.to_thread(terminal.attach, name, demo=effective)
+            attached = await asyncio.to_thread(run_action, "tmux.attach", terminal.attach, name,
+                                               expected_id=expected_id, generation=generation)
+            target = LivePane(attached["session_id"], attached["generation"], attached["pane_id"]) if live_tmux else None
             await websocket.send_json({"type": "attached", "session": attached["session"], "mode": attached["mode"],
+                                       "session_id": attached.get("session_id"),
+                                       "generation": attached.get("generation"), "pane_id": attached.get("pane_id"),
                                        "host": "mac-studio.tailnet.ts.net" if effective else socket.gethostname(),
                                        "cwd": attached["cwd"], "lines": attached["banner"],
                                        "sessions": await asyncio.to_thread(terminal.list_sessions, effective)})
-            return attached["session"], attached["banner"]
+            return attached["session"], target, attached["banner"]
 
         try:
-            session, last_pane = await attach(websocket.query_params.get("session", default_session))
+            session, target, last_pane = await attach(
+                websocket.query_params.get("session", default_session), websocket.query_params.get("session_id"),
+                websocket.query_params.get("generation"),
+            )
             next_refresh = time.monotonic() + 0.5
             while True:
                 if live_tmux:
                     remaining = next_refresh - time.monotonic()
                     if remaining <= 0:
-                        pane = await asyncio.to_thread(terminal.capture_pane, session)
+                        pane = await asyncio.to_thread(terminal.capture_pane, target)
                         if pane != last_pane:
-                            await websocket.send_json({"type": "snapshot", "session": session, "lines": pane})
+                            await websocket.send_json({"type": "snapshot", "session": session,
+                                                       "pane_id": target.pane_id, "lines": pane})
                             last_pane = pane
                         next_refresh = time.monotonic() + 0.5
                         continue
@@ -857,7 +1156,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     close_code = 1008
                 if close_code:
                     if not effective and terminal.mode == "tmux":
-                        record(websocket, "tmux.message", "rejected")
+                        await asyncio.to_thread(record, websocket, "tmux.message", "rejected")
                     await websocket.close(code=close_code, reason="Terminal message limit exceeded or unsupported frame")
                     return
                 received.append(now)
@@ -868,30 +1167,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if not isinstance(msg, dict):
                     await websocket.send_json({"type": "error", "detail": "JSON object expected"})
                 elif msg.get("type") == "attach":
-                    session, last_pane = await attach(str(msg.get("session", default_session)))
+                    session, target, last_pane = await attach(
+                        str(msg.get("session", default_session)), msg.get("session_id"), msg.get("generation")
+                    )
                 elif cfg.hosted_demo:
                     await websocket.send_json({"type": "error", "detail": "Read-only demo"})
                 elif msg.get("type") == "create":
-                    with tmux_action(websocket, "tmux.create", effective):
-                        created = await asyncio.to_thread(terminal.create_session, str(msg.get("name", "")), demo=effective)
-                    session, last_pane = await attach(created["name"])
+                    created = await asyncio.to_thread(run_action, "tmux.create", terminal.create_session,
+                                                      str(msg.get("name", "")))
+                    session, target, last_pane = await attach(
+                        created["name"], created.get("session_id"), created.get("generation")
+                    )
                 elif msg.get("type", "input") == "input":
                     cmd = str(msg.get("data", ""))
-                    with tmux_action(websocket, "tmux.input", effective):
-                        lines = await asyncio.to_thread(terminal.execute_command, session, cmd, demo=effective)
+                    lines = await asyncio.to_thread(run_action, "tmux.input", terminal.execute_command,
+                                                    session, cmd, pane=target)
                     if live_tmux:
                         if cmd.strip():
-                            await websocket.send_json({"type": "snapshot", "session": session, "lines": lines})
+                            await websocket.send_json({"type": "snapshot", "session": session,
+                                                       "pane_id": target.pane_id, "lines": lines})
                             last_pane = lines
                     elif lines == ["__CLEAR__"]:
                         await websocket.send_json({"type": "clear", "session": session})
                     else:
                         await websocket.send_json({"type": "output", "session": session, "command": cmd, "lines": lines})
+        except WebSocketDisconnect:
+            return
+        except TmuxListingError:
+            await websocket.send_json({"type": "error", "detail": "Terminal unavailable"})
+            await websocket.close(code=1011)
         except (ValueError, RecursionError) as exc:
             await websocket.send_json({"type": "error", "detail": str(exc)})
             await websocket.close(code=1011)
-        except WebSocketDisconnect:
-            return
 
     # --- Screen View & Touch Trackpad ---
     capture_lock = threading.Lock()
@@ -938,21 +1245,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/screen/input")
     def api_screen_input(request: Request, payload: dict[str, Any], demo: bool = False) -> dict[str, Any]:
+        effective = _is_demo(demo)
+
+        def audit_input(outcome: str) -> None:
+            if not effective:
+                record(request, "screen.input", outcome)
+
         try:
-            result = app.state.v2.handle_screen_input(payload, demo=_is_demo(demo))
+            result = app.state.v2.handle_screen_input(payload, demo=effective)
         except PermissionError as exc:
-            record(request, "screen.input", "disabled")
+            audit_input("disabled")
             raise HTTPException(403, str(exc), headers={"X-Screen-Status": "disabled"}) from exc
         except ScreenRateLimitError as exc:
-            record(request, "screen.input", "rate_limited")
+            audit_input("rate_limited")
             raise HTTPException(429, str(exc)) from exc
         except ValueError as exc:
-            record(request, "screen.input", "rejected")
+            audit_input("rejected")
             return JSONResponse({"ok": False, "applied": False, "detail": str(exc)}, status_code=400)
         except Exception:
-            record(request, "screen.input", "failed")
+            audit_input("failed")
             raise
-        record(request, "screen.input", "simulated" if _is_demo(demo) else "posted" if result["applied"] else "unavailable")
+        audit_input("posted" if result["applied"] else "unavailable")
         return result
 
     # Use the same descriptor checks for every public asset URL. FileResponse

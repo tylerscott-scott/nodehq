@@ -16,7 +16,10 @@ CONTENT = b"contract"
 # Request arguments for each method and route template. Uploads run in order to
 # exercise the actual ID issued by init, including checksum and publication.
 MUTATING_ROUTES = {
+    ("POST", "/api/alerts/test"): {},
+    ("POST", "/api/alerts/{id}/ack"): {},
     ("POST", "/api/fleet/wol"): {"json": {"device_id": "windows-pc"}},
+    ("PUT", "/api/settings/devices"): {"json": {"aliases": {"mini-pc": "Contract Box"}, "icons": {}, "primary": [], "groups": {}}},
     ("POST", "/api/local-ai/switch"): {"json": {"model_id": "demo-model-b"}},
     ("POST", "/api/local-ai/speedtest"): {},
     ("POST", "/api/services/{service_id}/action"): {"json": {"action": "restart"}},
@@ -33,6 +36,7 @@ MUTATING_ROUTES = {
     ("POST", "/api/clipboard/{clip_id}/unpin"): {},
     ("PUT", "/api/clipboard/{clip_id}"): {"json": {"body": "edited note"}},
     ("POST", "/api/terminal/sessions"): {"json": {"name": "contract"}},
+    ("POST", "/api/terminal/sessions/{session_name:nodehq_session}/stop"): {},
     ("POST", "/api/terminal/key"): {"json": {"session": "local-ai", "key": "Up"}},
     ("POST", "/api/screen/input"): {"json": {"type": "click"}},
     ("WS", "/ws/terminal"): {"type": "input", "data": "tmux ls"},
@@ -103,7 +107,8 @@ def test_mutation_boundaries(settings, mode, monkeypatch):
     uid = "a" * 32
     with TestClient(app, base_url="http://localhost", headers=headers, client=("127.0.0.1", 1234)) as client:
         for (method, template), request in MUTATING_ROUTES.items():
-            path = template.format(service_id="local-ai", clip_id="missing-clip", transfer_id="a" * 32, index=0)
+            path = template.replace("{session_name:nodehq_session}", "contract").format(
+                service_id="local-ai", clip_id="missing-clip", transfer_id="a" * 32, index=0, id="missing-alert", device_id="contract")
             if method == "WS":
                 check_socket(client, mode, path, request)
                 continue
@@ -121,6 +126,10 @@ def test_mutation_boundaries(settings, mode, monkeypatch):
             elif path == "/api/terminal/key":
                 assert response.status_code == 403 and body["detail"] == "Terminal keys require live tmux"
             elif template in {
+                "/api/terminal/sessions/{session_name:nodehq_session}/stop",
+                "/api/alerts/test",
+                "/api/alerts/{id}/ack",
+                "/api/settings/devices",
                 "/api/clipboard/{clip_id}",
                 "/api/clipboard/{clip_id}/pin",
                 "/api/clipboard/{clip_id}/unpin",

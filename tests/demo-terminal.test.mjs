@@ -58,6 +58,7 @@ function terminalFixture(initialState) {
     serverDemo: false,
     readOnly: false,
     ws: null,
+    requestedSession: {name: "host"},
     activeSession: "host",
     liveTmux: false,
     ...initialState,
@@ -66,7 +67,8 @@ function terminalFixture(initialState) {
   const context = {
     state,
     qs: (id) => element(id),
-    WebSocket: FakeWebSocket,
+    jobControls: {nextRevision: () => 1},
+    URLSearchParams, WebSocket: FakeWebSocket,
     window: { location: { protocol: "https:", host: "nodehq.example" } },
     setTimeout,
     clearTimeout,

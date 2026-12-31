@@ -37,10 +37,10 @@ def server(token):
             thread.join(timeout=2)
 
 
-def request(server, method="GET", token="", path="/metrics"):
+def request(server, method="GET", token="", path="/metrics", extensions=None):
     conn = http.client.HTTPConnection(*server, timeout=3)
     try:
-        conn.request(method, path, headers={"Authorization": f"Bearer {token}"} if token else {})
+        conn.request(method, path, headers={"Authorization": f"Bearer {token}", **(extensions or {})} if token else {})
         response = conn.getresponse()
         return response.status, response.headers, response.read()
     finally:
@@ -64,6 +64,18 @@ def test_auth_path_and_no_logging(server, token, monkeypatch, capsys):
 def test_get_only(server, token, method):
     status, headers, body = request(server, method, token)
     assert status == 405 and headers["Allow"] == "GET" and not body
+
+
+def test_helper_negotiates_extensions(server, token, monkeypatch):
+    keys = {"cpu_pct", "gpu_pct", "ram", "disk", "version", "timestamp", "reasons"}
+    collect_updates = Mock(return_value={})
+    monkeypatch.setattr(metrics, "collect_updates", collect_updates)
+    assert json.loads(request(server, token=token)[2]).keys() == keys
+    collect_updates.assert_not_called()
+    headers = {"X-NodeHQ-" + key: "1" for key in ("Updates", "Hardware", "Network")}
+    extended = json.loads(request(server, token=token, extensions=headers)[2])
+    assert extended.keys() >= keys | {"updates", "net_rx_bps", "smart_status"}
+    collect_updates.assert_called_once()
 
 
 def test_no_process_or_shell_even_on_real_read(server, token, monkeypatch):
@@ -122,7 +134,9 @@ def test_opt_in_warning_and_bad_port(capsys):
 
 
 @pytest.mark.parametrize("prefix", [[], ["serve"], ["pair"]])
-def test_examples_and_errors(prefix, capsys, token):
+def test_examples_and_errors(prefix, capsys):
+    # A random positional value can start with -h and request help.
+    token = "synthetic-private-argument"
     with pytest.raises(SystemExit) as result:
         cli.main([*prefix, "--help"])
     assert result.value.code == 0 and "Examples" in capsys.readouterr().out
@@ -130,6 +144,15 @@ def test_examples_and_errors(prefix, capsys, token):
         cli.main([*prefix, "--unknown", token])
     error = capsys.readouterr().err
     assert "Example" in error and token not in error
+
+
+def test_unknown_argument_with_help_prefix_is_redacted(capsys):
+    value = "-h" + "x" * 41
+    with pytest.raises(SystemExit) as result:
+        cli.main(["serve", f"--unknown={value}"])
+    output = capsys.readouterr()
+    assert result.value.code == 2 and "Example" in output.err
+    assert value not in output.err + output.out
 
 
 def test_pair_private_idempotent_and_env_override(tmp_path, capsys, monkeypatch, token):
@@ -296,8 +319,11 @@ def test_windows_multi_group_cpu_unavailable(monkeypatch):
 def test_linux_docker_permissions_documented():
     readme = Path("README.md").read_text()
     assert "--uid 10001" in Path("Dockerfile").read_text()
-    assert "devices.local.json:/app/devices.local.json:ro" in Path("docker-compose.yml").read_text()
-    assert "setfacl -m u:10001:r-- devices.local.json" in readme
+    assert "nodehq-config:/app/config" in Path("docker-compose.yml").read_text()
+    docker = next(line for line in readme.splitlines() if line.startswith("- **Linux Docker**"))
+    assert "nodehq-config" in docker and "test -w /app/config" in docker
+    assert "test -r /app/config/devices.local.json" in docker
+    assert "/app/devices.local.json" not in readme and "setfacl" not in docker
     assert "chmod 600 devices.local.json" in readme
 
 
@@ -316,32 +342,22 @@ def test_remote_bind_requires_kernel_tunnel(monkeypatch, token, fields):
     bind.assert_not_called()
 
 
-def test_windows_protected_pipe_status(monkeypatch):
-    import io
-
-    class Pipe(io.BytesIO):
-        def write(self, data):
-            sent.append(bytes(data))
-            return len(data)
-
-    monkeypatch.setattr(cli, "DAEMON_SOCKET", "absent.sock")
-    sent = []
+def test_windows_protected_pipe_status(monkeypatch, windows_pipe):
     body = json.dumps({"BackendState": "Running", "TUN": True, "Self": {
         "ID": "self", "InNetworkMap": True, "TailscaleIPs": ["100.64.10.12"]}}).encode()
-    pipe = Pipe(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
-    connect = Mock(return_value=pipe)
+    windows_pipe.response = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body
     monkeypatch.setattr(cli.sys, "platform", "win32")
-    monkeypatch.setattr("builtins.open", connect)
     cli._check_bind("100.64.10.12")
-    connect.assert_called_once_with(r"\\.\pipe\ProtectedPrefix\Administrators\Tailscale\tailscaled", "r+b", buffering=0)
-    assert pipe.closed and len(sent) == 1
-    assert sent[0].startswith(b"GET /localapi/v0/status?peers=false HTTP/1.1\r\n")
-    assert b"Authorization" not in sent[0]
+    assert windows_pipe.CreateFile.call_args.args[0] == r"\\.\pipe\ProtectedPrefix\Administrators\Tailscale\tailscaled"
+    windows_pipe.CloseHandle.assert_called_once_with(42)
+    sent = windows_pipe.WriteFile.call_args.args[1]
+    assert sent.startswith(b"GET /localapi/v0/status?peers=false HTTP/1.1\r\n")
+    assert b"Authorization" not in sent
     for response in (b"HTTP/1.0 403 Forbidden\r\n\r\n" + body, b"invalid"):
-        connect.return_value = Pipe(response)
+        windows_pipe.response = response
         with pytest.raises(ValueError):
             cli._check_bind("100.64.10.12")
-    connect.side_effect = PermissionError
+    windows_pipe.CreateFile.side_effect = PermissionError
     with pytest.raises(ValueError):
         cli._check_bind("100.64.10.12")
 
@@ -617,3 +633,17 @@ def test_token_rejects_truncated_prefix(tmp_path, monkeypatch):
     path.write_bytes(maximum + b"\n\nextra")
     with pytest.raises(ValueError):
         cli.load_token()
+
+
+def test_stalled_network_does_not_starve_hardware(monkeypatch):
+    release = threading.Event()
+    monkeypatch.setattr(metrics, "_network_worker", metrics._Worker())
+    monkeypatch.setattr(metrics, "_network", lambda: release.wait(3))
+    monkeypatch.setattr(metrics, "_details", lambda: {"gpu": lambda: {"gpu_pct": 42.0}})
+    providers = metrics.Providers(lambda: 20, lambda: (1, 2), lambda: None, lambda: (1, 3))
+    try:
+        result = metrics.collect(providers, hardware=True)
+        assert result["gpu_pct"] == 42 and result["cpu_pct"] == 20
+        assert result["net_rx_bps"] is None
+    finally:
+        release.set()

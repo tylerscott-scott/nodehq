@@ -1,0 +1,131 @@
+/* Keep device actions reachable on short screens and at larger text sizes. */
+#cmd-sheet.device-scoped {
+  max-height: 86vh;
+  max-height: 86dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+}
+.device-scoped > :not(.cmd-list) { flex: none; }
+.device-scoped .cmd-list { min-height: 7rem; }
+.device-scoped .cmd-item { flex-shrink: 0; }
+
+@media (max-width: 640px) and (max-height: 700px) {
+  .device-scoped #updates-panel { max-height: 30dvh; overflow-y: auto; }
+}
+
+/* Keep both headings in view while the readings and actions scroll separately. */
+@media (min-width: 641px) and (max-height: 620px) {
+  #cmd-sheet.device-scoped {
+    display: grid;
+    max-width: 52rem;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-rows: auto minmax(0, 1fr);
+    overflow: hidden;
+  }
+  .device-scoped .cmd-device-head { max-height: 38dvh; padding-block: 8px; }
+  .device-scoped .cmd-device-head .device-key-warning { margin-top: 4px; padding-block: 3px; }
+  .device-scoped #updates-body dl > div { padding-block: 0.375rem; }
+  .device-scoped .cmd-header { grid-area: 1 / 2; min-width: 0; }
+  .device-scoped .cmd-footer { display: none; }
+  .device-scoped #updates-panel { grid-area: 2 / 1; overflow-y: auto; }
+  .device-scoped .cmd-list { grid-area: 2 / 2; min-height: 0; }
+}
+
+#updates-panel {
+  padding: 0.875rem 1rem 0.375rem;
+  color: #07162e;
+  background: linear-gradient(115deg, rgb(255 255 255 / 98%), rgb(241 248 255 / 97%));
+  box-shadow: inset 0 1px white, inset 0 -1px rgb(15 40 75 / 12%);
+  font-size: 0.9375rem;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+}
+#updates-panel:focus-visible { outline-offset: -4px; }
+#updates-title {
+  margin: 0 0 0.25rem;
+  font-size: 1.0625rem;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+}
+#updates-body { color: #39506b; padding-block: 0.5rem; }
+#updates-body:has(dl) { padding: 0; }
+#updates-body dl, #updates-body dd { margin: 0; }
+#updates-body dl > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.25rem 0.75rem;
+  padding-block: 0.5rem;
+}
+#updates-body dl > div + div { border-top: 1px solid rgb(15 40 75 / 12%); }
+#updates-body dd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: 0.25rem 0.5rem;
+  margin-inline-start: auto;
+  color: #07162e;
+  font-weight: 600;
+  text-align: end;
+}
+#updates-body small {
+  flex-basis: 100%;
+  font-size: 0.875rem;
+  font-weight: 400;
+  color: #39506b;
+}
+.update-pill, .update-count {
+  display: inline-block;
+  background: #e0efff;
+  color: #004a9f;
+  padding: 0.125rem 0.5rem;
+  border-radius: var(--radius-pill);
+  font-size: 0.875rem;
+  line-height: 1.4;
+  font-weight: 600;
+  letter-spacing: normal;
+}
+.hw-name:has(.update-count) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.5rem;
+  overflow-wrap: anywhere;
+}
+.update-count { background: #005abb; color: white; }
+
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  #cmd-sheet.device-scoped {
+    background: var(--sheet-bg);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  #updates-panel, #updates-body, #updates-body small, #updates-body dd {
+    background: white;
+    color: #07162e;
+    box-shadow: none;
+  }
+  #updates-body dl > div + div { border-color: #39506b; }
+  .update-pill { background: white; border: 1px solid currentColor; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  #updates-body dl { animation: updates-appear 160ms ease-out; }
+  @keyframes updates-appear { from { opacity: 0.6; } }
+}
+
+:is(.theme-slate, .theme-dusk) #updates-panel {
+  color: var(--text);
+  background: var(--inset);
+  box-shadow: inset 0 1px var(--divider), inset 0 -1px var(--divider);
+}
+:is(.theme-slate, .theme-dusk) #updates-body,
+:is(.theme-slate, .theme-dusk) #updates-body :is(small, dd) {
+  color: var(--secondary);
+  background: transparent;
+  border-color: var(--divider);
+}
+:is(.theme-slate, .theme-dusk) #updates-body dd { color: var(--text); }
+:is(.theme-slate, .theme-dusk) #updates-body dl > div + div { border-color: var(--divider); }
+:is(.theme-slate, .theme-dusk) .update-pill { color: var(--accent); background: var(--raised); }

@@ -28,6 +28,7 @@ def symbols():
     script = r"""
     import assert from "node:assert/strict";
     import { encode, encodeMasked, toSvg, QrTooLongError } from "./nodehq/static/qr.js";
+    Object.hasOwn = undefined;
     const limits = {M: [14,26,42,62,84,106,122,152,180,213], L: [17,32,53,78,106,134,154,192,230,271]};
     for (const [ecc, capacities] of Object.entries(limits)) {
       capacities.forEach((n, i) => {
