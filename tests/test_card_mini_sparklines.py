@@ -266,6 +266,7 @@ def test_demo_does_not_reuse_live_ring_even_for_matching_id():
     assert devices[0]["sparklines"] == live
 
 
+@pytest.mark.usefixtures("inventory_deadlines")
 def test_fleet_batches_host_and_helper_without_repolling(client, monkeypatch, tmp_path):
     path = tmp_path / "devices.local.json"
     token = secrets.token_urlsafe(32)
@@ -309,6 +310,7 @@ def test_fleet_batches_host_and_helper_without_repolling(client, monkeypatch, tm
     peer.assert_awaited_once()
 
 
+@pytest.mark.usefixtures("inventory_deadlines")
 def test_future_helper_timestamp_is_server_normalized_and_recovers_after_clock_fix(client, monkeypatch, tmp_path):
     path = tmp_path / "devices.local.json"
     token = secrets.token_urlsafe(32)
@@ -352,6 +354,7 @@ def test_future_helper_timestamp_is_server_normalized_and_recovers_after_clock_f
     assert fleet_fixed["sparklines"]["cpu_percent"] == [15, 42]
 
 
+@pytest.mark.usefixtures("inventory_deadlines")
 def test_pairing_replacement_rotates_series_and_clears_sparklines(client, monkeypatch, tmp_path):
     path = tmp_path / "devices.local.json"
     token_a = secrets.token_urlsafe(32)
@@ -388,6 +391,7 @@ def test_pairing_replacement_rotates_series_and_clears_sparklines(client, monkey
     assert after_poll["sparklines"]["cpu_percent"] == [77]
 
 
+@pytest.mark.usefixtures("inventory_deadlines")
 def test_invalid_host_identity_and_suspension_omit_sparklines(client, monkeypatch, tmp_path):
     monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(tmp_path / "absent.json"))
     status = {"Self": {"ID": "local", "HostName": "sample"}}

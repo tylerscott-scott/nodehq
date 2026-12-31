@@ -60,6 +60,7 @@ def test_apply_restores_pair_generations_after_suspension():
     assert stats._pair_generations == restored
 
 
+@pytest.mark.usefixtures("inventory_deadlines")
 def test_real_token_poll_and_unpaired_card(client, paired, monkeypatch, caplog):
     # Transport must ignore proxy environment settings.
     monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
@@ -109,6 +110,7 @@ def test_real_token_poll_and_unpaired_card(client, paired, monkeypatch, caplog):
     "http://127.0.0.1:65536", "http://127.0.0.1/elsewhere", "http://127.0.0.1/?x=1",
     "http://127.0.0.1/#foo", "https://127.0.0.1", "file:///etc", "http://127.0.0.1\n",
 ])
+@pytest.mark.usefixtures("inventory_deadlines")
 def test_invalid_pair_never_contacts_network(client, paired, monkeypatch, url):
     send = AsyncMock()
     monkeypatch.setattr(asyncio, "open_connection", send)
@@ -147,6 +149,7 @@ def test_demo_never_polls(monkeypatch, settings, paired, mode):
     "compression", "invalid-json", "leaked-field", "out-of-range", "bad-type", "bad-total", "nan",
     "reason", "version", "missing",
 ])
+@pytest.mark.usefixtures("inventory_deadlines")
 def test_preserve_previous_and_recover(client, paired, monkeypatch, failure):
     token = paired()
     calls = []
@@ -200,13 +203,13 @@ def test_preserve_previous_and_recover(client, paired, monkeypatch, failure):
         return reply(json.dumps(data).encode(), headers)
 
     network(monkeypatch, send)
-    # Exercise the production deadline setting without depending on runner speed.
-    deadlines = ControlledDeadlines()
-    monkeypatch.setattr(remote, "asyncio", deadlines)
     # Expire the poll throttle without changing asyncio's monotonic clock.
     clock = type("Clock", (), {"monotonic": lambda: 3 * len(calls), "time": time.time})
     monkeypatch.setattr(remote, "time", clock)
     assert client.get("/api/fleet").status_code == 200 and not calls
+    # Switch from the inventory timer to the request timer only after discovery.
+    deadlines = ControlledDeadlines()
+    monkeypatch.setattr(remote, "asyncio", deadlines)
     previous = client.get("/api/fleet/helpers").json()["peer"]
     assert previous["state"] == "live"
     assert 0 < previous.pop("fresh_ms") <= 30000
@@ -222,6 +225,7 @@ def test_preserve_previous_and_recover(client, paired, monkeypatch, failure):
     assert deadlines.expired == (1 if failure == "timeout" else 0)
 
 
+@pytest.mark.usefixtures("inventory_deadlines")
 def test_recovery_survives_delayed_connected_authorization(client, paired, monkeypatch):
     original_poll = remote.HelperStats.poll
     original_verify = remote.HelperStats._verify
@@ -340,6 +344,7 @@ async def test_only_current_device_addresses_receive_auth(monkeypatch, device_id
         assert requests == [host.strip("[]")]
 
 
+@pytest.mark.usefixtures("inventory_deadlines")
 def test_lan_placeholder_never_contacts_unlisted_ip(client, paired, monkeypatch, tmp_path):
     import nodehq.services.tailscale as tailscale
 
@@ -395,6 +400,7 @@ async def test_queued_helper_gets_full_timeout(monkeypatch, queued):
     assert all(samples[key]["state"] == "offline" for key in keys[:16])
 
 
+@pytest.mark.usefixtures("inventory_deadlines")
 def test_reflected_auth_never_logged(client, paired, caplog):
     import logging
     from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -508,6 +514,7 @@ async def test_discovery_superseded_during_config_read(monkeypatch):
     assert devices[0]["helper"]["series"] == previous["series"]
 
 
+@pytest.mark.usefixtures("inventory_deadlines")
 def test_initial_outage_signals_only_configured_helpers(client, monkeypatch, tmp_path):
     path = tmp_path / "devices.local.json"
     monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(path))
@@ -530,6 +537,7 @@ def test_initial_outage_signals_only_configured_helpers(client, monkeypatch, tmp
     assert "helper" in local["devices"][0] and not local.get("discovery_pending")
 
 
+@pytest.mark.usefixtures("inventory_deadlines")
 def test_poll_recovers_discovery_after_other_browser_closes(client, monkeypatch, tmp_path):
     path = tmp_path / "devices.local.json"
     monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(path))
@@ -1487,6 +1495,7 @@ async def test_current_sample_resets_series_after_clock_rollback(monkeypatch):
     assert (await poll(1002, 999))["timestamp"] == 1001
 
 
+@pytest.mark.usefixtures("inventory_deadlines")
 def test_fleet_flags_inconclusive_config_until_confirmed(client, paired, monkeypatch, tmp_path):
     paired()
     network(monkeypatch)
@@ -1786,6 +1795,7 @@ async def test_cancelled_config_calls_keep_slots_until_threads_finish() -> None:
         await stats.close()
 
 
+@pytest.mark.usefixtures("inventory_deadlines")
 def test_updates_reject_inconclusive_inventory(client, paired, monkeypatch, tmp_path):
     paired()
     network(monkeypatch)

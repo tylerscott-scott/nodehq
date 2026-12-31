@@ -148,6 +148,7 @@ def test_invalid_host_identity_clears_association(replacement):
 
 
 @pytest.mark.parametrize("replacement", [{}, {"Self": {"ID": "bad..id"}}, {"Self": {"HostName": "old"}}])
+@pytest.mark.usefixtures("inventory_deadlines")
 def test_fleet_identity_loss_detaches_live_host(client, monkeypatch, tmp_path, replacement):
     monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(tmp_path / "absent.json"))
     status = {"Self": {"ID": "old", "HostName": "old"}}
@@ -163,6 +164,7 @@ def test_fleet_identity_loss_detaches_live_host(client, monkeypatch, tmp_path, r
     assert client.get("/api/fleet/old/history").json()["points"] == []
 
 
+@pytest.mark.usefixtures("inventory_deadlines")
 def test_paired_hostname_cannot_substitute_for_missing_host_id(client, tmp_path, monkeypatch):
     path = tmp_path / "devices.local.json"
     pair = {"url": "http://127.0.0.1", "token": secrets.token_urlsafe(32)}
@@ -223,6 +225,7 @@ def counters(**kwargs):
             "ram": {"used": 2, "total": 8}, "disk": {"used": 2, "total": 3}}
 
 
+@pytest.mark.usefixtures("inventory_deadlines")
 def test_provisional_host_is_private_until_identified(client, monkeypatch, tmp_path):
     monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(tmp_path / "absent.json"))
     monkeypatch.setattr(telemetry.metrics, "collect", counters)
@@ -415,6 +418,7 @@ def test_config_outage_and_removal_have_distinct_responses(client, tmp_path, mon
     request.assert_awaited_once()
 
 
+@pytest.mark.usefixtures("inventory_deadlines")
 def test_live_host_sources_share_fleet_id_and_discard_metadata(client, monkeypatch, tmp_path):
     monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(tmp_path / "absent.json"))
     monkeypatch.setattr("nodehq.services.fleet.read_status", lambda: {
