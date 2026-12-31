@@ -240,7 +240,7 @@ def test_provisional_host_is_private_until_identified(client, monkeypatch, tmp_p
 @pytest.mark.parametrize("recovery", [
     "same", "different", "case", "rotated", "removed", "hostname", "removed_during", "rotated_during",
 ])
-def test_fleet_outage_hides_and_reconciles_history(client, tmp_path, monkeypatch, recovery):
+def test_fleet_outage_hides_and_reconciles_history(client, tmp_path, monkeypatch, recovery, inventory_deadlines):
     path = tmp_path / "devices.local.json"
     monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(path))
     pair = {"url": "http://127.0.0.1", "token": secrets.token_urlsafe(32)}
@@ -322,7 +322,7 @@ def test_fleet_outage_hides_and_reconciles_history(client, tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize("replacement", [None, {"HostName": "peer"}, {"ID": "Peer"}])
-def test_identity_loss_while_config_unreadable(client, tmp_path, monkeypatch, replacement):
+def test_identity_loss_while_config_unreadable(client, tmp_path, monkeypatch, replacement, inventory_deadlines):
     path = tmp_path / "devices.local.json"
     monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(path))
     config = json.dumps({"helpers": {"peer": {
@@ -351,7 +351,7 @@ def test_identity_loss_while_config_unreadable(client, tmp_path, monkeypatch, re
 
 
 @pytest.mark.parametrize("host_only", [False, True])
-def test_live_polls_retry_suspended_discovery(client, tmp_path, monkeypatch, host_only):
+def test_live_polls_retry_suspended_discovery(client, tmp_path, monkeypatch, host_only, inventory_deadlines):
     path = tmp_path / "devices.local.json"
     monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(path))
     path.write_text("{}" if host_only else json.dumps({"helpers": {"box": {
@@ -391,7 +391,7 @@ def test_live_polls_retry_suspended_discovery(client, tmp_path, monkeypatch, hos
     assert lookups == [0, 1, 6, 11]
 
 
-def test_config_outage_and_removal_have_distinct_responses(client, tmp_path, monkeypatch):
+def test_config_outage_and_removal_have_distinct_responses(client, tmp_path, monkeypatch, inventory_deadlines):
     path = tmp_path / "devices.local.json"
     monkeypatch.setenv("NODEHQ_DEVICES_FILE", str(path))
     config = json.dumps({"helpers": {"box": {
@@ -456,7 +456,7 @@ def test_unavailable_and_malformed_counters_do_not_fabricate_usage(client, monke
     assert client.get("/api/fleet/host/history").json()["points"] == []
 
 
-def test_helper_poll_records_once_and_removal_forgets_history(client, tmp_path, monkeypatch):
+def test_helper_poll_records_once_and_removal_forgets_history(client, tmp_path, monkeypatch, inventory_deadlines):
     token = secrets.token_urlsafe(32)
     path = tmp_path / "devices.local.json"
     path.write_text(json.dumps({"helpers": {"peer": {"url": "http://127.0.0.1:8841", "token": token}}}))
@@ -468,9 +468,15 @@ def test_helper_poll_records_once_and_removal_forgets_history(client, tmp_path, 
     sample = counters()
     read = AsyncMock(return_value=sample)
     monkeypatch.setattr(remote_helper.HelperStats, "_request", read)
-    assert client.get("/api/fleet").is_success
-    assert client.get("/api/fleet/helpers").json()["peer"]["state"] == "live"
-    assert client.get("/api/fleet").is_success
+
+    def confirmed_fleet():
+        response = client.get("/api/fleet")
+        assert response.is_success and not response.json().get("helpers_unavailable")
+
+    confirmed_fleet()
+    poll = client.get("/api/fleet/helpers")
+    assert poll.status_code == 200 and poll.json()["peer"]["state"] == "live"
+    confirmed_fleet()
     response = client.get("/api/fleet/peer/history?window=15m")
     assert token not in response.text and "127.0.0.1" not in response.text
     assert response.json()["points"] == [{
@@ -479,7 +485,7 @@ def test_helper_poll_records_once_and_removal_forgets_history(client, tmp_path, 
     }]
     read.assert_awaited_once()
     path.write_text("{}")
-    assert client.get("/api/fleet").is_success
+    confirmed_fleet()
     assert client.get("/api/fleet/peer/history").json()["points"] == []
 
 

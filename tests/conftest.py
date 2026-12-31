@@ -12,9 +12,11 @@ from fastapi.testclient import TestClient
 os.environ["NODEHQ_TESTING"] = "1"
 os.environ["NODEHQ_DB_PATH"] = ":memory:"
 
+from helper_network import ControlledDeadlines
 from nodehq.config import Settings
 from nodehq.devices import _read_devices
 from nodehq.main import create_app
+from nodehq.services import remote_helper as remote
 from nodehq.services.map_overlays import reset_local_network_cache
 
 
@@ -44,6 +46,17 @@ def isolate_host_adapters(monkeypatch, tmp_path):
     yield
     _read_devices.cache_clear()
     reset_local_network_cache()
+
+
+@pytest.fixture
+def inventory_deadlines(monkeypatch):
+    # History and discovery scenarios require confirmed inventory on specific requests.
+    # Control only the display timer. Keep the real file, worker, generation
+    # checks and independently bounded authorization and connection paths.
+    deadlines = ControlledDeadlines(remote.HelperStats.attach)
+    monkeypatch.setattr(remote, "asyncio", deadlines)
+    yield deadlines
+    assert deadlines.requests and all(not timer.expired() for timer in deadlines.requests)
 
 
 @pytest.fixture

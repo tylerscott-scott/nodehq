@@ -7,7 +7,6 @@ from dataclasses import replace
 import json
 import os
 import secrets
-import sys
 from threading import Event, Thread
 import time
 from unittest.mock import ANY, AsyncMock, Mock
@@ -16,7 +15,7 @@ from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient
 import pytest
 
-from helper_network import authorized, network, reply, sample
+from helper_network import ControlledDeadlines, authorized, network, reply, sample
 from nodehq.helper.__main__ import MetricsServer
 from nodehq.main import create_app
 from nodehq.services import remote_helper as remote
@@ -143,41 +142,6 @@ def test_demo_never_polls(monkeypatch, settings, paired, mode):
         send.assert_not_called()
 
 
-class _ControlledDeadlines:
-    """Drive one operation's deadlines while keeping real authorization and poll timeouts."""
-
-    def __init__(self, operation=remote.HelperStats._request):
-        self.operation = operation
-        self.requests = []
-        self.expired = 0
-
-    def __getattr__(self, name):
-        return getattr(asyncio, name)
-
-    def timeout(self, delay):
-        caller = sys._getframe(1)
-        if caller.f_code is self.operation.__code__:
-            if self.operation is remote.HelperStats.attach:
-                assert delay == remote.ATTACH_TIMEOUT == 0.25
-            else:
-                assert delay == remote.TIMEOUT and delay > 0
-            # After forced cancellation, queued and recovery requests use the real budget.
-            deadline = asyncio.timeout(delay if self.expired else None)
-            self.requests.append(deadline)
-            return deadline
-        return asyncio.timeout(delay)
-
-    def expire(self):
-        self.expire_batch(self.requests[-1:])
-
-    def expire_batch(self, deadlines):
-        assert deadlines
-        now = asyncio.get_running_loop().time()
-        for deadline in deadlines:
-            deadline.reschedule(now)
-            self.expired += 1
-
-
 @pytest.mark.parametrize("failure", [
     "stale", "future", "unauthorized", "timeout", "offline", "redirect", "media", "size", "length",
     "compression", "invalid-json", "leaked-field", "out-of-range", "bad-type", "bad-total", "nan",
@@ -237,7 +201,7 @@ def test_preserve_previous_and_recover(client, paired, monkeypatch, failure):
 
     network(monkeypatch, send)
     # Exercise the production deadline setting without depending on runner speed.
-    deadlines = _ControlledDeadlines()
+    deadlines = ControlledDeadlines()
     monkeypatch.setattr(remote, "asyncio", deadlines)
     # Expire the poll throttle without changing asyncio's monotonic clock.
     clock = type("Clock", (), {"monotonic": lambda: 3 * len(calls), "time": time.time})
@@ -400,7 +364,7 @@ async def test_queued_helper_gets_full_timeout(monkeypatch, queued):
     config = _config(monkeypatch, keys)
     stats = remote.HelperStats()
     await stats.attach([{"id": key, "hostname": key} for key in keys])
-    deadlines = _ControlledDeadlines()
+    deadlines = ControlledDeadlines()
     monkeypatch.setattr(remote, "asyncio", deadlines)
     peak = active = 0
 
@@ -622,17 +586,6 @@ async def test_late_poll_discovery_cannot_restore_removed_peer(monkeypatch):
     assert await polling == {} and not writes
 
 
-@pytest.fixture
-def inventory_deadlines(monkeypatch):
-    # These two scenarios require confirmed inventory on specific requests.
-    # Control only the display timer. Keep the real file, worker, generation
-    # checks and independently bounded authorization and connection paths.
-    deadlines = _ControlledDeadlines(remote.HelperStats.attach)
-    monkeypatch.setattr(remote, "asyncio", deadlines)
-    yield deadlines
-    assert deadlines.requests and all(not timer.expired() for timer in deadlines.requests)
-
-
 @pytest.mark.anyio
 @pytest.mark.parametrize("available", [True, False])
 async def test_display_timeout_recovers_on_same_inventory(settings, tmp_path, monkeypatch, available):
@@ -669,13 +622,22 @@ async def test_display_timeout_recovers_on_same_inventory(settings, tmp_path, mo
         await asyncio.wait_for(asyncio.shield(reads[0]), 2)
         # Reusing the finished read starts a separate generation check. Its
         # worker can also outlast the display budget, even with a warm cache.
-        recovery = _ControlledDeadlines(remote.HelperStats.attach)
+        recovery = ControlledDeadlines(remote.HelperStats.attach)
         monkeypatch.setattr(remote, "asyncio", recovery)
         ready = (await api.get("/api/fleet")).json()
         assert len(recovery.requests) == 1 and not recovery.requests[0].expired()
         assert not ready.get("helpers_pending") and not ready.get("discovery_pending")
         assert next(d for d in ready["devices"] if d["id"] == device)["helper"]["state"] == "pending"
         assert len(reads) == 1
+        if available:
+            # A recovered peer must be ready to poll and record exactly one sample.
+            request = AsyncMock(return_value=sample())
+            monkeypatch.setattr(remote.HelperStats, "_request", request)
+            result = await api.get("/api/fleet/helpers")
+            assert result.status_code == 200 and result.json()[device]["state"] == "live"
+            history = await api.get(f"/api/fleet/{device}/history?window=15m")
+            assert history.status_code == 200 and len(history.json()["points"]) == 1
+            request.assert_awaited_once()
 
 
 @pytest.mark.parametrize("available", [True, False])
@@ -1303,7 +1265,7 @@ async def test_attachment_retains_slow_metadata_validation(monkeypatch):
             with monkeypatch.context() as stalled:
                 stalled.setattr(stats, "config_call", held)
                 for step in ("_reading", "_validation"):
-                    deadlines = _ControlledDeadlines(remote.HelperStats.attach)
+                    deadlines = ControlledDeadlines(remote.HelperStats.attach)
                     stalled.setattr(remote, "asyncio", deadlines)
                     resume.clear()
                     assert (await stats.attach(devices))["helpers_pending"]
@@ -1316,7 +1278,7 @@ async def test_attachment_retains_slow_metadata_validation(monkeypatch):
 
                 # Resume only after the retry starts waiting on the same validation.
                 # A completed validation would require a fresh inventory observation.
-                deadlines = _ControlledDeadlines(remote.HelperStats.attach)
+                deadlines = ControlledDeadlines(remote.HelperStats.attach)
                 stalled.setattr(remote, "asyncio", deadlines)
                 asyncio.get_running_loop().call_soon(resume.set)
                 result = await stats.attach(devices)

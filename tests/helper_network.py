@@ -2,9 +2,46 @@
 
 import asyncio
 import json
+import sys
 from unittest.mock import Mock
 
 from nodehq.helper.metrics import Providers, collect
+from nodehq.services import remote_helper as remote
+
+
+class ControlledDeadlines:
+    """Drive one operation's deadlines while keeping real authorization and poll timeouts."""
+
+    def __init__(self, operation=remote.HelperStats._request):
+        self.operation = operation
+        self.requests = []
+        self.expired = 0
+
+    def __getattr__(self, name):
+        return getattr(asyncio, name)
+
+    def timeout(self, delay):
+        caller = sys._getframe(1)
+        if caller.f_code is self.operation.__code__:
+            if self.operation is remote.HelperStats.attach:
+                assert delay == remote.ATTACH_TIMEOUT == 0.25
+            else:
+                assert delay == remote.TIMEOUT and delay > 0
+            # After forced cancellation, queued and recovery requests use the real budget.
+            deadline = asyncio.timeout(delay if self.expired else None)
+            self.requests.append(deadline)
+            return deadline
+        return asyncio.timeout(delay)
+
+    def expire(self):
+        self.expire_batch(self.requests[-1:])
+
+    def expire_batch(self, deadlines):
+        assert deadlines
+        now = asyncio.get_running_loop().time()
+        for deadline in deadlines:
+            deadline.reschedule(now)
+            self.expired += 1
 
 
 def sample():
