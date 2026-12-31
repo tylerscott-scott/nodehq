@@ -370,6 +370,7 @@ Reviewers must check whether the cited assertions would catch the reported failu
 | BUG-300 | 2026-12-31 | Opening the viewer dashboard issued forbidden requests for host telemetry. | New admin polls ran for all roles. Limit polls and controls to the routes each role can use. | #26 | `tests/e2e/viewer.mjs::verifyViewer`, `tests/test_allowlist_and_viewer_role.py::test_every_route_enforces_viewer_and_device_allowlist` |
 | BUG-301 | 2026-12-31 | Simulated pointer actions could appear as failures in live Activity. | Only the file audit handler filtered simulated events. Apply the same filter before projecting events into Activity. | #26 | `tests/test_demo_boundary.py::test_simulated_input_never_reaches_live_audit` |
 | BUG-302 | 2026-12-31 | Incomplete proxy requests could pass the device check when Docker loopback was listed. | Invalid forwarding fell back to the probe address. Require unambiguous HTTPS forwarding for loopback requests with proxy or identity headers. | #26 | `tests/test_allowlist_and_viewer_role.py::test_docker_probe_does_not_admit_incomplete_forwarding`, `tests/test_allowlist_and_viewer_role.py::test_documented_docker_probe_and_serve_allowlist` |
+| BUG-303 | 2026-12-31 | The active Demo toggle stayed translucent with increased contrast or reduced transparency. | The pressed state overrode the opaque surface rule. Include pressed pills across all three themes. | #26 | `tests/e2e/verify.mjs::verifyOpaqueDemoControls` |
 
 ## Open bugs
 
