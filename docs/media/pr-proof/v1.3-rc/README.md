@@ -19,3 +19,13 @@ See the [tablet map](constellation-768x1024.png) and [landscape file browser](fi
 | Compact | [1440 × 900](compact-1440x900.png) | [390 × 844](compact-390x844.png) |
 | Live | [1440 × 900](live-1440x900.png) | [390 × 844](live-390x844.png) |
 | History | [1440 × 900](history-1440x900.png) | [390 × 844](history-390x844.png) |
+
+## Live mode
+
+These screenshots show the authenticated dashboard on a separate loopback server. Playwright captured the running app at twice the viewport resolution. The phone views use Chromium touch emulation. The fleet, telemetry and service readings are fixtures. No household devices appear here.
+
+| View | What to check |
+| --- | --- |
+| [Connections at 1440 × 900](live-fleet-1440x900.png) | Find Alienware PC, open the device menu or switch to Live for history. |
+| [Map at 390 × 844](live-map-390x844.png) | Check the six device names above the bottom navigation. Switch between Host, IP, Wi-Fi, Latency and MAC. |
+| [Device Settings at 844 × 390](live-settings-844x390.png) | Scroll the device list while keeping the save and cancel controls in reach. |

@@ -10,9 +10,11 @@ A self-hosted Tailscale fleet dashboard, Local AI telemetry monitor, and Add-to-
 
 In **Connections**, green means online, gray means offline or not joined, and amber marks idle or stalled activity. Blue highlights controls, charts and update counts. Open **Live** to inspect hardware and history, **Map** to see routes and addresses, or the bell to review activity. External alert delivery is off by default.
 
-## Quick Start (30 seconds)
+The [changelog](CHANGELOG.md) lists the upgrade steps. The tour uses the read-only demo. [See the live dashboard](docs/media/pr-proof/v1.3-rc/README.md#live-mode) with a sample fleet, including **Alienware PC**.
 
-Try it instantly with [uvx](https://docs.astral.sh/uv/), no clone required:
+## Quick Start
+
+Install with [uvx](https://docs.astral.sh/uv/), no clone required:
 
 ```sh
 uvx --from git+https://github.com/tylerscott-scott/nodehq nodehq init
@@ -27,7 +29,7 @@ nodehq init
 nodehq
 ```
 
-Or install from a clone:
+Or install from a clone. These commands use the default branch. To try the 1.3 candidate before release, run `git switch release/v1.3-rc` after `cd nodehq`.
 
 ```sh
 git clone https://github.com/tylerscott-scott/nodehq
@@ -38,6 +40,8 @@ python -m pip install .
 nodehq init
 nodehq
 ```
+
+Choose an unused port in the wizard if another copy is running. Substitute that port in the URLs and Serve commands below.
 
 After `nodehq init` finds Tailscale, `nodehq` starts the live dashboard on loopback. Opening `http://127.0.0.1:8840/` on that computer shows setup instructions instead of the dashboard, because a direct loopback request has no Tailscale identity. Run the printed `tailscale serve` command, then open the HTTPS Serve address, including the NodeHQ port, for example `https://<machine>.<tailnet>.ts.net:8840/`. If Tailscale is offline, `nodehq init` configures the local demo preview and prints the loopback preview command.
 
@@ -81,7 +85,7 @@ Grok Build and other PaaS hosts can publish a public sample dashboard without Ta
 
 ## Docker
 
-**Upgrading from 1.2?** [Import your device list](#upgrading-docker-from-12) before running the new container. For a fresh install, use the commands below. The image runs as a non-root user and keeps NodeHQ on loopback inside the container; Compose publishes it only on the host's loopback address.
+**Upgrading from 1.2?** [Import your device list](#upgrading-docker-from-12) before running the new container. For a fresh install, use the commands below. The non-root app listens on loopback inside the container. A TCP forwarder listens on all container interfaces. Compose publishes that port only on host loopback. Keep untrusted containers off this network and avoid host networking.
 
 ```sh
 git clone https://github.com/tylerscott-scott/nodehq
@@ -220,7 +224,7 @@ Each device in `GET /api/fleet` includes `key_expiry` and `last_seen` as UTC ISO
 
 ### Devices, Settings Screen, and Wake-on-LAN
 
-Open the **Device Settings** sheet from the top bar (sliders icon) to edit friendly display names (`aliases`), hardware icons (`icons` from the shipped set in `nodehq/static/devices/`), and Primary / Secondary or custom group labels (`primary`, `groups`) directly in the browser without hand-editing `devices.local.json`. Saving via `PUT /api/settings/devices` requires authenticated live access, writes `devices.local.json` atomically with `0600` permissions, preserves untouched sections such as `lan_devices` and Wake-on-LAN allowlists, logs an audit entry, and updates `/api/fleet` immediately without restarting the server. In Demo mode, the Settings sheet opens as a read-only preview and `PUT /api/settings/devices` returns `403`.
+Open the **Device Settings** sheet from the top bar (sliders icon) to edit friendly display names (`aliases`), hardware icons (`icons` from the shipped set in `nodehq/static/devices/`), and Primary / Secondary or custom group labels (`primary`, `groups`) directly in the browser without hand-editing `devices.local.json`. To add an override for a device that has yet to join, enter its hostname, choose **Add Device**, then give it a name, icon or group to enable **Save Changes**. Saving via `PUT /api/settings/devices` requires authenticated live access, writes `devices.local.json` atomically with `0600` permissions, preserves untouched sections such as `lan_devices` and Wake-on-LAN allowlists, logs an audit entry, and updates `/api/fleet` immediately without restarting the server. In Demo mode, the Settings sheet opens as a read-only preview and `PUT /api/settings/devices` returns `403`.
 
 `NODEHQ_ALIASES` takes precedence over file aliases for matching hostnames and device IDs. These names are read-only in the sheet. Remove the environment entry and restart to use the file alias or rename the device in the browser.
 

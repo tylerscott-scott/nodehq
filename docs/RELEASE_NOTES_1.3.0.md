@@ -24,6 +24,12 @@
 - Interrupted discovery hides history until ownership can be confirmed. A replacement device starts a new series. Reusing a cached hardware sample no longer resets its age.
 - Stopping a session adds a fixed message to the timeline without including the session name. Access denial clears activity and pending notifications.
 
+## What to check after upgrading
+
+- Open Connections and compare the device names and groups with the old list. Check that **Alienware PC** appears in the demo. Live names come from your own settings.
+- In Live, open History for the host. A newly started instance needs time to collect readings. If a helper is still connecting, wait for the next confirmed inventory before changing the pairing.
+- Open Activity to check recent events. Configure alert destinations separately if you want messages sent outside the dashboard.
+
 ## Upgrading
 
 Install the new package using the [README](../README.md). Existing helpers keep reporting basic counters. Upgrade helpers to receive the optional hardware, network and update fields. Missing readings stay unavailable.

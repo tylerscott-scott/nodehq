@@ -9,3 +9,9 @@ See the [release notes](docs/RELEASE_NOTES_1.3.0.md) for the upgrade path and th
 PR #35 addresses the 19 findings from the independent release review. The regression guards cover dark themes, status colors, update and history outages, demo restrictions and older browsers. The mobile checks now exercise the release controls, session identities and map overlays. The timeout regressions cover delayed pipe cleanup and one or two queued helpers. The four P3 follow-ups cover landscape Device Options, helper pairing recovery, Windows diagnostic paths and the Docker 1.2 import. Docker upgrades need the temporary read-only bind or the stdin import before first startup. A fresh review and merge decision are pending.
 
 Run the full browser gate with `REQUIRE_E2E=1 ./scripts/test.sh`. Keep tmux on PATH to exercise the two disposable terminal servers. The ledger tracks the two known expected failures under BUG-091 and BUG-111. Native phone testing and live alert delivery remain outside this review.
+
+## December 31 release rehearsal
+
+A delayed inventory read reproduced the macOS Python 3.11 history failure. Confirmed inventory tests now control the display deadline. The real timeout case checks the first successful poll and history point after recovery. See BUG-286.
+
+The isolated browser walkthrough used a sample fleet and local service fixtures. The Docker rehearsal imported a read-only 1.2 file, retained a later edit across restarts and verified the volume after unmounting the old file. The container forwarder listens on all container interfaces, so keep the Compose host binding on loopback and isolate its network. Review the current CI results and Docker changes before a manual merge.
