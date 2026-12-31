@@ -6,7 +6,8 @@
   display: flex;
   width: fit-content;
   max-width: 100%;
-  overflow-x: auto;
+  flex-wrap: wrap;
+  justify-content: center;
   margin: 0 auto 8px;
   padding: 4px;
   border: 1px solid white;
@@ -28,6 +29,10 @@
   font-size: 14px;
   font-weight: 600;
   white-space: nowrap;
+}
+/* Leave room for all five choices even with a non-overlay scrollbar. */
+@media (max-width: 360px) {
+  .map-overlays span { min-width: 44px; padding-inline: 4px; }
 }
 .map-overlays input:checked + span {
   background: #0066d6;
@@ -54,6 +59,18 @@
 }
 .const-node:focus-visible .const-node-disc, .const-node-focus .const-node-disc { stroke: #0055b6; stroke-width: 4; }
 .constellation-svg.map-dense { max-height: none; }
+/* Measure the deck after the navigation and safe areas take their share.
+   Reserve room for the heading, controls and card padding. Keep long maps scrollable. */
+@media (min-width: 360px) and (max-width: 640px) and (min-height: 800px) {
+  .deck-body:has(#panel-constellation.active) { container-type: size; }
+  #panel-constellation { gap: 8px; }
+  #panel-constellation .stage-header { flex-wrap: nowrap; align-items: center; gap: 8px; }
+  #panel-constellation .hero-title { font-size: 21px; overflow-wrap: normal; }
+  #panel-constellation .hero-actions { min-width: 0; }
+  #wol-device-btn { white-space: normal; text-wrap: balance; overflow-wrap: anywhere; }
+  .map-overlays { margin-bottom: 4px; }
+  .constellation-svg.map-compact { max-height: max(440px, calc(100cqh - 124px)); }
+}
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
   #panel-constellation .constellation-card, .map-overlays {
     background: #f0f7ff;

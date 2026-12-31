@@ -1041,6 +1041,25 @@ body:not(.theme-glacier) :is(.term-input, #new-session-name)::placeholder { colo
   .cmd-footer { display: none; }
 }
 
+/* Keep the editor and its scrollable actions above an overlay keyboard. */
+[data-keyboard] :is(#cmd-modal, #settings-dialog, #clipboard-editor) {
+  top: calc(var(--visible-top) + env(safe-area-inset-top));
+  bottom: auto;
+  max-height: calc(var(--visible-height) - env(safe-area-inset-top));
+}
+[data-keyboard] #cmd-modal { height: var(--visible-height); padding-block: 0; }
+[data-keyboard] #cmd-modal #cmd-sheet { max-height: 100%; padding-bottom: 0; }
+/* A pinned footer can leave no room for the focused field in landscape. */
+[data-keyboard] #settings-dialog[open] { display: block; overflow-y: auto; }
+[data-keyboard] .settings-body { overflow: visible; }
+[data-keyboard] .stg-input { scroll-margin-block: 8px; }
+[data-keyboard] .settings-sub { display: none; }
+[data-keyboard] .settings-foot { padding-block: 8px; }
+[data-keyboard] .deck-body {
+  scroll-padding-block: var(--visible-top) calc(100dvh - var(--visible-height) - var(--visible-top));
+  padding-bottom: calc(100dvh - var(--visible-height));
+}
+
 /* Older iPad & touch performance: zero live backdrop-filter blur on coarse pointers */
 @media (hover: none) and (pointer: coarse) {
   .glass-card, .glass-pill, .cmd-backdrop {
@@ -1569,6 +1588,33 @@ body.theme-glacier .cmd-device-meta { color: #0F284B; }
 .mobile-bottom-nav { display: none; }
 .mob-only-btn { display: none; }
 .cmd-input { font-size: 16px; min-height: 44px; }
+/* A touch tablet can use the rail and still needs finger-sized controls. */
+@media (any-pointer: coarse), (max-width: 768px), (max-width: 960px) and (max-height: 500px) {
+  :is(button, a[href], select, textarea, input:not([type="checkbox"], .tx-file-input)),
+  .hw-row .hw-act {
+    min-height: 44px;
+    min-width: 44px;
+  }
+  .mini-circle-btn { width: 44px; height: 44px; }
+  .glass-input, input[type="text"], .glass-select, #clipboard-sheet .glass-select { font-size: 16px; }
+  /* Native WebKit menus ignore min-height and otherwise paint at 21px. */
+  select { height: 44px; }
+}
+@media (min-width: 769px) and (any-pointer: coarse) {
+  .deck-shell { height: 100dvh; min-height: 0; }
+  .topbar {
+    height: auto;
+    padding: env(safe-area-inset-top) max(22px, env(safe-area-inset-right)) 0 max(22px, env(safe-area-inset-left));
+  }
+  .deck-body {
+    position: relative;
+    overflow-y: auto;
+    padding: 8px max(24px, env(safe-area-inset-right)) max(32px, env(safe-area-inset-bottom)) max(24px, env(safe-area-inset-left));
+  }
+  .left-rail { width: 58px; }
+  .hw-footer { flex-wrap: wrap; }
+  .hw-spec { white-space: normal; overflow-wrap: anywhere; }
+}
 @media (max-width: 768px), (max-width: 960px) and (max-height: 500px) {
   /* Give the scrollable panel and the navigation their own viewport rows. */
   body { display: flex; flex-direction: column; height: 100vh; height: 100dvh; min-height: 0; }
@@ -1625,7 +1671,6 @@ body.theme-glacier .cmd-device-meta { color: #0F284B; }
   body .mobile-bottom-nav.glass-pill { background: var(--sheet-bg); }
 
   .mob-only-btn { display: inline-flex; align-items: center; justify-content: center; }
-  .glass-input, .term-input, input[type="text"] { font-size: 16px; }
   .constellation-svg { max-height: none; }
   .screen-img { max-width: 100%; }
   .term-bar { flex-wrap: wrap; gap: 4px 10px; }
@@ -1636,14 +1681,6 @@ body.theme-glacier .cmd-device-meta { color: #0F284B; }
   .mobile-bottom-nav {
     margin-inline: max(8px, env(safe-area-inset-left)) max(8px, env(safe-area-inset-right));
   }
-  :is(button, a[href], select, textarea, input:not([type="checkbox"], .tx-file-input)),
-  .hw-row .hw-act {
-    min-height: 44px;
-    min-width: 44px;
-  }
-  .hw-qr { width: 44px; height: 44px; border: 6px solid transparent; background-clip: padding-box; }
-  .hw-qr:hover { border-color: transparent; }
-  .mini-circle-btn { width: 44px; height: 44px; }
   .cmd-sheet, .tab-panel { overflow-wrap: anywhere; }
   .hw-spec, .job-chip strong { white-space: normal; }
   .hw-footer, .kpi-num-row, .mod-bar { flex-wrap: wrap; }
@@ -2142,7 +2179,7 @@ body.theme-glacier #clipboard-sheet {
   .qr-sheet:modal { animation: qr-enter 200ms ease-out; }
   @keyframes qr-enter { from { opacity: 0; transform: translateY(12px); } }
 }
-@media (max-width: 768px), (max-width: 960px) and (max-height: 500px) {
+@media (any-pointer: coarse), (max-width: 768px), (max-width: 960px) and (max-height: 500px) {
   .hw-qr { width: 44px; height: 44px; border: 6px solid transparent; background-clip: padding-box; }
   .hw-qr:hover { border-color: transparent; }
   .hw-card .hw-top-actions { gap: 0; }

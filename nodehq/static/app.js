@@ -240,7 +240,10 @@ function switchTab(tabName) {
   }
   state.activeTab = tabName;
   document.querySelectorAll("[data-tab]").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.tab === tabName);
+    const current = btn.dataset.tab === tabName;
+    btn.classList.toggle("active", current);
+    if (current) btn.setAttribute("aria-current", "page");
+    else btn.removeAttribute("aria-current");
   });
   document.querySelectorAll(".tab-panel").forEach((panel) => {
     panel.classList.toggle("active", panel.dataset.panel === tabName);
@@ -550,6 +553,7 @@ function renderFleet(data, started) {
     const on = btn.dataset.view === view;
     btn.classList.toggle("active", on);
     btn.setAttribute("aria-selected", on ? "true" : "false");
+    btn.tabIndex = on ? 0 : -1;
   });
 
   const stars = readStars();
@@ -1212,7 +1216,8 @@ function renderTopology(data, forceRows = false, previousFocus = null) {
   svg.dataset.layout = forceRows ? "paired" : "radial";
   // A prior access denial or empty topology hides the SVG and zeros clientWidth.
   svg.classList.toggle("hidden", !data.nodes?.length);
-  const { placed, width, height } = layoutConstellation(data.nodes || [], window.innerWidth <= 640, forceRows, svg.clientWidth);
+  const { placed, width, height, compact } = layoutConstellation(data.nodes || [], window.innerWidth <= 640, forceRows, svg.clientWidth);
+  svg.classList.toggle("map-compact", !!compact);
   svg.classList.toggle("map-dense", placed.length > 9);
   svg.setAttribute("viewBox", "0 0 " + width + " " + height);
   const empty = qs("constellation-empty");
@@ -2673,6 +2678,38 @@ async function setDemoMode(demo) {
   location.reload();
 }
 
+// On mobile the keyboard can pan and shrink only the visual viewport.
+// Leave pinch zoom and normal browser chrome to the browser.
+function watchKeyboard() {
+  const viewport = window.visualViewport;
+  if (!viewport) return;
+  const root = document.documentElement;
+  function fit(event) {
+    const open = viewport.scale === 1 && innerHeight - viewport.height > 96;
+    root.toggleAttribute("data-keyboard", open);
+    if (!open) {
+      root.style.removeProperty("--visible-top");
+      root.style.removeProperty("--visible-height");
+      return;
+    }
+    root.style.setProperty("--visible-top", viewport.offsetTop + "px");
+    root.style.setProperty("--visible-height", viewport.height + "px");
+    const field = document.activeElement;
+    if (event.type !== "scroll" && field?.matches("input, textarea")) {
+      const box = field.getBoundingClientRect();
+      if (field.id === "cmd-filter-input") {
+        // Keep room for results below the search field, even after readings arrive.
+        field.closest(".cmd-header").scrollIntoView({block: "start"});
+      } else if (box.top < viewport.offsetTop || box.bottom > viewport.offsetTop + viewport.height) {
+        field.scrollIntoView({block: "nearest"});
+      }
+    }
+  }
+  viewport.addEventListener("resize", fit);
+  viewport.addEventListener("scroll", fit);
+  document.addEventListener("focusin", fit);
+}
+
 async function init() {
   qs("connection-retry").addEventListener("click", () => location.reload());
   try {
@@ -2737,8 +2774,18 @@ async function init() {
 
   qs("side-open-local-ai").addEventListener("click", () => switchTab("local-ai"));
   qs("side-refresh-btn").addEventListener("click", () => { fetchFleet(); fetchLocalAI(); fetchServices(); jobControls.refresh(); });
-  document.querySelectorAll(".view-switch-btn").forEach((btn) => {
+  const views = [...document.querySelectorAll(".view-switch-btn")];
+  views.forEach((btn, index) => {
     btn.addEventListener("click", () => setView(btn.dataset.view));
+    btn.addEventListener("keydown", event => {
+      if (event.altKey || event.metaKey || event.ctrlKey) return;
+      const next = {ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: views.length - 1}[event.key];
+      if (!Number.isInteger(next)) return;
+      event.preventDefault();
+      const target = views[(next + views.length) % views.length];
+      target.focus();
+      setView(target.dataset.view);
+    });
   });
   if (qs("refresh-btn")) qs("refresh-btn").addEventListener("click", () => {
     const btn = qs("refresh-btn");
@@ -2817,6 +2864,7 @@ async function init() {
   regions.forEach(region => sizes.observe(region));
   // Appending a line can create overflow without resizing the transcript.
   if (!state.viewer) new MutationObserver(updateTabStops).observe(output, { childList: true });
+  watchKeyboard();
   document.body.classList.add("dashboard-ready");
   switchTab("connections");
   if (history.state?.tab && qs("panel-" + history.state.tab)) switchTab(history.state.tab);

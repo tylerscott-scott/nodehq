@@ -69,9 +69,9 @@ body.theme-glacier .top-icon-btn:hover {
   --stg-danger-bg: rgba(0, 74, 158, 0.10);
   --stg-danger-border: rgba(0, 74, 158, 0.52);
 
-  width: min(760px, calc(100vw - 24px));
+  width: min(760px, 100vw - 2 * max(12px, env(safe-area-inset-left), env(safe-area-inset-right)));
   max-width: 100%;
-  max-height: calc(100dvh - 32px);
+  max-height: calc(100dvh - 2 * max(16px, env(safe-area-inset-top), env(safe-area-inset-bottom)));
   margin: auto;
   padding: 0;
   border: 1px solid var(--stg-specular);
@@ -720,7 +720,8 @@ body:not(.theme-glacier) .settings-dialog {
     margin: auto 0 0;
     width: 100%;
     max-width: 100%;
-    max-height: 92dvh;
+    max-height: min(92dvh, 100dvh - env(safe-area-inset-top));
+    padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
     border-radius: 26px 26px 0 0;
   }
 
