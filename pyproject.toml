@@ -25,6 +25,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0.0"]
+parallel = ["pytest-xdist>=3.6,<4"]
 telemetry = ["psutil>=5.9.0"]
 
 [project.scripts]

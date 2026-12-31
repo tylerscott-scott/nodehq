@@ -13,6 +13,8 @@ node --check nodehq/static/sha256.js
 
 Run `./scripts/test.sh` for the full suite. It uses `.venv/bin/python` when available and `python3` otherwise. If that interpreter lacks pytest, the script creates `.venv` if needed and installs `requirements-dev.txt` there.
 
+For a faster local run, install the optional test workers with `python -m pip install -e '.[dev,parallel]'`. Run `pytest -q -n 2 --dist=loadfile` for Python or `NODEHQ_TEST_WORKERS=2 REQUIRE_E2E=1 ./scripts/test.sh` for the full gate. The script defaults to one worker and accepts at most two. Each test file stays on one worker. The script clears inherited `PYTEST_ADDOPTS` to enforce that limit and keep the ledger's nested collection serial.
+
 For browser tests, install `playwright-core` locally with `npm install --no-save --package-lock=false playwright-core` and install Chrome or Chromium. Set `CHROME_PATH` if the executable is outside the usual locations. Run `REQUIRE_E2E=1 ./scripts/test.sh` to require the browser checks. Screenshots go in the ignored `proof/` directory.
 
 Run the local preview with `NODEHQ_DEMO=1 NODEHQ_ALLOW_NO_AUTH=1 python -m nodehq` from your virtual environment. CI also builds a wheel and runs `scripts/smoke-wheel.py` against an installation outside the source tree.
