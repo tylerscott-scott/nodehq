@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Documentation
+
+- Document the Docker single-bridge, trusted-host, userland-proxy and hard-link requirements in the README and BUG-294 lessons.
+
 ## 1.3.0 release candidate
 
 **Upgrading from Docker 1.2** — Back up the old device file and [import it into the configuration volume](README.md#upgrading-docker-from-12) before the first start. An empty volume has no saved devices. Keep the original file and Compose configuration for rollback. Edits saved in 1.3 stay in the volume.
