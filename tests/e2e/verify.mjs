@@ -13,6 +13,7 @@ import { verifyViewer } from "./viewer.mjs";
 import { verifyJobControls } from "./job-controls.mjs";
 import { verifySettings, verifySettingsDemo } from "./settings.mjs";
 import { verifyHistory, verifyHistoryRefresh } from "./history.mjs";
+import { verifyMobilePolish } from "./mobile-polish.mjs";
 const ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const PROOF_DIR = path.resolve(process.env.NODEHQ_PROOF_DIR || path.join(ROOT, "proof"));
 
@@ -526,6 +527,7 @@ async function verifyMobileMapColors(page) {
 }
 
 async function verifyDemo(BASE_URL) {
+  await verifyMobilePolish(browser, BASE_URL);
   await verifyReleaseThemes(browser, BASE_URL);
   await verifyLocalHardware(browser, BASE_URL);
   await verifyAIFleet(browser, BASE_URL, screenshot, assertNoHorizontalOverflow);
