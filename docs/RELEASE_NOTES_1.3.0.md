@@ -25,6 +25,8 @@
 - Interrupted discovery hides history until ownership can be confirmed. A replacement device starts a new series. Reusing a cached hardware sample no longer resets its age.
 - Stopping a session adds a fixed message to the timeline without including the session name. Access denial clears activity and pending notifications.
 
+See [Docker access](../README.md#docker-access) and [upgrading Docker from 1.2](../README.md#upgrading-docker-from-12) for the Docker deployment limits recorded after the 1.3 security review.
+
 ## What to check after upgrading
 
 - Open Connections and compare the device names and groups with the old list. Check that **Alienware PC** appears in the demo. Live names come from your own settings.
