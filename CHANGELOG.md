@@ -4,6 +4,8 @@
 
 - Restrict dashboard access to [listed device IPs](README.md#optional-device-allowlist) in addition to the existing sign-in checks. Docker users must include the loopback health probe.
 - Grant [read-only viewer access](README.md#read-only-viewers) to monitor the fleet and Local AI without exposing token counts, prices or controls. See the [upgrade notes](docs/RELEASE_NOTES_UNRELEASED.md).
+- Open [Local AI fleet](docs/LOCAL_AI.md) from Connections to see llama.cpp model capacity, request counts, decode and prefill rates, and available host sensors. The read-only view shows when a server is absent, idle, stalled or unreachable.
+- Demo includes synthetic exo and llama.cpp RPC head and worker pairs. [See the desktop and phone layouts](docs/media/pr-proof/v1.4-local-ai/README.md).
 
 ### Documentation
 

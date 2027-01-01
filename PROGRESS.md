@@ -16,6 +16,12 @@ PR #35 addresses the 19 findings from the independent release review. The regres
 
 Run the full browser gate with `REQUIRE_E2E=1 ./scripts/test.sh`. Keep tmux on PATH to exercise the two disposable terminal servers. The ledger tracks the two known expected failures under BUG-091 and BUG-111. Native phone testing and live alert delivery remain outside this review.
 
+## v1.4 Local AI preview
+
+Draft #38 adds a read-only [Local AI fleet](docs/LOCAL_AI.md) for admins. Viewers see a notice without polling. Tabs share one live scrape for 2.5 seconds. Older servers without activity readings show Unknown. The [gallery](docs/media/pr-proof/v1.4-local-ai/README.md) uses Demo only.
+
+The first adapter supports one configured llama.cpp server. Remote discovery and additional live backends remain future work. Review the fixture results and the additive disk field before release.
+
 ## December 31 release rehearsal
 
 A delayed inventory read reproduced the macOS Python 3.11 history failure. Confirmed inventory tests now control the display deadline. The real timeout case checks the first successful poll and history point after recovery. See BUG-286.

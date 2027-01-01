@@ -37,6 +37,7 @@ from nodehq.security import (
 )
 from nodehq.services import updates
 from nodehq.services.activity import Activity, ActivityHandler, LIMIT
+from nodehq.services.ai_fleet import Collector, LlamaCollector, Machine, demo_machines
 from nodehq.services.alerts import AlertConfig, Alerts
 from nodehq.services.clipboard import ClipNotFound, Kind
 from nodehq.services.files import list_directory, open_asset, open_shared_file, preview_file
@@ -341,6 +342,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = cfg
     app.state.token_store = None if cfg.demo_mode or cfg.hosted_demo else TokenUsageStore(cfg.fleet_db_path)
     host_readings = HostReadings()
+    ai_collectors: list[Collector] = []
+    if cfg.local_llm_configured and cfg.llama_server_url and not (cfg.demo_mode or cfg.hosted_demo):
+        ai_collectors.append(LlamaCollector(cfg.llama_server_url, host_readings, cfg.job_stall_seconds))
     app.state.local_ai = LocalAITelemetryService(
         "" if cfg.demo_mode or cfg.hosted_demo else cfg.llama_server_url,
         host_readings=host_readings,
@@ -744,6 +748,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "models": [{"id": "active", "label": name}],
             "note": "Single active model on llama.cpp server",
         }
+
+    # Share one bounded scrape across tabs, after the request's access and demo checks.
+    ai_fleet_lock = asyncio.Lock()
+    ai_machines: list[Machine] = []
+    ai_expires = 0.0
+
+    @app.get("/api/local-ai/fleet")
+    async def ai_fleet(demo: bool | None = Query(default=None)) -> dict[str, str | list[Machine]]:
+        nonlocal ai_machines, ai_expires
+        if _is_demo(demo):
+            return {"mode": "demo", "machines": demo_machines(app.state.v2.demo_model())}
+        async with ai_fleet_lock:
+            if time.monotonic() >= ai_expires:
+                groups = await asyncio.gather(*(collector.collect() for collector in ai_collectors))
+                ai_machines = [machine for group in groups for machine in group]
+                ai_expires = time.monotonic() + 2.5
+            return {"mode": "live", "machines": ai_machines}
 
     @app.get("/api/local-ai")
     async def api_local_ai(request: Request, demo: bool | None = Query(default=None)) -> dict[str, Any]:
