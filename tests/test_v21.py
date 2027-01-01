@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import Mock
 
 from nodehq.services.fleet import friendly_peer_name, parse_tailscale_status
 from nodehq.services.v2_hub import _llama_host_port
@@ -35,7 +36,7 @@ def test_hub_uses_frames_done_key(tmp_path: Path, monkeypatch) -> None:
         tailscale_allowed_users=(),
         api_token="",
         demo_mode=False,
-        llama_server_url="http://127.0.0.1:11435",
+        llama_server_url="http://127.0.0.1:9001",
         file_browser_root=tmp_path,
         terminal_mode="sandbox",
         screen_vnc_url="",
@@ -44,18 +45,20 @@ def test_hub_uses_frames_done_key(tmp_path: Path, monkeypatch) -> None:
         blender_render_dir=frames,
         blender_total_frames=900,
     )
-    monkeypatch.setattr(NodeHQV2Manager, "_probe_http_ok", lambda self, url: False)
+    probe = Mock(return_value=True)
+    monkeypatch.setattr(NodeHQV2Manager, "_probe_http_ok", probe)
     hub = NodeHQV2Manager(settings)
     status = hub.get_blender_status(demo=False)
     assert status["frames_done"] == 2
     assert status["frames_total"] == 900
     services = hub.get_services(demo=False)
+    probe.assert_called_once_with("http://127.0.0.1:9001/health")
     local_ai = next(s for s in services["services"] if s["id"] == "local-ai")
-    assert local_ai["metric"] == "127.0.0.1:11435"
+    assert local_ai["metric"] == "127.0.0.1:9001"
 
 
 def test_llama_host_port() -> None:
-    assert _llama_host_port("http://127.0.0.1:11435") == "127.0.0.1:11435"
+    assert _llama_host_port("http://127.0.0.1:9001") == "127.0.0.1:9001"
 
 
 def test_localhost_ios_becomes_iphone() -> None:

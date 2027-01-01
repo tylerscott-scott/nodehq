@@ -1,4 +1,5 @@
 import { initMapOverlays, drawMapLabels, layoutConstellation, routeLink, stampLatencyAge, freshLatencyMs, nextLatencyExpiryMs, resolveTopologyNode } from "./map-overlays.js";
+import { watchAI } from "./ai-fleet.js";
 import { initClipboard } from "./clipboard.js";
 import { deviceTimesHTML, refreshDeviceTimes, syncDeviceClock } from "./device-times.js";
 import { initActivity } from "./alerts-timeline.js";
@@ -220,6 +221,7 @@ function cycleTheme() {
   if (state.activeTab === "constellation" && state.lastTopology) renderTopology(state.lastTopology);
 }
 
+let stopAI;
 let syncClipboardVisibility;
 let syncTransfersMode;
 
@@ -231,6 +233,8 @@ function switchTab(tabName) {
   if (tabName !== "connections" && qs("history-sheet").open) qs("history-sheet").close();
   if (tabName !== state.activeTab) {
     if (state.activeTab === "terminal") rememberTranscript();
+    stopAI?.();
+    stopAI = null;
     document.querySelector(".deck-body").scrollTop = 0;
     tabVisit++;
     clearFeedback();
@@ -248,6 +252,10 @@ function switchTab(tabName) {
 
   if (tabName === "connections") { fetchFleet(); fetchLocalAI(); fetchServices(); }
   if (tabName === "local-ai") fetchLocalAI();
+  if (tabName === "ai-fleet" && !stopAI) {
+    qs("ai-heading").focus();
+    stopAI = watchAI(apiUrl("/api/local-ai/fleet"), state.demo, dotClassFor, state.viewer);
+  }
   if (tabName === "terminal" || tabName === "connections") jobControls.refresh();
   if (tabName === "constellation") {
     // SVG text has no measurable bounds while the panel is hidden.
@@ -2735,6 +2743,15 @@ async function init() {
   qs("demo-toggle").addEventListener("click", () => setDemoMode(!state.demo));
   qs("switch-to-demo-btn").addEventListener("click", () => setDemoMode(true));
 
+  let aiOpener = qs("ai-open");
+  document.querySelectorAll(".ai-open").forEach(button => button.addEventListener("click", () => {
+    aiOpener = button;
+    switchTab("ai-fleet");
+  }));
+  qs("ai-back").addEventListener("click", () => {
+    switchTab(aiOpener.closest(".tab-panel").dataset.panel);
+    aiOpener.focus();
+  });
   qs("side-open-local-ai").addEventListener("click", () => switchTab("local-ai"));
   qs("side-refresh-btn").addEventListener("click", () => { fetchFleet(); fetchLocalAI(); fetchServices(); jobControls.refresh(); });
   document.querySelectorAll(".view-switch-btn").forEach((btn) => {

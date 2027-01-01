@@ -24,6 +24,8 @@ case "${NODEHQ_TEST_WORKERS:-1}" in
 esac
 
 node --check nodehq/static/app.js
+node --check nodehq/static/ai-fleet.js
+node --check tests/e2e/ai-fleet.mjs
 node --check nodehq/static/card-sparklines.js
 node --check nodehq/static/device-times.js
 node --check nodehq/static/job-controls.js

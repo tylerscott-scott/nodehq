@@ -7,7 +7,8 @@ const views = new Map([
 ]);
 
 export function viewerCanOpen(tab) {
-  return views.has(tab);
+  // The fleet panel shows an access notice without making an admin request.
+  return tab === "ai-fleet" || views.has(tab);
 }
 
 export function viewerActions(switchTab, localAIHidden, tabs = views.keys()) {

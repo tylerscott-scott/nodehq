@@ -12,6 +12,8 @@ In **Connections**, green means online, gray means offline or not joined, and am
 
 The [changelog](CHANGELOG.md) lists the upgrade steps. The tour uses the read-only demo. [See the live dashboard](docs/media/pr-proof/v1.3-rc/README.md#live-mode) with a sample fleet, including **Alienware PC**.
 
+**New in v1.4 (unreleased)** · Choose **Connections → Local AI fleet** for a read-only [machine view](docs/LOCAL_AI.md). Compare decode and prefill speed, requests, memory, processor readings and storage. Demo includes head and worker pairs. [Desktop and phone screenshots](docs/media/pr-proof/v1.4-local-ai/README.md)
+
 ## Quick Start
 
 Install with [uvx](https://docs.astral.sh/uv/), no clone required:
@@ -419,6 +421,10 @@ Open **Map** (Tailnet Constellation) and choose a label above the devices. The f
 The live `/api/fleet` devices and `/api/fleet/topology` nodes include `hostname`, `ip`, `wifi_rssi_dbm`, `latency_ms` and `mac_address`. Missing values are `null`. Anyone with dashboard access can read these addresses. Interface checks run without sudo, use a 30-second cache and may take a refresh to appear. Demo uses masked sample addresses such as `100.64.x.12` and `xx:xx:xx:xx:xx:47`. It skips host checks and leaves the device Wi-Fi and latency overlays blank. Demo connection lines show simulated latency.
 
 ### Host and model telemetry
+
+<img src="docs/media/pr-proof/v1.4-local-ai/demo-1440.jpg" width="1440" alt="Local AI demo with machine readings and paired workers">
+
+The [read-only Local AI view](docs/LOCAL_AI.md) monitors the configured llama.cpp endpoint. Open it from Connections even when no model server is configured. The existing performance dashboard and its throughput test remain separate.
 
 Live host telemetry, including the Windows telemetry endpoint, samples the machine running NodeHQ. Install the optional `psutil` extra with `.venv/bin/python -m pip install '.[telemetry]'` for host metrics such as CPU, memory, and disk usage. A peer card shows a dash when a measurement is unavailable.
 

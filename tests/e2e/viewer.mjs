@@ -13,6 +13,7 @@ export async function verifyViewer(browser, url, screenshot, checkWidth) {
     page.on("websocket", () => errors.push("Unexpected socket"));
     page.on("request", req => {
       const path = new URL(req.url()).pathname;
+      if (path === "/api/local-ai/fleet") errors.push("Viewer requested restricted fleet readings");
       if (req.method() !== "GET" || /^\/api\/(clipboard|files|screen|terminal|transfers)/.test(path)) {
         errors.push(req.method() + " " + path);
       }
@@ -78,6 +79,13 @@ export async function verifyViewer(browser, url, screenshot, checkWidth) {
       assert.equal(await page.locator(selector + ":visible").count(), 0, selector);
     }
     await checkView("live");
+    await page.click("#ai-open");
+    await page.locator("#ai-summary").filter({hasText: "not available for view-only access"}).waitFor();
+    assert.equal(await page.locator(".ai-machine").count(), 0);
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    assert.ok(await page.isHidden("#connection-error"));
+    await page.click("#ai-back");
+    assert.ok(await page.locator("#ai-open:focus").count());
     await page.keyboard.press("Control+k");
     await checkActions("commands");
     await page.locator(".hw-dots-btn").first().click();

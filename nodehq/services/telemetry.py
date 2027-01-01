@@ -52,7 +52,7 @@ def collect_host_telemetry() -> dict[str, Any]:
     return {
         **{key: sample[key] for key in FIELDS},
         **{key: sample.get(key) for key in metrics.NETWORK_FIELDS},
-        "source": "live", "updates": sample.get("updates"),
+        "source": "live", "updates": sample.get("updates"), "disk": sample.get("disk"),
         "host": f"{'macOS' if system == 'Darwin' else system} · {platform.machine()}",
         "unified_mem_used_gb": round(ram["used"] / 2**30, 2) if ram else None,
         "unified_mem_total_gb": round(ram["total"] / 2**30, 2) if ram else None,

@@ -1,5 +1,6 @@
 """Keep real device identifiers, credentials and authoring metadata out of releases."""
 
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -176,3 +177,21 @@ if __name__ == "__main__":
         check_public_proof(sys.stdin.read())
     except ValueError as error:
         sys.exit(str(error))
+
+
+def test_fleet_gallery_excludes_retired_captures():
+    # Reject the retired non-Demo files even if renamed. Review new pixels separately.
+    retired = {
+        "cbc586fc55eb9d9d0aa5a7f928363c9a4fe9d1cdbc90da03829194660970fc62",
+        "c9c3fb26962ccab1a8ae354684932f4f232d426d07ed89c0e7f11d5882e06d1e",
+        "307e765221fbd47c76b8e1f571f2537d4934782eb36fef83e65eff2e118ef077",
+        "ed1a2dbee3a192d0e2043fd5652705e1638b0f95e9fd98dc04b0ccab211e01ed",
+    }
+    gallery = ROOT / "docs/media/pr-proof/v1.4-local-ai"
+    captures = list(gallery.glob("*.jpg"))
+    assert captures
+    for path in captures:
+        assert hashlib.sha256(path.read_bytes()).hexdigest() not in retired
+        with Image.open(path) as image:
+            assert not image.getexif()
+            assert not {"xmp", "comment"}.intersection(image.info)

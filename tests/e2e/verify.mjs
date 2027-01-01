@@ -7,6 +7,7 @@ import { once } from "node:events";
 import path from "node:path";
 import { chromium, launchOptions } from "./browser.mjs";
 import { verifyMapOverlayHardening, verifyUpdateBadges, verifyLocalHardware, screenshot as capture, assertNoHorizontalOverflow, verifyConstellationLayout, verifyHelperCards, verifyLive, verifyReadOnly, verifyFeedback, verifyLiveRecovery, verifyMobileActions, verifyMobileLandscape, verifyMobileModals } from "./regressions.mjs";
+import { verifyAIFleet } from "./ai-fleet.mjs";
 import { verifyViewer } from "./viewer.mjs";
 
 import { verifyJobControls } from "./job-controls.mjs";
@@ -527,6 +528,7 @@ async function verifyMobileMapColors(page) {
 async function verifyDemo(BASE_URL) {
   await verifyReleaseThemes(browser, BASE_URL);
   await verifyLocalHardware(browser, BASE_URL);
+  await verifyAIFleet(browser, BASE_URL, screenshot, assertNoHorizontalOverflow);
   await verifyJobControls(browser, BASE_URL, screenshot, assertNoHorizontalOverflow);
   // 1. Desktop 1440x900 @ 2x
   const desktopCtx = await browser.newContext({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 2, permissions: ["clipboard-read", "clipboard-write"] });
