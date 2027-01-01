@@ -1,6 +1,7 @@
 """Module-level constants in nodehq must be referenced somewhere besides their definition."""
 
 import ast
+from collections import Counter
 from pathlib import Path
 import re
 
@@ -34,11 +35,16 @@ def _module_constants(tree):
 
 def test_module_level_constants_are_referenced():
     blob = "\n".join(path.read_text(errors="ignore") for path in _repo_files())
+    # Count whole words once, keeping the same Unicode boundaries as the lookarounds.
+    counts = Counter(re.findall(r"\w+", blob))
     unused = []
     for path in sorted((ROOT / "nodehq").rglob("*.py")):
         tree = ast.parse(path.read_text())
         for lineno, name in _module_constants(tree):
-            mentions = len(re.findall(r"(?<!\w)" + re.escape(name) + r"(?!\w)", blob))
+            mentions = counts[name]
+            # A valid Python identifier can contain non-word combining marks.
+            if not re.fullmatch(r"\w+", name):
+                mentions = len(re.findall(r"(?<!\w)" + re.escape(name) + r"(?!\w)", blob))
             if mentions <= 1:
                 unused.append(f"{path.relative_to(ROOT).as_posix()}:{lineno} {name}")
     assert unused == [], "module-level constants nothing references:\n" + "\n".join(unused)
