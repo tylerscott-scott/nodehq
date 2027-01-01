@@ -156,7 +156,7 @@ export function layoutConstellation(nodes, mobile, paired = false, availableWidt
     placed.push({ ...node, x: Math.round(x), y: Math.round(y), r: mobile ? 25 : 27,
       hub: false, labelAbove: y < cy - 60 });
   });
-  return { placed, width, height };
+  return { placed, width, height, compact };
 }
 
 export function segmentHitsCircle(x1, y1, x2, y2, c, pad = 6) {

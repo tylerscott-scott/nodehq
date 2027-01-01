@@ -21,3 +21,11 @@ Run the full browser gate with `REQUIRE_E2E=1 ./scripts/test.sh`. Keep tmux on P
 A delayed inventory read reproduced the macOS Python 3.11 history failure. Confirmed inventory tests now control the display deadline. The real timeout case checks the first successful poll and history point after recovery. See BUG-286.
 
 The isolated browser walkthrough used a sample fleet and local service fixtures. The Docker rehearsal imported a read-only 1.2 file, retained a later edit across restarts and verified the volume after unmounting the old file. BUG-294 limits forwarding to the IPv4 bridge gateway. With forwarding enabled, the host reached Device Settings using a test identity. Both the default bridge and a second container on the dedicated bridge timed out. Keep the host mapping on loopback. Tyler still needs to review the Compose change and current CI before deciding whether to merge.
+
+## December 31 mobile polish
+
+Draft #40 covers the narrow map, safe areas, touch sizing, navigation focus, reduced motion and software keyboards in Live and Demo. The [phone and tablet comparisons](docs/media/pr-proof/mobile-safe-areas/README.md) use fixtures. See BUG-241, BUG-282 and BUG-304 through BUG-310 for the regression checks.
+
+Chromium and WebKit ran at seven phone and tablet sizes. Keyboard and cutout checks used emulation. Physical iPhone and iPad checks and review of the draft remain open.
+
+The required Chromium sweep also checks 1366 × 1024. BUG-311 covers the two Wake requests. Delaying route dispatch reproduced the Ubuntu timeout. The first handler now claims its request before the retry. Review the wide tablet capture with the other comparisons.

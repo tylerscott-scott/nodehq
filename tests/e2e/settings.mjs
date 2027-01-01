@@ -317,6 +317,28 @@ async function checkTimeout(page) {
   } finally { release(); }
 }
 
+async function verifySettingsKeyboard(page) {
+  await page.setViewportSize({width: 320, height: 568});
+  await page.focus(name);
+  await page.evaluate(() => {
+    Object.defineProperty(visualViewport, "height", {configurable: true, value: 265});
+    visualViewport.dispatchEvent(new Event("resize"));
+  });
+  for (const field of [name, "#settings-add-key"]) {
+    await page.focus(field);
+    assert.ok(await page.locator(field).evaluate(input => {
+      const r = input.getBoundingClientRect();
+      return r.top >= 0 && r.bottom <= visualViewport.height &&
+        [r.top + 2, r.bottom - 2].every(y => document.elementFromPoint(r.x + r.width / 2, y) === input);
+    }), field + " obscured by keyboard or footer");
+  }
+  await page.evaluate(() => {
+    delete visualViewport.height;
+    visualViewport.dispatchEvent(new Event("resize"));
+  });
+  await page.setViewportSize({width: 390, height: 844});
+}
+
 export async function verifySettings(browser, url, screenshot, checkWidth) {
   for (const width of [1440, 390]) {
     const mobile = width === 390;
@@ -334,6 +356,9 @@ export async function verifySettings(browser, url, screenshot, checkWidth) {
     if (mobile) await page.click("#mob-theme-btn");
     await page.click(open);
     await page.waitForSelector(name);
+    if (mobile) {
+      await verifySettingsKeyboard(page);
+    }
     const baseline = await page.inputValue(name);
     assert.equal(baseline, mobile ? "Test lab 1440" : "");
     assert.ok(await page.getByLabel("Display name for managed", {exact: true}).evaluate(el => el.readOnly));
