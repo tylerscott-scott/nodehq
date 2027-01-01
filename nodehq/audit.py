@@ -5,6 +5,7 @@ import logging
 import os
 import stat
 from datetime import datetime, timezone
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from starlette.requests import HTTPConnection
@@ -12,7 +13,11 @@ from starlette.requests import HTTPConnection
 from nodehq.config import Settings
 
 
-class _PrivateLogFile(logging.FileHandler):
+AUDIT_MAX_BYTES = 5 * 1024 * 1024
+AUDIT_BACKUPS = 3
+
+
+class _PrivateLogFile(RotatingFileHandler):
     def _open(self):
         flags = os.O_APPEND | os.O_CREAT | os.O_WRONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(self.baseFilename, flags, 0o600)
@@ -40,14 +45,17 @@ def configure_audit(settings: Settings) -> logging.Logger:
         raise ValueError("NODEHQ_AUDIT_LOG must be outside FILE_BROWSER_ROOT")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        logger.addHandler(_PrivateLogFile(path))
+        handler = _PrivateLogFile(path, maxBytes=AUDIT_MAX_BYTES, backupCount=AUDIT_BACKUPS)
+        handler.addFilter(lambda entry: not getattr(entry, "simulated", False))
+        logger.addHandler(handler)
     except OSError:
         # Hosted filesystems can be read-only; keep the process alive and log to stderr.
         pass
     return logger
 
 
-def record(conn: HTTPConnection | logging.Logger, event: str, result: str, actor: str | None = None) -> None:
+def record(conn: HTTPConnection | logging.Logger, event: str, result: str, actor: str | None = None,
+           *, client_ip: str | None = None, simulated: bool = False) -> None:
     # Clipboard operations carry time and actor, never clip content. Background expiry has no actor.
     if isinstance(conn, logging.Logger):
         conn.info(json.dumps({
@@ -59,8 +67,10 @@ def record(conn: HTTPConnection | logging.Logger, event: str, result: str, actor
         return
     conn.app.state.audit.info(json.dumps({
         "time": datetime.now(timezone.utc).isoformat(),
-        "actor": conn.state.actor,
+        # Device restrictions run before any credential is trusted.
+        "actor": getattr(conn.state, "actor", None),
         "peer": conn.client.host if conn.client else None,
+        **({"client_ip": client_ip} if event == "auth.device" else {}),
         "event": event,
         "result": result,
-    }, separators=(",", ":")))
+    }, separators=(",", ":")), extra={"simulated": simulated})

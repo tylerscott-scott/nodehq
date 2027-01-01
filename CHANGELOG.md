@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Restrict dashboard access to [listed device IPs](README.md#optional-device-allowlist) in addition to the existing sign-in checks. Docker users must include the loopback health probe.
+- Grant [read-only viewer access](README.md#read-only-viewers) to monitor the fleet and Local AI without exposing token counts, prices or controls. See the [upgrade notes](docs/RELEASE_NOTES_UNRELEASED.md).
+
 ### Documentation
 
 - Document the Docker single-bridge, trusted-host, userland-proxy and hard-link requirements in the README and BUG-294 lessons.

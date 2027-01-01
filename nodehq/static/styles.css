@@ -2282,6 +2282,9 @@ body.theme-glacier #transfers-card {
 .device-deeplink { outline: 3px solid #0a84ff; outline-offset: 4px; }
 
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  .hw-card { transition: none; }
+  body:is(.theme-glacier, .theme-slate, .theme-dusk) .top-pill,
+  body.theme-glacier .top-pill[aria-pressed="true"],
   body .glass-card, body .glass-pill, body.theme-glacier .glass-card:not(#clipboard-sheet),
   body.theme-glacier .glass-pill, body .cmd-sheet, body.theme-glacier .cmd-sheet {
     background: var(--sheet-bg);

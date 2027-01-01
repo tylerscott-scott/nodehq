@@ -224,3 +224,43 @@ def test_companion_status_colors():
     for name, expected in [("Online", "10b981"), ("Idle", "f59e0b"), ("Offline", "94a3b8")]:
         match = re.search(rf"status{name} = Color\(red: ([\d.]+), green: ([\d.]+), blue: ([\d.]+)\)", style)
         assert match and bytes(round(float(c) * 255) for c in match.groups()).hex() == expected
+
+
+def assert_viewer_palette(color, source):
+    # Allow the sky-to-navy range and achromatic pixels (white text, shadows, QR).
+    hue, saturation, _ = rgb_to_hsv(*(channel / 255 for channel in color))
+    assert saturation == 0 or 195 <= hue * 360 <= 230, (source, tuple(color))
+
+
+def test_theme_chart_and_device_colors_exclude_orange_and_purple():
+    # Check both the optional dark themes and the SVG palettes generated in JS.
+    # Accents stay blue/neutral; online green, idle/degraded amber (BUG-225/227),
+    # and error red remain distinct semantic status colors.
+    for path in STATIC_DIR.rglob("*"):
+        if path.suffix not in {".css", ".js", ".html", ".svg", ".webmanifest"}:
+            continue
+        source = path.read_text()
+        colors = []
+        for literal in re.findall(r"#([0-9a-f]{8}|[0-9a-f]{6}|[0-9a-f]{3,4})\b", source, re.I):
+            if len(literal) <= 4:
+                literal = "".join(c * 2 for c in literal)
+            colors.append(tuple(bytes.fromhex(literal[:6])))
+        for components in re.findall(r"rgba?\(\s*(\d+)[,\s]+(\d+)[,\s]+(\d+)", source, re.I):
+            colors.append(tuple(map(int, components)))
+        for color in colors:
+            if path.name == "viewer.css":
+                assert_viewer_palette(color, path)
+                continue
+            if color in STATUS_RGB:
+                continue
+            hue, saturation, _ = rgb_to_hsv(*(channel / 255 for channel in color))
+            degrees = hue * 360
+            assert saturation == 0 or 195 <= degrees <= 230 or 130 <= degrees <= 180, (path, color)
+
+
+def test_demo_snapshot_palette_is_blue_and_white():
+    with Image.open(BytesIO(render_demo_snapshot_png())) as snapshot:
+        colors = snapshot.convert("RGB").getcolors(maxcolors=snapshot.width * snapshot.height)
+        assert colors
+        for _, color in colors:
+            assert_viewer_palette(color, "demo snapshot")

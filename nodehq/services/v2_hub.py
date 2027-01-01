@@ -5,7 +5,6 @@ from __future__ import annotations
 import ipaddress
 import logging
 import re
-import tempfile
 import threading
 
 import math
@@ -24,6 +23,7 @@ from nodehq.security import PathTraversalError
 from nodehq.services.clipboard import Clipboard, Kind, MAX_CLIPBOARD_BYTES as MAX_CLIPBOARD_BYTES
 from nodehq.services.demo_models import DEMO_MODELS
 from nodehq.services.job_progress import progress
+from nodehq.services.demo_share import DemoShare
 from nodehq.services.local_ai import (
     ModelId, SpeedtestResult, draft_counts, friendly_model_name, llama_model_path, measurement_order,
 )
@@ -229,7 +229,8 @@ class NodeHQV2Manager:
         self.clipboard = Clipboard(path, audit if not settings.demo_mode else None)
         self._demo_clipboard = Clipboard()
         self._state_lock = threading.Lock()
-        self._input_times: deque[float] = deque()
+        self._live_input_times: deque[float] = deque()
+        self._demo_input_times: deque[float] = deque()
         self._speed_lock = threading.Lock()
         self._ping_lock = threading.Lock()
         self._ping_hist: dict[str, Any] = {}
@@ -238,73 +239,23 @@ class NodeHQV2Manager:
         self._active_ping_targets: dict[str, str] = {}
         self._ping_seq: dict[str, int] = {}
         self._ping_running = False
-        self._demo_share: tempfile.TemporaryDirectory | None = None
-        self._uploads: dict[bool, ChunkedUploadManager] = {}
+        samples = HOSTED_DEMO_FILES if settings.hosted_demo else {"Welcome.txt": "Welcome to the demo share.\n"}
+        self.demo_share = DemoShare(samples)
+        self._uploads: ChunkedUploadManager | None = None
 
-    def file_root(self, demo: bool) -> Path:
+    def uploads(self, demo: bool) -> ChunkedUploadManager | DemoShare:
         if self.settings.hosted_demo:
-            raise PermissionError("Hosted demo uses an in-memory sample share")
-        if not demo:
-            return self.settings.file_browser_root
-        with self._state_lock:
-            if self._demo_share is None:
-                self._demo_share = tempfile.TemporaryDirectory(prefix="nodehq-demo-")
-                (Path(self._demo_share.name) / "Welcome.txt").write_text("Welcome to the demo share.\n", encoding="utf-8")
-            return Path(self._demo_share.name)
-
-    def hosted_demo_list(self, rel_path: str = "") -> dict[str, Any]:
-        cleaned = rel_path.strip().strip("/")
-        if cleaned:
-            raise FileNotFoundError("Directory not found")
-        entries = [
-            {
-                "name": name,
-                "path": name,
-                "is_dir": False,
-                "size": len(content.encode("utf-8")),
-                "modified_at": "2026-01-01T00:00:00+00:00",
-            }
-            for name, content in HOSTED_DEMO_FILES.items()
-        ]
-        return {
-            "root_name": "demo-share",
-            "path": "",
-            "breadcrumbs": [{"label": "NodeHQ", "path": ""}],
-            "entries": entries,
-            "truncated": False,
-        }
-
-    def hosted_demo_preview(self, rel_path: str) -> dict[str, Any]:
-        name = Path(rel_path.strip()).name
-        if name not in HOSTED_DEMO_FILES or "/" in rel_path.strip().strip("/"):
-            raise FileNotFoundError("File not found")
-        content = HOSTED_DEMO_FILES[name]
-        raw = content.encode("utf-8")
-        return {
-            "name": name,
-            "path": name,
-            "size": len(raw),
-            "mime": "text/plain",
-            "is_binary": False,
-            "truncated": False,
-            "content": content,
-        }
-
-    def hosted_demo_bytes(self, rel_path: str) -> bytes:
-        name = Path(rel_path.strip()).name
-        if name not in HOSTED_DEMO_FILES or "/" in rel_path.strip().strip("/"):
-            raise FileNotFoundError("File not found")
-        return HOSTED_DEMO_FILES[name].encode("utf-8")
-
-    def uploads(self, demo: bool) -> ChunkedUploadManager:
-        root = self.file_root(demo)
+            raise PermissionError("Read-only demo")
+        if demo or self.settings.demo_mode:
+            return self.demo_share
+        root = self.settings.file_browser_root
         verify_internal_dir_not_symlink_escape(root, STAGING_DIR_NAME)
         verify_internal_dir_not_symlink_escape(root, TRASH_DIR_NAME)
         with self._state_lock:
-            if demo not in self._uploads:
+            if self._uploads is None:
                 root.mkdir(parents=True, exist_ok=True)
-                self._uploads[demo] = ChunkedUploadManager(root)
-            return self._uploads[demo]
+                self._uploads = ChunkedUploadManager(root)
+            return self._uploads
 
     # --- Tap-to-Sync Clipboard ---
     def get_clipboard(self, demo: bool, reveal: str | None = None) -> dict[str, Any]:
@@ -1046,12 +997,13 @@ class NodeHQV2Manager:
         if not demo and (self.settings.allow_no_auth or not self.settings.screen_control_enabled):
             raise PermissionError("Enable live screen control with NODEHQ_ENABLE_SCREEN_CONTROL=1")
         with self._state_lock:
+            input_times = self._demo_input_times if demo else self._live_input_times
             now = time.monotonic()
-            while self._input_times and self._input_times[0] <= now - 1:
-                self._input_times.popleft()
-            if len(self._input_times) >= 30:
+            while input_times and input_times[0] <= now - 1:
+                input_times.popleft()
+            if len(input_times) >= 30:
                 raise ScreenRateLimitError("Screen input rate limit exceeded")
-            self._input_times.append(now)
+            input_times.append(now)
 
         if event_type == "invalid":
             raise ValueError("Unsupported screen input event")

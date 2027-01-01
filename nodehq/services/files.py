@@ -95,34 +95,24 @@ def preview_file(root: Path, rel_path: str) -> dict[str, Any]:
     if not target.exists() or not target.is_file():
         raise FileNotFoundError("File not found")
 
-    mime, _ = mimetypes.guess_type(target.name)
     with open_shared_file(root, rel_path) as fh:
         size = os.fstat(fh.fileno()).st_size
         raw = fh.read(MAX_PREVIEW_BYTES + 1)
-    truncated = len(raw) > MAX_PREVIEW_BYTES
-    if truncated:
-        raw = raw[:MAX_PREVIEW_BYTES]
+    return preview_bytes(target.name, _format_rel(root, target), size, raw)
 
-    if b"\x00" in raw:
-        return {
-            "name": target.name,
-            "path": _format_rel(root, target),
-            "size": size,
-            "mime": mime or "application/octet-stream",
-            "is_binary": True,
-            "truncated": truncated,
-            "content": None,
-        }
 
-    text = raw.decode("utf-8", errors="replace")
+def preview_bytes(name: str, path: str, size: int, raw: bytes) -> dict[str, Any]:
+    mime, _ = mimetypes.guess_type(name)
+    raw = raw[:MAX_PREVIEW_BYTES]
+    binary = b"\x00" in raw
     return {
-        "name": target.name,
-        "path": _format_rel(root, target),
+        "name": name,
+        "path": path,
         "size": size,
-        "mime": mime or "text/plain",
-        "is_binary": False,
-        "truncated": truncated,
-        "content": text,
+        "mime": mime or ("application/octet-stream" if binary else "text/plain"),
+        "is_binary": binary,
+        "truncated": size > MAX_PREVIEW_BYTES,
+        "content": None if binary else raw.decode("utf-8", errors="replace"),
     }
 
 

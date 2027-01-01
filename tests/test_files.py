@@ -59,7 +59,7 @@ def test_file_browser_rejects_hardlinks(client: TestClient, tmp_root: Path, tmp_
 
 def test_sensitive_files_hidden_and_rejected_on_read_and_upload(client: TestClient, tmp_root: Path) -> None:
     restricted = {
-        "prod.env", "config.env", "authorized_keys", "private.ppk", "data.sqlite-wal",
+        "audit.jsonl.1", "prod.env", "config.env", "authorized_keys", "private.ppk", "data.sqlite-wal",
         "data.sqlite3-shm", "data.db-journal", "data.sqlite-journal", "data.sqlite3-journal",
         "vault.kdbx", "connection.ovpn", "private.gpg", "infra.tfstate", "infra.tfstate.backup",
         "kubeconfig", "wallet.dat", "credentials", "public.ASC", "private.age",

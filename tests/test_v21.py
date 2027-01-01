@@ -44,6 +44,7 @@ def test_hub_uses_frames_done_key(tmp_path: Path, monkeypatch) -> None:
         blender_render_dir=frames,
         blender_total_frames=900,
     )
+    monkeypatch.setattr(NodeHQV2Manager, "_probe_http_ok", lambda self, url: False)
     hub = NodeHQV2Manager(settings)
     status = hub.get_blender_status(demo=False)
     assert status["frames_done"] == 2

@@ -1,3 +1,9 @@
+# Device allowlist and viewer access
+
+The draft now includes the 1.3 release changes and keeps Docker gateway isolation. Device checks normalize mapped addresses. Viewer responses project approved monitoring fields and the client skips admin-only polls. See [the upgrade notes](docs/RELEASE_NOTES_UNRELEASED.md) and BUG-295 through BUG-303.
+
+Owner review is pending. Before rollout, check the chosen device list against the Docker probe and a disposable Serve client. No live configuration was changed.
+
 # NodeHQ 1.3.0 release candidate
 
 The release branch combines #20, #21, #22, #23, #24, #25, #27, #28 and #29 with main through #19 (`0c56447`), including #33 and #34.

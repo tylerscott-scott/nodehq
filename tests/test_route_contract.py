@@ -146,7 +146,7 @@ def test_mutation_boundaries(settings, mode, monkeypatch):
                 elif path == UPLOAD + "chunk":
                     assert body == {"upload_id": uid, "index": 0, "bytes": len(CONTENT)}
                 elif path == UPLOAD + "complete":
-                    assert (app.state.v2.file_root(True) / body["filename"]).read_bytes() == CONTENT
+                    assert client.get("/api/files/download", params={"path": body["filename"]}).content == CONTENT
                 elif path == "/api/clipboard":
                     assert app.state.v2.get_clipboard(True)["latest"]["text"] == "demo note"
                 elif path == "/api/terminal/sessions":

@@ -77,7 +77,7 @@ Open `http://127.0.0.1:8840/`. The preview supplies simulated devices, a tempora
 
 Open **Files & Clipboard** on two devices. Paste text or use **From this device**, then tap **Send**. The panel checks for changes every two seconds while visible. Pin a clip to keep it beyond the five recent items. Pinning removes its expiry, and unpinning returns it to the top of history without a timer.
 
-**Sensitive** masks the preview until you choose **Reveal**. The timer defaults to five minutes in the UI. Anyone with access to the dashboard can reveal these clips. Live clips are stored as plain text in `state/clipboard.json` under the directory containing the fleet database. Keep that directory outside the shared folder. Local demo clips stay in memory, and the hosted demo rejects writes.
+**Sensitive** masks the preview until you choose **Reveal**. The timer defaults to five minutes in the UI. Only admins can reveal live clips. Live clips are stored as plain text in `state/clipboard.json` under the directory containing the fleet database. Keep that directory outside the shared folder. Local demo clips stay in memory, and the hosted demo rejects writes.
 
 ### Hosted read-only demo
 
@@ -114,7 +114,7 @@ docker compose run --build --rm --no-deps -T nodehq import-devices < devices.loc
 
 ### Docker access
 
-For an instant local demo preview, set `NODEHQ_DEMO=1` and `NODEHQ_ALLOW_NO_AUTH=1` in `.env` (or uncomment those lines in `docker-compose.yml`). That preview is simulated, and demo uploads and clipboard entries can still be changed. For a strictly read-only demo, also set `NODEHQ_HOSTED_DEMO=1`, start the container, and open `http://127.0.0.1:8840/`. For live use, leave Demo off, set `TAILSCALE_ALLOWED_USERS` in `.env`, and run `tailscale serve --bg --https=8840 http://127.0.0.1:8840` on the Docker host. Use Device Settings for display changes. Restart after changing Wake-on-LAN targets. Check status with `docker compose ps`.
+For an instant local demo preview, set `NODEHQ_DEMO=1` and `NODEHQ_ALLOW_NO_AUTH=1` in `.env` (or uncomment those lines in `docker-compose.yml`). Uploads and clipboard entries in this simulated preview can still be changed. The in-memory demo share holds up to 16 MiB and 64 files including samples and pending uploads. Restarting clears it. Unfinished uploads expire after 15 minutes of inactivity. For a strictly read-only demo, also set `NODEHQ_HOSTED_DEMO=1`, start the container, and open `http://127.0.0.1:8840/`. For live use, leave Demo off, set `TAILSCALE_ALLOWED_USERS` in `.env`, and run `tailscale serve --bg --https=8840 http://127.0.0.1:8840` on the Docker host. Use Device Settings for display changes. Restart after changing Wake-on-LAN targets. Check status with `docker compose ps`.
 
 Keep the host mapping on `127.0.0.1:8840`. The forwarder listens only on the container’s bridge address and accepts only the bridge gateway. It passes traffic to NodeHQ on container loopback, where protected live requests still require an allowed Serve identity or API token. Host processes can supply identity headers. Use a trusted host, keep the bridge dedicated to NodeHQ and avoid host networking. Forwarding requires an IPv4 default gateway.
 
@@ -148,7 +148,7 @@ with socket.socket() as probe:
 
 ### Deploy on your tailnet
 
-Set `TAILSCALE_ALLOWED_USERS` in `.env` to the comma-separated Tailscale logins allowed to use the dashboard. Keep the loopback defaults and leave the Demo and no-auth flags off. Start NodeHQ in one terminal, then configure Serve in a second terminal.
+Set `TAILSCALE_ALLOWED_USERS` in `.env` to the comma-separated Tailscale logins that should have admin access. Keep the loopback defaults and leave the Demo and no-auth flags off. Start NodeHQ in one terminal, then configure Serve in a second terminal.
 
 ```sh
 nodehq
@@ -160,6 +160,43 @@ tailscale serve --bg --https=8840 http://127.0.0.1:8840
 
 Open the HTTPS address printed by Serve from a device on your tailnet. Serve forwards the browser’s Tailscale identity to NodeHQ. For programmatic access, set `NODEHQ_API_TOKEN` and send it to the HTTPS endpoint in an `Authorization: Bearer <token>` or `X-API-Token` header. Use a randomly generated ASCII token of at least 16 characters. Query-string tokens are rejected. Token clients can use the Serve endpoint without a Tailscale identity header. Browser mutations require an allowed Origin or same-origin Fetch Metadata.
 
+### Optional device allowlist
+
+Set `TAILSCALE_ALLOWED_DEVICES` in your private `.env` to limit access to specific client devices. Include your admin devices and both address families if a client uses both. Replace these sample values with your own and restart NodeHQ.
+
+```dotenv
+TAILSCALE_ALLOWED_DEVICES=100.64.10.10,fd7a:115c:a1e0::1
+```
+
+**Docker** requires an additional `127.0.0.1` entry for its loopback health probe. For example, use `TAILSCALE_ALLOWED_DEVICES=100.64.10.10,fd7a:115c:a1e0::1,127.0.0.1`. This also admits direct loopback traffic to the credential checks. Keep the published port bound to loopback. Serve requests still require a listed client IP.
+
+An empty or unset list keeps the existing access checks. Otherwise, every request, including the dashboard, assets, health checks and WebSocket connections, must come from a listed address. The device check applies even with a valid login or token. Protected routes still require credentials. NodeHQ matches IPv4-mapped IPv6 addresses to their IPv4 equivalents, normalizes IPv4 and IPv6 literals at startup and rejects invalid entries, empty items, hostnames, ranges and scoped addresses. To recover from an incorrect list, correct it locally and restart.
+
+Direct clients use the transport peer. **The device allowlist trusts [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve) headers on loopback.** NodeHQ uses a single [forwarded client address](https://github.com/tailscale/tailscale/blob/main/ipn/ipnlocal/serve.go) when a loopback request reports HTTPS. A local process can forge these headers and claim an allowed device address or user identity. Run NodeHQ only on a host where you trust all local processes. Missing or ambiguous proxy addresses fail closed.
+
+Device denials return HTTP 403 and record an `auth.device` audit event without credentials. The event keeps the transport `peer` separate from the normalized `client_ip`, which is null for missing or invalid addresses.
+
+Credit for the `TAILSCALE_ALLOWED_DEVICES` pattern goes to [IgorLipo/nodehq](https://github.com/IgorLipo/nodehq) (MIT).
+
+### Read-only viewers
+
+Add a viewer by login or set a separate `NODEHQ_VIEWER_TOKEN` for a monitoring client. Use the same header formats as the admin token and a distinct random value of at least 16 ASCII characters. Keep tokens out of URLs and version control.
+
+```dotenv
+TAILSCALE_ALLOWED_USERS=operator@example.test
+TAILSCALE_VIEWER_USERS=observer@example.test
+```
+
+Logins are case-insensitive. Admin wins when a login appears in both lists. A valid token selects its own role even when Serve also supplies a login. An invalid or ambiguous token returns HTTP 401 on protected routes, even for an admin login. The two tokens must differ. With no credentials configured, the live API stays locked.
+
+Viewers see **View only** in the header. They can read fleet names and addresses, topology, device telemetry, service health, render progress, and Local AI speed, percentages and throughput history. Grant access only to people who may see that information.
+
+The server omits token counts, pricing and estimated cloud savings from viewer responses and returns HTTP 403 for `GET /api/local-ai/tokens-24h`. This applies to live and demo data, even after an admin records usage. Viewer polls never record token usage.
+
+The server permits only selected GET routes. Device settings, alerts, activity, detailed history and update reports are admin-only. Files (including listings, previews and downloads), transfers, clipboard contents, terminal sessions, screen images and control, interactive API docs, all writes and all WebSockets are off limits. This also blocks Wake-on-LAN, benchmarks and service actions.
+
+`GET /api/auth/me` returns just the caller's role and write access, for example `{"role":"viewer","read_only":true}`. The dashboard reads the same fields from `/api/meta`. Admins have `read_only: false`. The public hosted demo reports `demo` with `read_only: true`. The local no-auth preview reports `demo` with `read_only: false` because it permits simulated actions. Selecting demo data never changes an authenticated viewer's permissions.
+
 ## Configuration
 
 The launcher reads environment variables and fills missing values from `.env`. Values such as `LOCAL_LLM_LABEL=Local AI` and single-line JSON objects can be written directly. [Example configuration](.env.example)
@@ -168,12 +205,14 @@ The launcher reads environment variables and fills missing values from `.env`. V
 | --- | --- | --- |
 | `NODEHQ_HOST`, `NODEHQ_PORT` | `127.0.0.1`, `8840` | Loopback upstream for Serve. |
 | `NODEHQ_ALLOW_NON_LOOPBACK` | `0` | Leave off for the supported deployment. |
-| `TAILSCALE_ALLOWED_USERS`, `NODEHQ_API_TOKEN` | empty | Browser login allowlist and optional API credential. |
+| `TAILSCALE_ALLOWED_USERS`, `NODEHQ_API_TOKEN` | empty | Admin logins and optional admin API credential. |
+| `TAILSCALE_ALLOWED_DEVICES` | empty | Optional comma-separated client IP addresses for all roles. |
+| `TAILSCALE_VIEWER_USERS`, `NODEHQ_VIEWER_TOKEN` | empty | Read-only logins and optional viewer API credential. |
 | `NODEHQ_ALLOWED_ORIGINS` | same origin | Add comma-separated browser origins (scheme and host) to the dashboard’s own origin. |
 | `NODEHQ_DEMO` (`DEMO`) | `0` | Force Demo for every request. |
 | `NODEHQ_ALLOW_NO_AUTH` | `0` | Permit a direct loopback preview with `NODEHQ_DEMO=1`. |
 | `NODEHQ_DB_PATH` | `data/nodehq.db` | SQLite store for rolling token counts. |
-| `NODEHQ_AUDIT_LOG` | `audit.jsonl` alongside the token database (normally `data/audit.jsonl`) | Private JSON-lines audit file for screen and live terminal activity. Events include actor, peer and result. |
+| `NODEHQ_AUDIT_LOG` | `audit.jsonl` alongside the token database (normally `data/audit.jsonl`) | Private JSON-lines audit file for device denials and privileged operations. Rotates at 5 MiB with three backups. Demo servers and simulated screen input use stderr only. |
 | `NODEHQ_ALIASES`, `NODEHQ_DEVICES_FILE` | empty, `devices.local.json` | JSON hostname-to-label overrides and the local device configuration. |
 | `NODEHQ_KEY_EXPIRY_WARN_DAYS` | `7` | Warn this many days before a live Tailscale key expires. Use a whole number. Zero shows only expired keys. Invalid or negative values fall back to 7. |
 | `NODEHQ_ENABLE_DOCS` | `0` | Enable authenticated `/docs`, `/redoc` and `/openapi.json`. Interactive docs load their UI assets from jsDelivr under a route-specific CSP. |
