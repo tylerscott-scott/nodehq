@@ -9,3 +9,5 @@ Playwright captured the same fixture screens in Chromium on the 1.3 release and 
 | Live Activity, 844 × 390 | [Before](activity-844-before.png) | [After](activity-844-after.png) | Done and the filters clear the landscape cutout. |
 
 Compare [Live on a 1024 × 1366 touch tablet](live-tablet.png) with [Demo at 1440 × 900 on desktop](demo-desktop.png). The tablet keeps the rail and gives its controls at least 44 × 44 CSS pixels.
+
+[Demo at 1366 × 1024](demo-wide-tablet.jpg) shows the wide touch layout with the Library view selected. The sweep checks both tablet orientations across all seven tabs.

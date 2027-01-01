@@ -27,3 +27,5 @@ The isolated browser walkthrough used a sample fleet and local service fixtures.
 Draft #40 covers the narrow map, safe areas, touch sizing, navigation focus, reduced motion and software keyboards in Live and Demo. The [phone and tablet comparisons](docs/media/pr-proof/mobile-safe-areas/README.md) use fixtures. See BUG-241, BUG-282 and BUG-304 through BUG-310 for the regression checks.
 
 Chromium and WebKit ran at seven phone and tablet sizes. Keyboard and cutout checks used emulation. Physical iPhone and iPad checks and review of the draft remain open.
+
+The required Chromium sweep also checks 1366 × 1024. BUG-311 covers the two Wake requests. Delaying route dispatch reproduced the Ubuntu timeout. The first handler now claims its request before the retry. Review the wide tablet capture with the other comparisons.

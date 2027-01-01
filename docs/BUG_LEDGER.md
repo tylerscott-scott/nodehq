@@ -384,6 +384,7 @@ Reviewers must check whether the cited assertions would catch the reported failu
 | BUG-308 | 2026-12-31 | Arrow keys did not move between views and navigation did not announce the current page. | Every view was a tab stop and the active page used only a CSS class. Keep the selected view in the tab order, support arrows, Home and End, and expose aria-current in both navigation layouts. | #40 | `tests/e2e/mobile-polish.mjs::verifyTouchNavigation`, `tests/e2e/mobile-polish.mjs::verifyTabletControls` |
 | BUG-309 | 2026-12-31 | Device links still animated with reduced motion enabled. | The deep link requested smooth scrolling unconditionally. Reveal the focused device immediately when reduced motion is set. | #40 | `tests/e2e/mobile-polish.mjs::verifyReducedMotion` |
 | BUG-310 | 2026-12-31 | The keyboard hid search results and device fields. The Settings footer could cover the focused input. | Sheets followed the layout viewport while the keyboard shrank or panned the visible area. Fit editors to the visual viewport, preserve the top inset and scroll Settings as one unit while typing. | #40 | `tests/e2e/mobile-polish.mjs::verifyKeyboardSpace`, `tests/e2e/settings.mjs::verifySettingsKeyboard` |
+| BUG-311 | 2026-12-31 | The mobile Wake retry check timed out on Ubuntu. | The retry route could take the first request before the held route claimed it. Wait for the handler to claim the exact request before retrying and verify the newer result survives the denial. | #40 | `tests/e2e/regressions.mjs::verifyMobileActions` |
 
 ## Open bugs
 

@@ -14,7 +14,8 @@ export async function verifyMobilePolish(browser, url) {
     await verifyReducedMotion(page);
     await verifyTouchSelects(page);
     await verifySheetInsets(page, cdp);
-    await verifyTabletControls(page, cdp);
+    await verifyTabletControls(page, cdp, {width: 1024, height: 1366});
+    await verifyTabletControls(page, cdp, {width: 1366, height: 1024});
     await verifyKeyboardSpace(page, cdp);
   } finally {
     await page.close();
@@ -131,9 +132,10 @@ async function verifySheetInsets(page, cdp) {
   }
 }
 
-async function verifyTabletControls(page, cdp) {
+async function verifyTabletControls(page, cdp, viewport) {
   await cdp.send("Emulation.setSafeAreaInsetsOverride", {insets: {top: 24, bottom: 20, left: 0, right: 0}});
-  await page.setViewportSize({width: 1024, height: 1366});
+  await page.setViewportSize(viewport);
+  await page.tap("#tab-btn-connections");
   await page.tap('[data-view="library"]');
   assert.ok((await page.locator(".brand-logo").boundingBox()).y >= 24);
   const checkControls = async () => {

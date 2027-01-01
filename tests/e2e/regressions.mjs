@@ -2433,12 +2433,17 @@ export async function verifyMobileActions(browser, url) {
   page.on("pageerror", error => errors.push(error.message));
   const tab = name => page.tap('.mob-nav-btn[data-tab="' + name + '"]');
   async function hold(pattern, method, response) {
-    let release, taken = false;
+    let release, claim, taken = false;
     const waiting = new Promise(resolve => { release = resolve; });
-    const pending = page.waitForRequest(r => r.method() === method && pattern.test(r.url()));
+    // Playwright can emit "request" before selecting a route. A retry handler
+    // installed in that gap could answer the first tap and hold the second.
+    const claimed = new Promise(resolve => { claim = resolve; });
+    const pending = page.waitForRequest(async request =>
+      request.method() === method && pattern.test(request.url()) && request === await claimed);
     const handler = async route => {
       if (taken || route.request().method() !== method) return route.fallback();
       taken = true;
+      claim(route.request());
       await waiting;
       await route.fulfill(response);
     };
@@ -2500,6 +2505,7 @@ export async function verifyMobileActions(browser, url) {
     await visibleText(page, "#wol-toast", "New success");
     await denied.finish();
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await page.textContent("#wol-toast"), "New success");
     assert.equal(await page.textContent("#mode-label"), "Demo");
     assert.ok(await page.isHidden("#connection-error"));
 
