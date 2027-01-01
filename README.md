@@ -104,6 +104,8 @@ Version 1.2 mounted `./devices.local.json` directly. Version 1.3 reads the named
 2. Run `docker compose up -d --build`. On first start NodeHQ copies the JSON object to `/app/config/devices.local.json` with mode `0600`. If that file already exists, NodeHQ leaves it unchanged. If the mounted file is unreadable or invalid, startup stops without saving a partial copy.
 3. Check your devices in Device Settings. Comment out the bind block again and run `docker compose up -d`. Subsequent saves go to the volume. Keep the original file private for rollback to 1.2 with its original Compose file. It will lack later edits.
 
+Both the read-only bind import and the stdin import use a hard link to create the new file atomically without overwriting an existing one. The `nodehq-config` volume must use a filesystem that supports hard links. Otherwise, the first-start import stops with `Cannot import` and does not leave a partial file. Use a local Docker volume on a filesystem that supports hard links and retry.
+
 If UID 10001 cannot read your host file, leave the bind block commented out and use this one-time stdin import **before starting 1.3**. The command checks the JSON and refuses to overwrite an existing configuration.
 
 ```sh
@@ -115,6 +117,12 @@ docker compose run --build --rm --no-deps -T nodehq import-devices < devices.loc
 For an instant local demo preview, set `NODEHQ_DEMO=1` and `NODEHQ_ALLOW_NO_AUTH=1` in `.env` (or uncomment those lines in `docker-compose.yml`). Uploads and clipboard entries in this simulated preview can still be changed. The in-memory demo share holds up to 16 MiB and 64 files including samples and pending uploads. Restarting clears it. Unfinished uploads expire after 15 minutes of inactivity. For a strictly read-only demo, also set `NODEHQ_HOSTED_DEMO=1`, start the container, and open `http://127.0.0.1:8840/`. For live use, leave Demo off, set `TAILSCALE_ALLOWED_USERS` in `.env`, and run `tailscale serve --bg --https=8840 http://127.0.0.1:8840` on the Docker host. Use Device Settings for display changes. Restart after changing Wake-on-LAN targets. Check status with `docker compose ps`.
 
 Keep the host mapping on `127.0.0.1:8840`. The forwarder listens only on the container’s bridge address and accepts only the bridge gateway. It passes traffic to NodeHQ on container loopback, where protected live requests still require an allowed Serve identity or API token. Host processes can supply identity headers. Use a trusted host, keep the bridge dedicated to NodeHQ and avoid host networking. Forwarding requires an IPv4 default gateway.
+
+Docker access has these limits:
+
+- **Multiple networks.** The forwarder uses the first IPv4 default route to choose its listening address. If the container has several networks with gateways, it may listen on the wrong one. The published port then stops connecting rather than admitting another network. Attach the container only to the dedicated bridge in the supplied Compose file.
+- **Trusted host.** Any host process that reaches the forwarder through `127.0.0.1:8840` or the container's bridge address is trusted at the transport layer and can forge identity headers. This is by design and unchanged from 1.2. Run NodeHQ only on a host whose processes you trust.
+- **Docker userland proxy.** Keep the Docker daemon's default userland proxy enabled. With `"userland-proxy": false`, traffic through the loopback publish does not arrive from the bridge gateway, so the forwarder refuses it.
 
 To check isolation, run these commands on the Docker host with NodeHQ running. The host health check must succeed. The second command uses the same image on Docker’s default bridge and must time out or report an unreachable destination. A successful connection fails the check.
 
